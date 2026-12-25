@@ -1135,6 +1135,16 @@ impl FidNetWeightBundle {
         })
     }
 
+    /// Read-only accessor for whether this bundle carries trained weights.
+    ///
+    /// Note: `weights_trained` remains `pub` on `FidNetModel` temporarily for external `nmr-gpu`
+    /// read access; `FidNetWeightBundle::new_with_trained_flag` remains `pub` for external CLI
+    /// integration test `crates/nmr-cli/tests/p34_cli_tests.rs`.
+    #[inline]
+    pub fn weights_trained(&self) -> bool {
+        self.weights_trained
+    }
+
     /// Verify version, architecture caps, weight shapes/finiteness, `weights_trained`, and
     /// in-band SHA-256 digest.
     pub fn verify(&self) -> Result<(), FidNetError> {
@@ -1977,6 +1987,11 @@ impl FidNetModel {
 
     /// Execute the exact `f64` forward pass on pre-packed channel-major features `[in_ch * T]`,
     /// returning the reconstructed complex FID and full activation cache for backpropagation.
+    ///
+    /// Note: This training/diagnostic primitive intentionally accepts untrained models so
+    /// backpropagation and parity tests can run before `weights_trained` transitions to `true`.
+    /// Production inference callers MUST use [`Self::forward_fid_inference`], which fails closed
+    /// when `!self.weights_trained`.
     pub fn forward_features_with_cache(
         &self,
         x_in: &[f64],

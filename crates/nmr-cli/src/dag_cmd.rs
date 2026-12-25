@@ -23,7 +23,8 @@ fn dag_usage() -> &'static str {
      ferric dag preset   <backbone|dynamics|metabolomics> [-o|--out <dag.json>]\n  \
      ferric dag validate --in <dag.json> [--json]\n  \
      ferric dag compile  --in <dag.json> [-o|--out <manifest.json>]\n  \
-     ferric dag run      --in <manifest_or_dag.json> [--out-dir <dir>] [--data-dir <dir>] [--star <file.str>] [--peaks <peaks.tsv>] [--nef <file.nef>] [--seq <SEQ|fasta|file.seq>] [--cache <cache.json>] [--dry-run] [--demo] [--seed <u64>] [--runs <N>] [--steps <N>] [--json-out <trace.json>]\n"
+     ferric dag run      --in <manifest_or_dag.json> [--out-dir <dir>] [--data-dir <dir>] [--star <file.str>] [--peaks <peaks.tsv>] [--nef <file.nef>] [--seq <SEQ|fasta|file.seq>] [--cache <cache.json>] [--cache-max-bytes <N>] [--cache-max-entries <N>] [--dry-run] [--demo] [--seed <u64>] [--runs <N>] [--steps <N>] [--json-out <trace.json>]\n  \
+     ferric dag clean    --cache <cache.json> [--max-bytes <N>] [--max-entries <N>] [--all]\n"
 }
 
 fn read_bounded_utf8(path: &Path, max_bytes: usize, label: &str) -> Result<String, String> {
@@ -93,6 +94,7 @@ pub fn run_dag_cli(args: &[String]) -> Result<(), String> {
         "validate" => cmd_dag_validate(&args[1..]),
         "compile" => cmd_dag_compile(&args[1..]),
         "run" => cmd_dag_run(&args[1..]),
+        "clean" => cmd_dag_clean(&args[1..]),
         other => Err(format!(
             "unknown `ferric dag` subcommand {other:?}\n\n{}",
             dag_usage()
@@ -292,6 +294,8 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
     let mut nef_path: Option<PathBuf> = None;
     let mut seq_arg: Option<String> = None;
     let mut cache_path: Option<PathBuf> = None;
+    let mut cache_max_bytes: Option<usize> = None;
+    let mut cache_max_entries: Option<usize> = None;
     let mut json_out: Option<PathBuf> = None;
     let mut dry_run = false;
     let mut demo = false;
@@ -329,6 +333,20 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
             }
             "--cache" => {
                 cache_path = Some(PathBuf::from(next_arg(args, &mut i, "--cache")?));
+            }
+            "--cache-max-bytes" => {
+                let raw = next_arg(args, &mut i, "--cache-max-bytes")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --cache-max-bytes {raw:?}: {e}"))?;
+                cache_max_bytes = Some(parsed);
+            }
+            "--cache-max-entries" => {
+                let raw = next_arg(args, &mut i, "--cache-max-entries")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --cache-max-entries {raw:?}: {e}"))?;
+                cache_max_entries = Some(parsed);
             }
             "--json-out" => {
                 json_out = Some(PathBuf::from(next_arg(args, &mut i, "--json-out")?));
@@ -395,6 +413,13 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
         let trace =
             execute_dag_manifest_dry_run(&manifest, &mut cache).map_err(|e| e.to_string())?;
         if let Some(ref cp) = cache_path {
+            if cache_max_bytes.is_some() || cache_max_entries.is_some() {
+                cache.prune_to_limits(
+                    cache_max_entries.unwrap_or(usize::MAX),
+                    cache_max_bytes.unwrap_or(usize::MAX),
+                    &std::collections::BTreeSet::new(),
+                );
+            }
             let encoded = serde_json::to_string_pretty(&cache)
                 .map_err(|e| format!("failed to serialize DAG cache: {e}"))?;
             write_text_file(cp, &encoded, "DAG cache JSON")?;
@@ -486,6 +511,13 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
         execute_dag_manifest_real(&manifest, &mut cache, &opts).map_err(|e| e.to_string())?;
 
     if let Some(ref cp) = cache_path {
+        if cache_max_bytes.is_some() || cache_max_entries.is_some() {
+            cache.prune_to_limits(
+                cache_max_entries.unwrap_or(usize::MAX),
+                cache_max_bytes.unwrap_or(usize::MAX),
+                &std::collections::BTreeSet::new(),
+            );
+        }
         let encoded = serde_json::to_string_pretty(&cache)
             .map_err(|e| format!("failed to serialize DAG cache: {e}"))?;
         write_text_file(cp, &encoded, "DAG cache JSON")?;
@@ -537,5 +569,96 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
     if !output.written_files.is_empty() {
         println!("  Written artifacts: {}", output.written_files.join(", "));
     }
+    Ok(())
+}
+
+fn cmd_dag_clean(args: &[String]) -> Result<(), String> {
+    let mut cache_path: Option<PathBuf> = None;
+    let mut max_bytes: Option<usize> = None;
+    let mut max_entries: Option<usize> = None;
+    let mut clear_all = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print!("{}", dag_usage());
+                return Ok(());
+            }
+            "--cache" => {
+                cache_path = Some(PathBuf::from(next_arg(args, &mut i, "--cache")?));
+            }
+            "--max-bytes" => {
+                let raw = next_arg(args, &mut i, "--max-bytes")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-bytes {raw:?}: {e}"))?;
+                max_bytes = Some(parsed);
+            }
+            "--max-entries" => {
+                let raw = next_arg(args, &mut i, "--max-entries")?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --max-entries {raw:?}: {e}"))?;
+                max_entries = Some(parsed);
+            }
+            "--all" => {
+                clear_all = true;
+            }
+            other => {
+                return Err(format!("unknown argument {other:?} for `ferric dag clean`"));
+            }
+        }
+        i += 1;
+    }
+
+    let cp = cache_path.ok_or_else(|| "missing required --cache <cache.json>".to_string())?;
+    if !clear_all && max_bytes.is_none() && max_entries.is_none() {
+        return Err(
+            "specify at least one of --all, --max-bytes <N>, or --max-entries <N>".to_string(),
+        );
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&cp) {
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "refusing to clean DAG cache through symlink '{}'",
+                cp.display()
+            ));
+        }
+    } else {
+        println!(
+            "DAG cache '{}' does not exist (nothing to clean).",
+            cp.display()
+        );
+        return Ok(());
+    }
+
+    if clear_all {
+        fs::remove_file(&cp)
+            .map_err(|e| format!("failed to remove DAG cache '{}': {e}", cp.display()))?;
+        println!("Removed DAG cache '{}'.", cp.display());
+        return Ok(());
+    }
+
+    let cache_raw = read_bounded_utf8(&cp, MAX_CACHE_JSON_BYTES, "DAG cache JSON")?;
+    let mut cache = serde_json::from_str::<DagArtifactCache>(&cache_raw)
+        .map_err(|e| format!("invalid DAG cache JSON '{}': {e}", cp.display()))?;
+    let before_entries = cache.len();
+    let before_bytes = cache.approx_bytes();
+    let evicted = cache.prune_to_limits(
+        max_entries.unwrap_or(usize::MAX),
+        max_bytes.unwrap_or(usize::MAX),
+        &std::collections::BTreeSet::new(),
+    );
+    let encoded = serde_json::to_string_pretty(&cache)
+        .map_err(|e| format!("failed to serialize DAG cache: {e}"))?;
+    write_text_file(&cp, &encoded, "DAG cache JSON")?;
+    println!(
+        "Cleaned DAG cache '{}': evicted={evicted} entries ({before_entries} -> {}), approx_bytes ({before_bytes} -> {})",
+        cp.display(),
+        cache.len(),
+        cache.approx_bytes()
+    );
     Ok(())
 }

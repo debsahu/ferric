@@ -1390,3 +1390,48 @@ fn test_multi_cest_hostile_input_rejection() {
     };
     assert!(AmortizedCestNet::new(bad_cfg, 1).is_err());
 }
+
+#[test]
+fn test_t22_6_fit_work_budget_and_max_iters_guards() {
+    use nmr_core::multi_cest::MAX_MULTI_CEST_LM_ITERS;
+
+    let prof = MultiCestProfile {
+        larmor_mhz: 60.8106,
+        major_ppm: 118.0,
+        b1_inhomogeneity_frac: 0.0,
+        n_b1_quad: 1,
+        normalization: CestNormalization::ZeroTimePhaseCycled,
+        scheme: MultiCestScheme::Cw {
+            t_ex_s: 0.4,
+            b1_hz: 20.0,
+        },
+        offsets_ppm: vec![118.0; 8],
+        intensities: vec![0.5; 8],
+        uncertainties: vec![0.02; 8],
+    };
+    let init = MultiCestFitParams {
+        p_b: 0.02,
+        k_ex_s_inv: 150.0,
+        dw_ab_ppm: 4.0,
+        r1_s_inv: 1.3,
+        r2a_s_inv: 14.0,
+        r2b_s_inv: 20.0,
+    };
+    assert!(fit_multi_cest_lm(
+        std::slice::from_ref(&prof),
+        init,
+        &MultiCestLmConfig {
+            max_iters: 0,
+            ..MultiCestLmConfig::default()
+        }
+    )
+    .is_err());
+    assert!(fit_multi_cest_grid_lm(
+        &[prof],
+        &MultiCestLmConfig {
+            max_iters: MAX_MULTI_CEST_LM_ITERS + 1,
+            ..MultiCestLmConfig::default()
+        }
+    )
+    .is_err());
+}

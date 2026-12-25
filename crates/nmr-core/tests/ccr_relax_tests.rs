@@ -801,3 +801,52 @@ fn synthetic_self_consistency_hostile_and_invalid_inputs_fail_closed() {
     let back: CcrPhysicsConfig = serde_json::from_str(&json).expect("deserialize CcrPhysicsConfig");
     assert_eq!(phys, back);
 }
+
+#[test]
+fn test_t22_5_absurd_input_guards() {
+    use nmr_core::ccr_relax::{MAX_CCR_FIELD_MHZ, MAX_KROENKE_TRIM_PASSES};
+
+    let mut bad_r = CcrPhysicsConfig {
+        r_nh_angstrom: 50.0,
+        ..CcrPhysicsConfig::default()
+    };
+    assert!(bad_r.validate().is_err());
+    bad_r.r_nh_angstrom = 0.05;
+    assert!(bad_r.validate().is_err());
+
+    let bad_csa = CcrPhysicsConfig {
+        csa_n_ppm: -5000.0,
+        ..CcrPhysicsConfig::default()
+    };
+    assert!(bad_csa.validate().is_err());
+
+    let bad_theta = CcrPhysicsConfig {
+        theta_deg: 720.0,
+        ..CcrPhysicsConfig::default()
+    };
+    assert!(bad_theta.validate().is_err());
+
+    let phys = CcrPhysicsConfig::default();
+    assert!(
+        compute_ccr_rates_isotropic(10.0e-9, 1.0, 0.0, MAX_CCR_FIELD_MHZ + 1.0, &phys).is_err()
+    );
+    assert!(compute_ccr_rates_isotropic(100.0, 1.0, 0.0, 600.0, &phys).is_err());
+
+    let kcfg = KroenkeConfig {
+        max_trim_passes: MAX_KROENKE_TRIM_PASSES + 1,
+        ..KroenkeConfig::default()
+    };
+    let kin = vec![KroenkeResidueInput {
+        seq_id: 1,
+        res_name: "ALA".to_string(),
+        r2: 15.0,
+        sigma_r2: 0.3,
+        eta_xy: 1.0,
+        sigma_eta_xy: 0.03,
+        r1: None,
+        sigma_r1: None,
+        hetnoe: None,
+        sigma_hetnoe: None,
+    }];
+    assert!(separate_rex_kroenke_palmer(&kin, &kcfg).is_err());
+}

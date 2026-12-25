@@ -1097,3 +1097,59 @@ fn hostile_inputs_fail_closed_across_all_entry_points() {
         Err(Titration2dError::DimensionMismatch { .. })
     ));
 }
+
+#[test]
+fn test_t22_8_tracking_peak_and_step_caps() {
+    use nmr_core::titration_2d::{MAX_TRACK_PEAKS_PER_STEP, MAX_TRACK_STEPS};
+
+    let many_peaks: Vec<Peak2d> = (0..=MAX_TRACK_PEAKS_PER_STEP)
+        .map(|i| Peak2d {
+            peak_id: i,
+            h_ppm: 8.0 + 0.001 * i as f64,
+            n_ppm: 120.0,
+            intensity: Some(1.0),
+            label: None,
+            res_name: None,
+        })
+        .collect();
+    let steps_too_many_peaks = vec![
+        SeriesPeakList {
+            series_coord: 0.0,
+            protein_conc_um: Some(100.0),
+            ligand_conc_um: Some(0.0),
+            label: String::new(),
+            peaks: many_peaks,
+        },
+        SeriesPeakList {
+            series_coord: 1.0,
+            protein_conc_um: Some(100.0),
+            ligand_conc_um: Some(10.0),
+            label: String::new(),
+            peaks: vec![],
+        },
+    ];
+    assert!(matches!(
+        track_titration_trajectories(&steps_too_many_peaks, &TrajectoryTrackConfig::default()),
+        Err(Titration2dError::InvalidParameter { .. })
+    ));
+
+    let too_many_steps: Vec<SeriesPeakList> = (0..=MAX_TRACK_STEPS)
+        .map(|t| SeriesPeakList {
+            series_coord: t as f64,
+            protein_conc_um: Some(100.0),
+            ligand_conc_um: Some(t as f64),
+            label: String::new(),
+            peaks: vec![],
+        })
+        .collect();
+    assert!(matches!(
+        track_titration_trajectories(
+            &too_many_steps,
+            &TrajectoryTrackConfig {
+                allow_new_tracks: true,
+                ..TrajectoryTrackConfig::default()
+            }
+        ),
+        Err(Titration2dError::InvalidParameter { .. })
+    ));
+}

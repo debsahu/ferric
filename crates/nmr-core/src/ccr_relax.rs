@@ -46,6 +46,12 @@ pub const CSA_N_PHYSICAL_MAX_PPM: f64 = -100.0;
 /// as $\omega_N \tau_m \to 0$.
 pub const ETA_RATIO_EXTREME_NARROWING_LIMIT: f64 = 7.0 / 6.0;
 
+/// Maximum allowed proton Larmor frequency accepted by `ccr_relax` validators (`22.5:P2-1..3`).
+pub const MAX_CCR_FIELD_MHZ: f64 = 2000.0;
+
+/// Maximum allowed Kroenke trimming passes (`22.5:P2-1..3`).
+pub const MAX_KROENKE_TRIM_PASSES: usize = 100;
+
 /// Configurable physical constants for $^{15}\text{N}\text{–}^1\text{H}$ dipolar/CSA
 /// cross-correlated relaxation (CODATA-2018 defaults).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -100,14 +106,23 @@ impl CcrPhysicsConfig {
 
     /// Validate that all physical parameters are finite and physically well-posed.
     pub fn validate(&self) -> Result<(), String> {
-        if !self.r_nh_angstrom.is_finite() || self.r_nh_angstrom <= 0.0 {
-            return Err("r_nh_angstrom must be finite and > 0".to_string());
+        if !self.r_nh_angstrom.is_finite() || !(0.5..=3.0).contains(&self.r_nh_angstrom) {
+            return Err(format!(
+                "r_nh_angstrom ({}) must be finite and in [0.5, 3.0] A",
+                self.r_nh_angstrom
+            ));
         }
-        if !self.csa_n_ppm.is_finite() {
-            return Err("csa_n_ppm must be finite".to_string());
+        if !self.csa_n_ppm.is_finite() || self.csa_n_ppm.abs() > 2000.0 {
+            return Err(format!(
+                "csa_n_ppm ({}) must be finite and within [-2000, 2000] ppm",
+                self.csa_n_ppm
+            ));
         }
-        if !self.theta_deg.is_finite() {
-            return Err("theta_deg must be finite".to_string());
+        if !self.theta_deg.is_finite() || self.theta_deg.abs() > 360.0 {
+            return Err(format!(
+                "theta_deg ({}) must be finite and within [-360, 360] deg",
+                self.theta_deg
+            ));
         }
         if !self.gamma_h.is_finite() || self.gamma_h <= 0.0 {
             return Err("gamma_h must be finite and > 0".to_string());
@@ -996,6 +1011,12 @@ pub fn separate_rex_kroenke_palmer(
     if !cfg.trim_z.is_finite() || cfg.trim_z <= 0.0 {
         return Err("trim_z must be finite and > 0".to_string());
     }
+    if cfg.max_trim_passes > MAX_KROENKE_TRIM_PASSES {
+        return Err(format!(
+            "max_trim_passes ({}) exceeds MAX_KROENKE_TRIM_PASSES ({MAX_KROENKE_TRIM_PASSES})",
+            cfg.max_trim_passes
+        ));
+    }
     if let Some(k0) = cfg.kappa0_override {
         if !k0.is_finite() || k0 <= 0.0 {
             return Err("kappa0_override must be finite and > 0".to_string());
@@ -1674,21 +1695,27 @@ fn high_freq_dipolar_factors(phys: &CcrPhysicsConfig) -> (f64, f64, f64) {
 }
 
 fn validate_field_mhz(field_mhz: f64) -> Result<(), String> {
-    if !field_mhz.is_finite() || field_mhz <= 0.0 {
-        return Err("field_mhz must be finite and > 0".to_string());
+    if !field_mhz.is_finite() || field_mhz <= 0.0 || field_mhz > MAX_CCR_FIELD_MHZ {
+        return Err(format!(
+            "field_mhz ({field_mhz}) must be finite and in (0, {MAX_CCR_FIELD_MHZ}]"
+        ));
     }
     Ok(())
 }
 
 fn validate_dynamics_params(tau_m_sec: f64, s2: f64, tau_e_sec: f64) -> Result<(), String> {
-    if !tau_m_sec.is_finite() || tau_m_sec <= 0.0 {
-        return Err("tau_m_sec must be finite and > 0".to_string());
+    if !tau_m_sec.is_finite() || tau_m_sec <= 0.0 || tau_m_sec > 1.0 {
+        return Err(format!(
+            "tau_m_sec ({tau_m_sec}) must be finite and in (0, 1.0] s"
+        ));
     }
     if !s2.is_finite() || s2 <= 0.0 || s2 > 1.0 {
         return Err("s2 must be finite and in (0, 1]".to_string());
     }
-    if !tau_e_sec.is_finite() || tau_e_sec < 0.0 {
-        return Err("tau_e_sec must be finite and >= 0".to_string());
+    if !tau_e_sec.is_finite() || !(0.0..=1.0).contains(&tau_e_sec) {
+        return Err(format!(
+            "tau_e_sec ({tau_e_sec}) must be finite and in [0, 1.0] s"
+        ));
     }
     Ok(())
 }

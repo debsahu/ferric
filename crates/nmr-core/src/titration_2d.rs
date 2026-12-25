@@ -404,6 +404,15 @@ fn validate_track_config(config: &TrajectoryTrackConfig) -> Result<(), Titration
     Ok(())
 }
 
+/// Maximum permitted series steps in [`track_titration_trajectories`] (`22.8:P2-3`).
+pub const MAX_TRACK_STEPS: usize = 512;
+
+/// Maximum permitted peaks per series step in [`track_titration_trajectories`] (`22.8:P2-3`).
+pub const MAX_TRACK_PEAKS_PER_STEP: usize = 2048;
+
+/// Maximum permitted cost-matrix elements per assignment step (`22.8:P2-3`).
+pub const MAX_TRACK_COST_MATRIX_ELEMS: usize = 4_000_000;
+
 /// Track 2D `(1H, 15N)` cross-peak trajectories across a ligand titration or temperature series
 /// (`T >= 2` steps) using linear velocity extrapolation, collinearity/direction consistency,
 /// exact Kuhn–Munkres minimum-cost bipartite matching with explicit disappear/reappear costs,
@@ -418,10 +427,38 @@ pub fn track_titration_trajectories(
             "track_titration_trajectories requires at least 2 series steps".to_string(),
         ));
     }
+    if steps.len() > MAX_TRACK_STEPS {
+        return Err(Titration2dError::InvalidParameter {
+            name: "steps.len".to_string(),
+            value: steps.len() as f64,
+            reason: format!("exceeds MAX_TRACK_STEPS ({MAX_TRACK_STEPS})"),
+        });
+    }
 
-    // Validate finite coordinates, peak coordinates, and strict monotonicity of series_coord.
+    // Validate finite coordinates, peak counts, cost-matrix cap, and strict monotonicity of series_coord.
     let mut direction: Option<f64> = None;
     for (t, step) in steps.iter().enumerate() {
+        if step.peaks.len() > MAX_TRACK_PEAKS_PER_STEP {
+            return Err(Titration2dError::InvalidParameter {
+                name: format!("steps[{t}].peaks.len"),
+                value: step.peaks.len() as f64,
+                reason: format!("exceeds MAX_TRACK_PEAKS_PER_STEP ({MAX_TRACK_PEAKS_PER_STEP})"),
+            });
+        }
+        if t > 0 {
+            let prev_n = steps[t - 1].peaks.len();
+            let curr_n = step.peaks.len();
+            let elems = prev_n.saturating_mul(prev_n.saturating_add(curr_n));
+            if elems > MAX_TRACK_COST_MATRIX_ELEMS {
+                return Err(Titration2dError::InvalidParameter {
+                    name: format!("steps[{t}].cost_matrix_elems"),
+                    value: elems as f64,
+                    reason: format!(
+                        "exceeds MAX_TRACK_COST_MATRIX_ELEMS ({MAX_TRACK_COST_MATRIX_ELEMS})"
+                    ),
+                });
+            }
+        }
         validate_finite("series_coord", step.series_coord)?;
         if let Some(p) = step.protein_conc_um {
             validate_non_negative("protein_conc_um", p)?;

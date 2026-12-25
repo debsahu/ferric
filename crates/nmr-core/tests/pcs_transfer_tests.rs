@@ -1083,3 +1083,67 @@ fn hostile_inputs_fail_closed_across_all_entry_points() {
     )
     .is_err());
 }
+
+#[test]
+fn test_t22_10_extra_peak_cost_unified_and_peak_count_cap() {
+    use nmr_core::pcs_transfer::MAX_PCS_PEAKS;
+
+    // 1. Peak count cap rejects oversized inputs before allocating cost matrix.
+    let dia_huge: Vec<DiamagneticPeak2D> = (0..=MAX_PCS_PEAKS)
+        .map(|i| DiamagneticPeak2D {
+            seq_id: i as i32 + 1,
+            label: "ALA".to_string(),
+            h_ppm: 8.0,
+            x_ppm: 120.0,
+            coord_h_angstrom: None,
+            coord_x_angstrom: None,
+        })
+        .collect();
+    assert!(match_pcs_assignment_transfer(
+        &dia_huge,
+        &[],
+        None,
+        None,
+        &PcsTransferConfig::default()
+    )
+    .is_err());
+
+    // 2. Positive extra_peak_cost incentivizes Hungarian to match a borderline peak just like
+    //    Sinkhorn-Knopp (22.10:P2-2).
+    let dia = vec![DiamagneticPeak2D {
+        seq_id: 1,
+        label: "ALA".to_string(),
+        h_ppm: 8.0,
+        x_ppm: 120.0,
+        coord_h_angstrom: None,
+        coord_x_angstrom: None,
+    }];
+    // Place paramagnetic peak off-diagonal (0.8 ppm 1H shift, 0.0 ppm 15N shift -> d2 >> 1) so
+    // default (extra_peak_cost = 0) leaves it unmatched, while extra_peak_cost = 50 forces matching.
+    let para = vec![ParamagneticPeak2D {
+        peak_id: 10,
+        h_ppm: 8.8,
+        x_ppm: 120.0,
+        intensity: None,
+    }];
+    let cfg_zero = PcsTransferConfig {
+        mahalanobis_gate_sigma: 1.0,
+        extra_peak_cost: 0.0,
+        ..PcsTransferConfig::default()
+    };
+    let r_zero =
+        match_pcs_assignment_transfer(&dia, &para, None, None, &cfg_zero).expect("zero extra cost");
+    assert_eq!(r_zero.n_matched, 0);
+
+    let cfg_high = PcsTransferConfig {
+        mahalanobis_gate_sigma: 1.0,
+        extra_peak_cost: 50.0,
+        ..PcsTransferConfig::default()
+    };
+    let r_high =
+        match_pcs_assignment_transfer(&dia, &para, None, None, &cfg_high).expect("high extra cost");
+    assert_eq!(
+        r_high.n_matched, 1,
+        "positive extra_peak_cost must unify Hungarian partial-matching objective with Sinkhorn"
+    );
+}

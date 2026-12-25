@@ -4,7 +4,7 @@
 //! exclusively on the Rust standard library (`std::net::TcpListener`, `std::thread`,
 //! `std::sync`) and `serde` / `serde_json` with zero external HTTP or runtime crates.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
@@ -47,6 +47,51 @@ const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB
 const MAX_DAG_RUN_HTTP_BODY_BYTES: usize = 4 * MAX_DAG_JSON_BYTES; // 4 MiB
 const MAX_SERVICE_DAG_CACHE_BUCKETS: usize = 16;
 const MAX_SERVICE_DAG_CACHE_ENTRIES: usize = 256;
+const MAX_SERVICE_DAG_CACHE_BUCKET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per fingerprint bucket
+const MAX_SERVICE_DAG_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB total across all buckets
+
+fn total_service_dag_cache_bytes(caches: &BTreeMap<String, DagArtifactCache>) -> usize {
+    caches
+        .values()
+        .fold(0usize, |acc, c| acc.saturating_add(c.approx_bytes()))
+}
+
+fn insert_service_dag_cache_bounded(
+    caches: &mut BTreeMap<String, DagArtifactCache>,
+    fingerprint: String,
+    mut cache: DagArtifactCache,
+    max_buckets: usize,
+    max_entries_per_bucket: usize,
+    max_bucket_bytes: usize,
+    max_total_bytes: usize,
+) {
+    cache.prune_to_limits(max_entries_per_bucket, max_bucket_bytes, &BTreeSet::new());
+    if cache.is_empty() {
+        // Never insert an empty bucket after pruning oversized entries.
+        caches.remove(&fingerprint);
+        return;
+    }
+    let new_bytes = cache.approx_bytes();
+    if new_bytes > max_bucket_bytes || new_bytes > max_total_bytes {
+        // Never allow a single oversized bucket to breach memory budgets.
+        caches.remove(&fingerprint);
+        return;
+    }
+    caches.remove(&fingerprint);
+    while caches.len() >= max_buckets
+        || total_service_dag_cache_bytes(caches).saturating_add(new_bytes) > max_total_bytes
+    {
+        let Some(oldest) = caches.keys().next().cloned() else {
+            break;
+        };
+        caches.remove(&oldest);
+    }
+    if caches.len() < max_buckets
+        && total_service_dag_cache_bytes(caches).saturating_add(new_bytes) <= max_total_bytes
+    {
+        caches.insert(fingerprint, cache);
+    }
+}
 
 /// Payload accepted by `POST /api/v1/jobs`.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -1243,25 +1288,17 @@ fn handle_dag_run(
         }
     };
 
-    // Persist bounded content-addressed cache bucket for deterministic incremental reuse.
+    // Persist byte- and entry-bounded content-addressed cache bucket for deterministic reuse (P2-5).
     if let Ok(mut caches) = state.dag_caches.lock() {
-        if cache.len() > MAX_SERVICE_DAG_CACHE_ENTRIES {
-            while cache.entries.len() > MAX_SERVICE_DAG_CACHE_ENTRIES {
-                let first_key = cache.entries.keys().next().cloned();
-                if let Some(k) = first_key {
-                    cache.entries.remove(&k);
-                } else {
-                    break;
-                }
-            }
-        }
-        if !caches.contains_key(&fingerprint) && caches.len() >= MAX_SERVICE_DAG_CACHE_BUCKETS {
-            let oldest = caches.keys().next().cloned();
-            if let Some(k) = oldest {
-                caches.remove(&k);
-            }
-        }
-        caches.insert(fingerprint, cache);
+        insert_service_dag_cache_bounded(
+            &mut caches,
+            fingerprint,
+            cache,
+            MAX_SERVICE_DAG_CACHE_BUCKETS,
+            MAX_SERVICE_DAG_CACHE_ENTRIES,
+            MAX_SERVICE_DAG_CACHE_BUCKET_BYTES,
+            MAX_SERVICE_DAG_CACHE_BYTES,
+        );
     }
 
     write_json_with_headers(stream, 200, "OK", cors_extra, &resp_payload)
@@ -2528,5 +2565,73 @@ mod dag_service_tests {
 
         handle.shutdown();
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_service_dag_cache_byte_bounded_eviction() {
+        use crate::workflow_dag::{CachedArtifact, NodeKind};
+
+        let make_bucket = |tag: &str, payload_len: usize| -> DagArtifactCache {
+            let mut c = DagArtifactCache::new();
+            c.insert(CachedArtifact {
+                cache_key: format!("key_{tag}"),
+                node_sha256: format!("sha_{tag}"),
+                kind: NodeKind::IngestBrukerVarian,
+                input_fingerprint: format!("fp_{tag}"),
+                dry_run: false,
+                output_digest: format!("out_{tag}"),
+                summary: format!("sum_{tag}"),
+                payload_json: Some("x".repeat(payload_len)),
+            });
+            c
+        };
+
+        let mut caches = BTreeMap::new();
+        insert_service_dag_cache_bounded(
+            &mut caches,
+            "fp_a".to_string(),
+            make_bucket("a", 200),
+            16,
+            256,
+            512,
+            600,
+        );
+        insert_service_dag_cache_bounded(
+            &mut caches,
+            "fp_b".to_string(),
+            make_bucket("b", 200),
+            16,
+            256,
+            512,
+            600,
+        );
+        // Adding a 3rd 200-byte bucket exceeds total cap 600 -> evicts oldest (`fp_a`).
+        insert_service_dag_cache_bounded(
+            &mut caches,
+            "fp_c".to_string(),
+            make_bucket("c", 200),
+            16,
+            256,
+            512,
+            600,
+        );
+        assert!(total_service_dag_cache_bytes(&caches) <= 600);
+        assert!(!caches.contains_key("fp_a"));
+        assert!(caches.contains_key("fp_b"));
+        assert!(caches.contains_key("fp_c"));
+
+        // Oversized single bucket (> max_bucket_bytes) is rejected without evicting existing ones.
+        insert_service_dag_cache_bounded(
+            &mut caches,
+            "fp_huge".to_string(),
+            make_bucket("huge", 4096),
+            16,
+            256,
+            512,
+            600,
+        );
+        assert!(!caches.contains_key("fp_huge"));
+        assert!(caches.contains_key("fp_b"));
+        assert!(caches.contains_key("fp_c"));
     }
 }

@@ -144,7 +144,11 @@ pub enum DeconvDiagnostic {
     DegeneratePeakPair,
     /// One or more nonlinear parameters converged onto an active box bound (e.g.
     /// `max_center_shift_fwhm`, min/max FWHM, ROI boundary, or pseudo-Voigt $\eta \in \{0, 1\}$).
-    /// Standard unconstrained Cramér–Rao regularity does not hold on a parameter boundary.
+    /// Standard unconstrained Cramér–Rao regularity does not hold on a parameter boundary:
+    /// `crlb_valid` is set to `false`, full/amplitude covariance and correlation matrices are
+    /// suppressed to `None`, pinned parameters (and any volume depending on a pinned FWHM/$\eta$)
+    /// report `None` SE, and remaining unpinned parameters report **conditional** SEs holding the
+    /// active-bound parameters fixed (`22.1:P2-5`).
     ActiveBoundHit,
     /// Known-$\sigma$ reduced chi-squared $\chi^2_\nu$ exceeded the goodness-of-fit threshold
     /// (default $\chi^2_{0.999}(\nu)/\nu$), indicating model misspecification.

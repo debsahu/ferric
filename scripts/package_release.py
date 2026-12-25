@@ -816,6 +816,12 @@ Double-click `FERRIC` in `/Applications` to launch the interactive WebGPU
 2D/3D NMR spectrum workbench (`Metal` GPU backend with multi-threaded CPU `f64`
 fallback).
 
+Note on macOS Gatekeeper: `FERRIC.app` is ad-hoc signed. If macOS blocks the
+first launch, click **Open Anyway** in **System Settings -> Privacy & Security**
+or clear the quarantine attribute:
+
+  xattr -dr com.apple.quarantine /Applications/FERRIC.app
+
 2. Command-Line Interface (`ferric`)
 ------------------------------------
 Both `ferric-gui` and the `ferric` CLI / MCP server ship directly inside
@@ -2434,6 +2440,11 @@ class PackageReleaseUnitTests(unittest.TestCase):
             self.assertIn(f"usr/share/doc/{APP_SLUG}/LICENSE", md5sums)
             self.assertIn(f"usr/share/doc/{APP_SLUG}/LICENSES/Apache-2.0.txt", md5sums)
             self.assertIn(f"usr/share/doc/{APP_SLUG}/copyright", md5sums)
+
+    def test_macos_quickstart_includes_gatekeeper_note(self) -> None:
+        text = render_cli_and_mcp_quickstart(self.version, arch_title="Apple Silicon")
+        self.assertIn("Gatekeeper", text)
+        self.assertIn("xattr -dr com.apple.quarantine /Applications/FERRIC.app", text)
 
 
 def run_self_test(repo_root: Path) -> int:

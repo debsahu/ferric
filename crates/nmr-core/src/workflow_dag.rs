@@ -997,6 +997,14 @@ pub fn compute_stage_cache_key(
     sha256_hex(material.as_bytes())
 }
 
+/// Maximum number of files hashed individually during recursive `data_root` directory fingerprinting.
+/// Directories exceeding this count still hash every relative path, size, and total count so no file
+/// is silently ignored (`T22.11` `P2-7`).
+pub const MAX_FINGERPRINT_FILES: usize = 1024;
+
+/// Maximum directory recursion depth during `data_root` fingerprinting.
+pub const MAX_FINGERPRINT_DEPTH: usize = 4;
+
 /// Content-addressed artifact cache shared across incremental executions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagArtifactCache {
@@ -1019,6 +1027,63 @@ impl DagArtifactCache {
         self.entries.is_empty()
     }
 
+    /// Approximate in-memory serialized byte footprint of all cached entries (keys, metadata, and
+    /// serialized stage payloads).
+    pub fn approx_bytes(&self) -> usize {
+        self.entries.iter().fold(0usize, |acc, (k, art)| {
+            let entry_bytes = k
+                .len()
+                .saturating_add(art.cache_key.len())
+                .saturating_add(art.node_sha256.len())
+                .saturating_add(art.input_fingerprint.len())
+                .saturating_add(art.output_digest.len())
+                .saturating_add(art.summary.len())
+                .saturating_add(art.payload_json.as_deref().map_or(0, str::len))
+                .saturating_add(64);
+            acc.saturating_add(entry_bytes)
+        })
+    }
+
+    /// Remove all cached entries, returning the number of evicted entries.
+    pub fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        count
+    }
+
+    /// Deterministically evict entries until `self.len() <= max_entries` and
+    /// `self.approx_bytes() <= max_bytes`, sparing keys in `preserve_keys` first and falling back
+    /// to evicting preserved entries only if limits are still exceeded. Returns the number of
+    /// evicted entries.
+    pub fn prune_to_limits(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        preserve_keys: &BTreeSet<String>,
+    ) -> usize {
+        let mut evicted = 0usize;
+        while self.entries.len() > max_entries || self.approx_bytes() > max_bytes {
+            let victim = self
+                .entries
+                .keys()
+                .find(|k| !preserve_keys.contains(*k))
+                .cloned()
+                .or_else(|| self.entries.keys().next().cloned());
+            if let Some(k) = victim {
+                self.entries.remove(&k);
+                evicted += 1;
+            } else {
+                break;
+            }
+        }
+        evicted
+    }
+
+    /// Deterministically evict entries until `self.approx_bytes() <= max_bytes`.
+    pub fn prune_to_max_bytes(&mut self, max_bytes: usize) -> usize {
+        self.prune_to_limits(usize::MAX, max_bytes, &BTreeSet::new())
+    }
+
     /// Look up a cached artifact by its composite cache key (or legacy `node_sha256`).
     pub fn get(&self, key: &str) -> Option<&CachedArtifact> {
         self.entries.get(key)
@@ -1034,6 +1099,19 @@ impl DagArtifactCache {
         };
         self.entries.insert(key, artifact);
     }
+}
+
+/// Compute the canonical integrity digest over a real stage's cached output (`T22.11` `P2-6`).
+pub fn compute_real_output_digest(
+    node_sha256: &str,
+    input_fingerprint: &str,
+    summary: &str,
+    payload_json: &str,
+) -> String {
+    let digest_payload = format!(
+        "ferric-dag-real-output-v2\nnode_sha256={node_sha256}\ninput_fp={input_fingerprint}\nsummary={summary}\npayload={payload_json}\n"
+    );
+    sha256_hex(digest_payload.as_bytes())
 }
 
 /// Whether a stage in a [`DagExecutionTrace`] executed fresh or reused a cached artifact.
@@ -2047,6 +2125,8 @@ where
                 && art.node_sha256 == node.node_sha256
                 && art.dry_run
                 && art.input_fingerprint == input_fp
+                && (art.cache_key.is_empty() || art.cache_key == cache_key)
+                && !art.output_digest.is_empty()
         }) {
             let digest = cached.output_digest.clone();
             let summary = cached.summary.clone();
@@ -2632,40 +2712,111 @@ fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String
             out.push(';');
         }
     } else if canon_target.is_dir() {
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut dirs_to_scan = vec![canon_target.clone()];
-        let pdata1 = canon_target.join("pdata").join("1");
-        if pdata1.is_dir() {
-            dirs_to_scan.push(pdata1);
-        }
-        for d in dirs_to_scan {
-            if let Ok(entries) = std::fs::read_dir(&d) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        files.push(p);
+        let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut symlinks: Vec<(String, String)> = Vec::new();
+        let mut depth_exceeded = false;
+        let mut dir_stack: Vec<(PathBuf, usize)> = vec![(canon_target.clone(), 0)];
+        while let Some((dir, depth)) = dir_stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                out.push_str("disk_dir_unreadable=1;");
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                let rel_name = p
+                    .strip_prefix(&canon_target)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    symlinks.push((rel_name, "unreadable".to_string()));
+                    continue;
+                };
+                if meta.file_type().is_symlink() {
+                    let target_str = std::fs::read_link(&p)
+                        .map(|t| t.to_string_lossy().into_owned())
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    symlinks.push((rel_name, target_str));
+                } else if meta.is_dir() {
+                    if depth < MAX_FINGERPRINT_DEPTH {
+                        dir_stack.push((p, depth + 1));
+                    } else {
+                        depth_exceeded = true;
+                        symlinks.push((rel_name, "max_depth_exceeded".to_string()));
                     }
+                } else if meta.is_file() {
+                    files.push((rel_name, p, meta.len()));
                 }
             }
         }
-        files.sort();
-        files.truncate(64);
-        out.push_str("disk_dir=[");
-        for (idx, fpath) in files.iter().enumerate() {
-            if idx > 0 {
-                out.push(',');
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        symlinks.sort();
+        let total_files = files.len();
+        out.push_str(&format!(
+            "disk_dir_count={total_files};depth_exceeded={};",
+            u8::from(depth_exceeded)
+        ));
+        if total_files <= MAX_FINGERPRINT_FILES {
+            out.push_str("disk_dir=[");
+            for (idx, (rel_name, fpath, fsize)) in files.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(bytes) = std::fs::read(fpath) {
+                    out.push_str(rel_name);
+                    out.push(':');
+                    out.push_str(&fsize.to_string());
+                    out.push(':');
+                    out.push_str(&sha256_hex(&bytes));
+                } else {
+                    out.push_str(rel_name);
+                    out.push_str(":unreadable");
+                }
             }
-            let rel_name = fpath
-                .strip_prefix(&canon_target)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if let Ok(bytes) = std::fs::read(fpath) {
-                out.push_str(&rel_name);
-                out.push(':');
-                out.push_str(&sha256_hex(&bytes));
+            out.push_str("];");
+        } else {
+            // Hash full sorted inventory (every path and byte size) plus file contents for the
+            // bounded prefix so directories above MAX_FINGERPRINT_FILES never silently collide.
+            let mut inv = String::new();
+            for (rel_name, _, fsize) in &files {
+                inv.push_str(rel_name);
+                inv.push(':');
+                inv.push_str(&fsize.to_string());
+                inv.push('\n');
             }
+            out.push_str("disk_dir_overflow_inv=");
+            out.push_str(&sha256_hex(inv.as_bytes()));
+            out.push_str(";disk_dir_prefix=[");
+            for (idx, (rel_name, fpath, fsize)) in
+                files.iter().take(MAX_FINGERPRINT_FILES).enumerate()
+            {
+                if idx > 0 {
+                    out.push(',');
+                }
+                if let Ok(bytes) = std::fs::read(fpath) {
+                    out.push_str(rel_name);
+                    out.push(':');
+                    out.push_str(&fsize.to_string());
+                    out.push(':');
+                    out.push_str(&sha256_hex(&bytes));
+                } else {
+                    out.push_str(rel_name);
+                    out.push_str(":unreadable");
+                }
+            }
+            out.push_str("];");
         }
-        out.push_str("];");
+        if !symlinks.is_empty() {
+            out.push_str("disk_dir_links=[");
+            for (idx, (rel_name, tgt)) in symlinks.iter().enumerate() {
+                if idx > 0 {
+                    out.push(',');
+                }
+                out.push_str(rel_name);
+                out.push_str("->");
+                out.push_str(tgt);
+            }
+            out.push_str("];");
+        }
     }
 }
 
@@ -3845,9 +3996,20 @@ pub fn execute_dag_manifest_real(
                     && art.node_sha256 == node.node_sha256
                     && !art.dry_run
                     && art.input_fingerprint == input_fingerprint
+                    && (art.cache_key.is_empty() || art.cache_key == cache_key)
             })
             .and_then(|art| {
                 let raw_payload = art.payload_json.as_deref()?;
+                // Re-hash payload on cache hit so tampered/corrupted cache entries are never trusted (P2-6).
+                let expected_digest = compute_real_output_digest(
+                    &node.node_sha256,
+                    &input_fingerprint,
+                    &art.summary,
+                    raw_payload,
+                );
+                if art.output_digest != expected_digest {
+                    return None;
+                }
                 let payload = serde_json::from_str::<CachedStagePayload>(raw_payload).ok()?;
                 Some((art.output_digest.clone(), art.summary.clone(), payload))
             });
@@ -3881,11 +4043,12 @@ pub fn execute_dag_manifest_real(
                 node_id: node.id.clone(),
                 reason: format!("failed to serialize cached stage payload: {e}"),
             })?;
-        let digest_payload = format!(
-            "ferric-dag-real-output-v2\nnode_sha256={}\ninput_fp={}\nsummary={}\npayload={}\n",
-            node.node_sha256, input_fingerprint, summary, payload_json
+        let output_digest = compute_real_output_digest(
+            &node.node_sha256,
+            &input_fingerprint,
+            &summary,
+            &payload_json,
         );
-        let output_digest = sha256_hex(digest_payload.as_bytes());
 
         cache.insert(CachedArtifact {
             cache_key,

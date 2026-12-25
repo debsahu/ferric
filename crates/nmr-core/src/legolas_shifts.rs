@@ -1581,6 +1581,15 @@ impl NucleusEnsemble {
         self.weights_trained
     }
 
+    /// Read-only slice of member MLPs in this ensemble.
+    ///
+    /// Note: `members` remains `pub` temporarily for external `nmr-gpu` read access until the
+    /// companion `nmr-gpu` crate migrates to this accessor.
+    #[inline]
+    pub fn members(&self) -> &[LegolasMlp] {
+        &self.members
+    }
+
     pub fn validate(&self, expected_aev_dim: usize) -> Result<(), String> {
         self.activation.validate()?;
         if !self.output_mean.is_finite()

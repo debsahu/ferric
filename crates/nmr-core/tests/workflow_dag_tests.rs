@@ -1438,3 +1438,101 @@ fn test_p2_1_p2_2_p2_3_traversal_numeric_canonicalization_and_symlink_rejection(
         let _ = std::fs::remove_dir_all(&base);
     }
 }
+
+#[test]
+fn test_t22_11_p2_6_payload_rehash_and_p2_7_full_dir_fingerprint_beyond_64_files() {
+    use nmr_core::workflow_dag::{
+        compute_real_input_fingerprint, compute_real_output_digest, DagArtifactCache,
+        MAX_FINGERPRINT_FILES,
+    };
+
+    // P2-6: Tampering payload_json in cache WITHOUT updating output_digest MUST cause a cache miss
+    // and re-execution producing genuine output (never trusting tampered cached payload).
+    let manifest = compile_dag_manifest(&preset_metabolomics_1d_dag()).expect("compile metab");
+    let mut cache = DagArtifactCache::new();
+    let opts = DagRunOptions {
+        use_demo_fixture: true,
+        allow_simulation_demo: true,
+        seed: 42,
+        ..DagRunOptions::default()
+    };
+    let r1 = execute_dag_manifest_real(&manifest, &mut cache, &opts).expect("real metab run #1");
+    assert_eq!(r1.trace.executed_count, 4);
+    assert_eq!(r1.trace.cache_hit_count, 0);
+
+    // Tamper with the first cached entry's payload_json while keeping cache_key & output_digest.
+    let first_key = cache
+        .entries
+        .keys()
+        .next()
+        .cloned()
+        .expect("non-empty cache");
+    {
+        let art = cache.entries.get_mut(&first_key).expect("entry");
+        let orig = art.payload_json.clone().expect("payload");
+        assert_eq!(
+            art.output_digest,
+            compute_real_output_digest(
+                &art.node_sha256,
+                &art.input_fingerprint,
+                &art.summary,
+                &orig
+            )
+        );
+        art.payload_json = Some(orig.replacen("true", "false", 1));
+        assert_ne!(
+            art.output_digest,
+            compute_real_output_digest(
+                &art.node_sha256,
+                &art.input_fingerprint,
+                &art.summary,
+                art.payload_json.as_deref().unwrap()
+            )
+        );
+    }
+    let r2 = execute_dag_manifest_real(&manifest, &mut cache, &opts).expect("real metab run #2");
+    assert!(
+        r2.trace.executed_count >= 1,
+        "tampered cache payload must force re-execution, got executed={}",
+        r2.trace.executed_count
+    );
+
+    // P2-4 core helper: prune_to_max_bytes evicts entries deterministically to respect byte cap.
+    let before_bytes = cache.approx_bytes();
+    assert!(before_bytes > 0);
+    let evicted = cache.prune_to_max_bytes(before_bytes / 2);
+    assert!(evicted > 0);
+    assert!(cache.approx_bytes() <= before_bytes / 2);
+
+    // P2-7: Mutating file #70 (> old 64-file truncation cap) MUST change input fingerprint.
+    let base = std::env::temp_dir().join(format!("ferric_dag_fp70_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ds = base.join("study_70");
+    std::fs::create_dir_all(&ds).expect("create study_70");
+    for i in 0..80 {
+        std::fs::write(ds.join(format!("file_{i:03}.dat")), format!("v1_{i}")).expect("write file");
+    }
+    const {
+        assert!(80 < MAX_FINGERPRINT_FILES);
+    }
+    let mut dag = preset_backbone_assignment_dag();
+    dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("study_70"));
+    let ds_manifest = compile_dag_manifest(&dag).expect("compile ds manifest");
+    let ds_opts = DagRunOptions {
+        data_root: Some(base.clone()),
+        use_demo_fixture: true,
+        allow_simulation_demo: true,
+        ..DagRunOptions::default()
+    };
+    let fp1 = compute_real_input_fingerprint(&ds_manifest, &ds_opts);
+    // Modify file_075 (well beyond old 64-file cap)
+    std::fs::write(ds.join("file_075.dat"), "MUTATED_AFTER_64").expect("mutate file 75");
+    let fp2 = compute_real_input_fingerprint(&ds_manifest, &ds_opts);
+    assert_ne!(
+        fp1, fp2,
+        "P2-7: modifying file #75 (> 64) must change the data_root fingerprint"
+    );
+    let _ = std::fs::remove_dir_all(&base);
+}

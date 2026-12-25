@@ -37,7 +37,7 @@ Every `ferric` subcommand (the deprecated `v0.14.x` `nmrassign` compatibility al
 | **Interchange & Reports** | `xeasy-import` / `xeasy-export` | Clean-room XEASY/CARA `.prot` chemical-shift and 2D/3D/4D `.peaks` round-trip with `NMR-STAR v3`, `NEF v1.1`, and Peak `TSV` |
 | **Dynamics & Exchange** | `relax` / `modelfree` / `cest` / `cpmg` / `exchange-state` / `csp` | Batched GPU $R_1$/$R_2$/hetNOE, Lipari–Szabo `M1`–`M5` $S^2$, Bloch–McConnell `CEST`, Baldwin `CPMG`, Bayesian `BIC` excited-state classifier, and tight-binding `CSP` $K_d$ |
 | **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `reaction` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`/`qm-fit`/`dossier`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), time-resolved `reaction` (`drift`/`fit`/`mcr`/`vtna`/`eyring`), and 2D structure + `GNN`/`HOSE` shift prediction |
-| **Services & AI** | `serve` / `mcp` / `mcp-config` | Self-hosted loopback REST job dashboard (`serve`) and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
+| **Services & AI** | `dag` / `serve` / `mcp` / `mcp-config` | Content-addressed `ferric-dag-v1` workflow compiler/runner/cache cleaner (`dag`), self-hosted loopback REST job dashboard (`serve`), and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
 | **Benchmarks & Data** | `fetch-bmrb` / `priors` / `simulate` / `score` / `benchmark` / `benchmark-suite` / `real-benchmark` / `e2e-benchmark` | Rate-limited Public Domain BMRB archive downloader, prior builder, volumetric physics simulator, permutation-invariant scorer, and CI benchmark suites |
 
 ### Core Subcommand Syntax & Examples
@@ -254,6 +254,14 @@ ferric export-fig --out-dir docs/assets [--panel all|hsqc|strips|pdb-s2|nmr1d-st
 
 # Self-hosted loopback HTTP REST job service & browser dashboard
 ferric serve --bind 127.0.0.1:8080 --storage ./jobs
+
+# Typed workflow DAG preset emission, validation, ferric-dag-v1 compilation, deterministic execution & cache eviction
+ferric dag preset backbone -o ./out/backbone_dag.json
+ferric dag validate --in ./out/backbone_dag.json --json
+ferric dag compile --in ./out/backbone_dag.json -o ./out/backbone_manifest.json
+ferric dag run --in ./out/backbone_manifest.json --out-dir ./out/dag_run --data-dir ./data --star ./data/shifts.str --peaks ./data/peaks.tsv --nef ./data/session.nef --seq ./data/protein.fasta --cache ./out/dag_cache.json --cache-max-bytes 67108864 --cache-max-entries 256 --dry-run --demo --seed 0 --runs 4 --steps 250 --json-out ./out/dag_trace.json
+ferric dag clean --cache ./out/dag_cache.json --max-bytes 33554432 --max-entries 128
+ferric dag clean --cache ./out/dag_cache.json --all
 
 # Sandboxed JSON-RPC 2.0 MCP server (default --mode read-only; prefer NMR_MCP_BEARER_TOKEN >= 32 chars over ps-visible --token argv;
 # omitting both on --transport http auto-generates a 256-bit 64-hex-char OS CSPRNG token emitted on stderr) & client config generator

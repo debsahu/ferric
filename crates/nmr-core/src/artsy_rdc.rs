@@ -108,6 +108,12 @@ impl ArtsyQualityFlag {
     }
 }
 
+/// Maximum permitted Monte Carlo resampling trials per `ARTSY` peak (`22.9:P2-1`).
+pub const MAX_ARTSY_MC_TRIALS: usize = 200_000;
+
+/// Maximum permitted peak pairs in batch `ARTSY` extraction (`22.9:P2-2`).
+pub const MAX_ARTSY_PEAKS: usize = 10_000;
+
 /// Configuration for `ARTSY` coupling inversion, baseline subtraction, and uncertainty estimation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ArtsyConfig {
@@ -175,6 +181,12 @@ impl ArtsyConfig {
             return Err(format!(
                 "invalid ARTSY j_iso_default_sigma_hz ({}); must be finite and >= 0",
                 self.j_iso_default_sigma_hz
+            ));
+        }
+        if self.mc_trials > MAX_ARTSY_MC_TRIALS {
+            return Err(format!(
+                "invalid ARTSY mc_trials ({}); exceeds MAX_ARTSY_MC_TRIALS ({MAX_ARTSY_MC_TRIALS})",
+                self.mc_trials
             ));
         }
         if !self.delta_r2_s_inv.is_finite() {
@@ -933,6 +945,12 @@ pub fn extract_artsy_from_spectra_2d(
     if peaks.is_empty() {
         return Err("extract_artsy_from_spectra_2d requires at least one peak target".to_string());
     }
+    if peaks.len() > MAX_ARTSY_PEAKS {
+        return Err(format!(
+            "extract_artsy_from_spectra_2d peak count ({}) exceeds MAX_ARTSY_PEAKS ({MAX_ARTSY_PEAKS})",
+            peaks.len()
+        ));
+    }
     validate_paired_spectra_2d(ref_spec, att_spec, cfg)?;
 
     let (sigma_vox_ref, sigma_vox_att) = resolve_pair_noise_2d(ref_spec, att_spec, cfg)?;
@@ -996,6 +1014,12 @@ pub fn extract_artsy_aligned_and_isotropic_spectra_2d(
             "extract_artsy_aligned_and_isotropic_spectra_2d requires at least one peak target"
                 .to_string(),
         );
+    }
+    if peaks.len() > MAX_ARTSY_PEAKS {
+        return Err(format!(
+            "extract_artsy_aligned_and_isotropic_spectra_2d peak count ({}) exceeds MAX_ARTSY_PEAKS ({MAX_ARTSY_PEAKS})",
+            peaks.len()
+        ));
     }
     validate_paired_spectra_2d(aligned_ref, aligned_att, cfg)?;
     validate_paired_spectra_2d(iso_ref, iso_att, cfg)?;

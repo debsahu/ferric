@@ -619,3 +619,97 @@ fn test_cli_p1_4_cache_probes_non_executable_stage_and_p2_3_symlink_rejection() 
         );
     }
 }
+
+#[test]
+fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
+    let tmp = ScopedTempDir::new("cache_clean");
+    let dag_path = tmp.path.join("metab_dag.json");
+    let cache_path = tmp.path.join("dag_cache.json");
+
+    assert!(Command::new(ferric_bin())
+        .args([
+            "dag",
+            "preset",
+            "metabolomics",
+            "-o",
+            &dag_path.to_string_lossy()
+        ])
+        .status()
+        .expect("preset")
+        .success());
+
+    // Dry-run populates cache with 4 entries.
+    assert!(Command::new(ferric_bin())
+        .args([
+            "dag",
+            "run",
+            "--in",
+            &dag_path.to_string_lossy(),
+            "--dry-run",
+            "--cache",
+            &cache_path.to_string_lossy(),
+        ])
+        .status()
+        .expect("dry-run")
+        .success());
+    let loaded1: Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache")).expect("parse");
+    assert_eq!(loaded1["entries"].as_object().expect("entries").len(), 4);
+
+    // `ferric dag clean --cache ... --max-entries 2` prunes down to 2 entries.
+    let clean_cap = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &cache_path.to_string_lossy(),
+            "--max-entries",
+            "2",
+        ])
+        .output()
+        .expect("dag clean --max-entries 2");
+    assert!(
+        clean_cap.status.success(),
+        "clean failed: {}",
+        String::from_utf8_lossy(&clean_cap.stderr)
+    );
+    let loaded2: Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache2"))
+            .expect("parse");
+    assert_eq!(loaded2["entries"].as_object().expect("entries").len(), 2);
+
+    // Inline `--cache-max-entries 1` during `ferric dag run --dry-run` caps cache to 1 entry.
+    let run_cap = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "run",
+            "--in",
+            &dag_path.to_string_lossy(),
+            "--dry-run",
+            "--cache",
+            &cache_path.to_string_lossy(),
+            "--cache-max-entries",
+            "1",
+        ])
+        .output()
+        .expect("dag run --cache-max-entries 1");
+    assert!(run_cap.status.success());
+    let loaded3: Value =
+        serde_json::from_str(&fs::read_to_string(&cache_path).expect("read cache3"))
+            .expect("parse");
+    assert_eq!(loaded3["entries"].as_object().expect("entries").len(), 1);
+
+    // `ferric dag clean --cache ... --all` removes the cache file.
+    let clean_all = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &cache_path.to_string_lossy(),
+            "--all",
+        ])
+        .output()
+        .expect("dag clean --all");
+    assert!(clean_all.status.success());
+    assert!(!cache_path.exists());
+}
