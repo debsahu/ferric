@@ -4,6 +4,30 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.23.0]: 2026-12-25
+
+### Clean-Room XEASY / CARA `.prot` & `.peaks` Interchange (`T36.1`) & Explicit `DataOrigin` Isolation
+
+- **Clean-Room XEASY / CARA Interchange (`crates/nmr-core/src/xeasy_io.rs`, `crates/nmr-core/src/nef.rs`, `crates/nmr-cli/src/xeasy_cmd.rs`):**
+  - Implemented clean-room readers and writers for openly documented XEASY/CARA `.prot` chemical-shift tables and 2D/3D/4D `.peaks` lists (Bartels et al., *J. Biomol. NMR* 1995; open CARA format specification), preserving atom/residue numbering, shift uncertainties, peak volumes/intensities, integration codes, `#INAME` axis permutations, continuation lines, folded peaks, and comment/ambiguity metadata.
+  - Supports lossless conversion to/from `ShiftList`, `Peak`, NMR-STAR v3, and NEF v1.1 (including case-sensitive `NhH`/`ChH`/`hCH`/`HhC` experiment codes, `HN`/`HC` NEF nuclei, multi-chain guards, and single-source-of-truth atom-ID remapping). Zero proprietary binaries, source files, or parameter files consulted; zero forbidden product names.
+  - Wired into `ferric` CLI (`.prot`/`.peaks` import and export subcommands, documented in `docs/manual/06-mcp-and-cli-reference.md`) and `nmr-gui` drag-and-drop / export menus.
+- **Explicit `DataOrigin` Propagation & Demo Isolation (`crates/nmr-gui/src/{workbook.rs,main.rs}`, `crates/nmr-core/src/session.rs`):**
+  - Added `DataOrigin::{User, Demo, Simulated}` tracking across sequence, reference shifts, 2D/3D spectra, workbook pages, `c13_picked_dataset`, picked/box-picked peaks, undo/redo snapshots, and NEF session persistence (`_nmrassign_workbench.peaks_origin`), ensuring demo or simulated data can never contaminate exported `.prot`/`.peaks` files.
+  - Added `install_user_c13_dataset` so loading a user 13C-detected TSV (CON, CACO, CANCO, CBCACON) after the demo clears demo peaks, spin systems, and spectra/pages while preserving any user-owned sequence and peaks (matching empty-app `.prot` export byte-for-byte in both load orders and via file path).
+- **Note on Bundled Example Projects:**
+  - Bundled `protein-ubiquitin-backbone` and `protein-gb1-idp-hn` example projects continue loading via `load_from_reference` (`reference_origin = User`, `peaks_origin = Simulated`), so their shifts remain exportable as `.prot` while simulated peaks are excluded from `.peaks` export.
+- **Roadmap Hygiene (`TODO.md`):**
+  - Marked `T35.1`–`T35.5` (`v0.22.0`–`v0.22.2`) and `T36.1` (`v0.23.0`) complete.
+- **Review & Verified Pre-Release Gates:**
+  - `t36_1_xeasy_cara` R10 (`bc66f69`): **`commit=GO, release=GO`**.
+  - Release `--workspace` (`nmr-gpu` run alone): **`166 suites, 1,820 passed, 0 failed, 9 ignored`** (`ws`: `150 suites, 1,752 passed, 0 failed, 7 ignored`; `nmr-gpu`: `16 suites, 68 passed, 0 failed, 2 ignored`).
+  - `fmt`, native & `wasm32` `clippy -D warnings`, `build_docs_manual.py --check` (`15` pages, `431` links), `check_docs_cli_flags.py --check` (`1623` flags, `52` subcommands), `Cargo.lock` internal crates only, and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2% (243/346)`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.330 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed (`real-benchmark`, raw Bruker FIDs): `standard=58.8% (94/160)` (`rec=36.9%`, `HC_prec=96.6% [57/59]`, `4.4 s`), `evo-graph=64.4% (103/160)` (`rec=40.4%`, `HC_prec=100.0% [59/59]`, `2.6 s`).
+
+---
+
 ## [0.22.3]: 2026-12-25
 
 ### Embedded-HOSE Disagreement Guard (`S2`) & `--hose-table` Exemption
