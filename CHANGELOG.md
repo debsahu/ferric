@@ -4,6 +4,36 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.22.2]: 2026-12-25
+
+### `NMRexp` Co-Trained `1H`/`13C` `K=8` GNN Ensemble, Clean `M6` Calibration & `QM9-NMR` Provenance
+
+- **Stage 2 `K=8` Warm-Start `1H`/`13C` Co-Trained Bundle (`crates/nmr-core/data/nmr_gnn_v2.bin`):**
+  - Warm-started `K=8` (`4x Arm2 + 4x CompactVN_r32`, `108`-dim node / `18`-dim edge features) from `v0.19.4` base trunks (Stage 1 DFT-pretrained on **`QM9-NMR`**, `CC-BY-4.0`, NOMAD `10.17172/NOMAD/2021.10.16-1`, `126,902` `mPW1PW91/6-311+G(2d,p)` records over `C/H/O/N/F`, `<= 9` heavy atoms) on gold `NMRShiftDB2` (`CC0`, `33,687` records / `30,571` unique `InChIKey-14`) + firewalled **`NMRexp`** (`CC-BY-4.0`, Wang & Zhu 2025, DOI `10.5281/zenodo.17296666`) strict Hungarian teacher pseudo-labels (`197,553` `13C` / `1,264,402` atom labels; `162,767` `1H` / `465,173` non-labile `C-H` labels).
+  - Shipped bundle: **`5,429,070` B** (SHA-256 `a7907981e6b31c1ee4391217b4162311d43a65b50bf4f8ea9437c7f9f18c4d80`); int8 post-training-quantized (PTQ) from FP32 epochs 7–9 (**not** QAT). Combined embedded `1H`/`13C` assets with `nmr_hose_v2.onmr` (`2,003,464` B, SHA-256 `8fffbf01...`, `200,344` entries) and gold-only `nmr_train_scaffolds_v2.bin` (`59,872` B, SHA-256 `c7b3fe1b...`, `7,482` cyclic hashes) total **`7,492,406` B (`7.15 MiB` / `7.49 MB` `<= 8.0 MB`)**.
+  - **Clean `M6_alea_epi_hose_scaf_ens` Student-*t*(ν=5) calibration:** Refit strictly on `3,482` clean `inner_val_non_pep` records after excluding all `96` unique `InChIKey-14` (`112` records) present in `NMRexp` candidate files (`13C`: `s_al=0.9487`, `s_ep=1.2103`, `s_hose_hit=0.9641`, `s_novel=1.1362`, `disagree_scale=1.9220`; `1H C-H`: `s_al=0.9479`, `s_ep=1.5157`, `s_hose_hit=1.1445`, `s_novel=1.2221`, `disagree_scale=0.8498`; `1H X-H`: `s_al=2.5186`, `s_ep=3.0080`, `s_novel=0.8876`).
+  - **Exact overlap accounting:** `gold` has `0` overlap with `excl_9743` and `Holdout C 250`, and `5` keys in `nmrexp_540` (`FZUGPQWGEGAKET`, `LDZLXQFDGRCELX`, `MSHFRERJPWKJFX`, `TVZIWRMELPWPPR`, `WJKVFIFBAASZJX`, excluded from clean `test_300` evaluation). `weak` has `0` overlap with `Holdout C 250`.
+- **Verified Before / After Benchmarks (`v0.19.4` → `v0.22.2`):**
+  - **`Holdout C` (`250` mols, `5,370` `13C`, `3,752` finite `1H`; 4,000-resample paired bootstrap 95% CIs):**
+    - `gnn`: `13C` `1.8465 → 1.8294 ppm` (`Δ=-0.0170`, CI `[-0.0253, -0.0086]`, sig.; 2σ `89.61%`), `1H` `0.1696 → 0.1657 ppm` (`Δ=-0.0038`, CI `[-0.0050, -0.0027]`, sig.; 2σ `93.63%`).
+    - Default `ensemble`: `13C` `1.8717 → 1.8622 ppm` (`Δ=-0.0095`, CI `[-0.0210, +0.0047]`, **not** sig.; 2σ `89.39%`), `1H` `0.1706 → 0.1671 ppm` (`Δ=-0.0035`, CI `[-0.0047, -0.0024]`, sig.; 2σ `94.00%`).
+    - **Truly unseen scaffolds (`n=87` mols absent from both gold and `NMRexp`):** `gnn` `13C` `2.1741 → 2.1599` (`[-0.0277, -0.0001]`), `1H` `0.2144 → 0.2121` (`[-0.0043, -0.0004]`); `ensemble` `13C` `2.1741 → 2.1646` (`[-0.0234, +0.0050]`, **not** sig.), `1H` `0.2152 → 0.2131` (`[-0.0040, -0.0004]`).
+  - **Clean `test_300_checked.csv` (overlap keys dropped):** `gnn` `13C` (`n=133`/`1,845`) `1.0698 → 0.9880 ppm`, `1H` nl (`n=140`/`2,567`) `0.1050 → 0.0993 ppm`; `ensemble` `13C` `1.0881 → 1.0056 ppm`, `1H` nl `0.1059 → 0.1000 ppm`.
+  - **`Holdout C` atom-level Hungarian assignment:** `gnn` `13C` exact atom `63.54% → 64.51%` (exact-mol `11.6% → 15.2%`), `1H` exact atom `53.33% → 54.13%` (exact-mol `12.0% → 13.2%`); `ensemble` `13C` `63.46% → 64.10%` (exact-mol `11.2% → 14.0%`), `1H` `52.72% → 53.89%` (exact-mol `10.4% → 12.8%`).
+  - **`google_nmr_20` hard-decoy structure ranking (`7` targets):** closed-loop `ferric elucidate` Top-1 **`4/7 → 5/7`** (`Target 17` rank `2 [0.3144] → 1 [0.9244]`, `+0.610` posterior; fixed-scale Top-1 `5/7 → 6/7`).
+- **Scripts, Regression Pin & Documentation:**
+  - Added parameterized, fail-closed `scripts/train_nmrexp_h1c13_cotrain.py` (reads `r["labels"]`, fails closed on missing/empty overlap candidate files or `meta.json` count mismatches; documents that shipped checkpoints were originally selected on all `3,594` records prior to clean `M6` refit on `3,482`).
+  - Added `crates/nmr-core/tests/fixtures/spec26_v0222_gnn_baseline.json` pinning `nmr_gnn_v2.bin` SHA-256 and unrounded `< 1e-4 ppm` (`< 2e-5` sd) cross-architecture GNN/ensemble parity while keeping `spec26_invariance_baseline.json` untouched for features and `HOSE`.
+  - Updated `THIRD_PARTY.md`, `REFERENCES.md`, Manual Ch. 5/7/10, Spec 22 (`§2.3` current assets table above historical `V0190-SYNC` block), `README.md`, `docs/assets/08_chem_structure_link.svg`, and `nmr_gnn_tests.rs`.
+  - **Known pre-existing caveat (`S2`, deferred):** On rare discordant entries, empirical-Bayes HOSE fusion can override an accurate GNN prediction (e.g., `C=CC/N=C(\C)c1ccccc1` imine `CH3`: GNN `16.2`, HOSE `70.1`, ensemble `41.8 ppm`).
+- **Review & Verified Pre-Release Gates:**
+  - `v0222_h1c13_gnn` R3 (`9eb7b62`): **`commit=GO, release=GO`**.
+  - Release `--workspace`: **`164 suites, 1,789 passed, 0 failed, 9 ignored`**; `fmt`, native & `wasm32` `clippy -D warnings`, `build_docs_manual.py --check` (`15` pages, `431` links), `check_docs_cli_flags.py --check` (`1608` flags, `62` constants), `py_compile`, `Cargo.lock` internal crates only, and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2% (243/346)`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.324 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed (`real-benchmark`, raw Bruker FIDs): `standard=58.8% (94/160)` (`rec=36.9%`, `HC_prec=96.6% [57/59]`), `evo-graph=64.4% (103/160)` (`rec=40.4%`, `HC_prec=100.0% [59/59]`).
+
+---
+
 ## [0.22.1]: 2026-12-25
 
 ### Embedded `NMRexp` `19F` / `31P` / `11B` / `29Si` GNN Ensembles & Fail-Closed Guard Hardening

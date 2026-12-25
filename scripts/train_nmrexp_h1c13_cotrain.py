@@ -27,7 +27,10 @@ Note on base trunks, quantization & clean calibration:
   shipped int8 weights are therefore post-training-quantized (PTQ) FP32, not QAT.
 - `M6_alea_epi_hose_scaf_ens` Student-t5 calibration excludes all `96` unique
   `inner_val_non_pep` `InChIKey-14` (`112` records) present in `NMRexp` candidate files
-  (`3,594 -> 3,482` clean records).
+  (`3,594 -> 3,482` clean records). Note: shipped `v0.22.2` checkpoints were originally
+  selected on all `3,594` `inner_val_non_pep` records (before clean `M6` refit on `3,482`);
+  rerunning this script selects checkpoints on the `3,482` clean records and is therefore
+  not an exact byte-for-byte reproduction.
 """
 
 from __future__ import annotations
