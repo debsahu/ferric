@@ -7189,6 +7189,59 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn install_user_c13_dataset(&mut self, ds: C13PickedDataset) {
+        self.clear_joint_route_state();
+        self.clear_demo_shifts_if_present();
+        // When a user loads a 13C-detected TSV while built-in demo peaks/spectra are still
+        // loaded, clear demo peaks, spin systems, and 2D/3D spectra/pages so demo data neither
+        // blocks export nor receives the user's 13C assignment labels (R9 B1). Preserve any
+        // user-owned sequence and user-owned peaks.
+        if self.peaks_origin == DataOrigin::Demo {
+            self.clear_peaks();
+            self.truth = None;
+            self.systems.clear();
+            self.u_mat = None;
+            self.p_mat = None;
+            self.selected_ss = None;
+            self.selected_res = None;
+            self.metrics = None;
+            self.qc_report = None;
+            self.peak_2d_labels.clear();
+            self.loaded_xeasy_peak_lists.clear();
+        }
+        if self.hsqc_origin == DataOrigin::Demo || self.workbook.pages_2d.iter().any(|p| p.is_demo)
+        {
+            self.workbook.evict_demo_2d_pages();
+            if self.workbook.pages_2d.is_empty() {
+                self.hsqc_spec = None;
+                self.hsqc_arc = Arc::new(Vec::new());
+                self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
+                self.hsqc_origin = DataOrigin::User;
+                self.primary_2d_label = "15N-HSQC".to_string();
+                self.primary_2d_visible = true;
+                self.water_undo_2d = None;
+                self.overlay_layers.clear();
+            } else if let Some(pg) = self.workbook.pages_2d.get(self.workbook.active_2d_idx) {
+                self.hsqc_origin = pg.spec_origin;
+                self.hsqc_spec = Some(pg.spec.clone());
+                self.hsqc_arc = Arc::clone(&pg.data_arc);
+                self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
+            }
+        }
+        if self.cubes_3d_origin == DataOrigin::Demo {
+            self.clear_named_3d_slots();
+            self.cubes_3d.clear();
+            self.active_cube_idx = None;
+            self.peaks_3d.clear();
+            self.water_undo_3d = None;
+            self.extra_3d_count = 0;
+            self.cubes_3d_origin = DataOrigin::User;
+        }
+        self.set_c13_picked(Some(ds), DataOrigin::User);
+        self.regime_kind = GuiRegimeKind::Idp13C;
+        self.workspace_mode = WorkspaceMode::ProteinNmr;
+    }
+
     fn clear_demo_c13_if_present(&mut self) {
         if self.c13_picked_origin == DataOrigin::Demo {
             self.set_c13_picked(None, DataOrigin::User);
@@ -9647,12 +9700,8 @@ impl NmrWorkbenchApp {
                     if let Some(ds) = parse_gui_c13_tsv_str(trimmed) {
                         let n_con = ds.con_roots.len();
                         let n_strip = ds.strip_peaks.len();
-                        self.clear_joint_route_state();
-                        self.clear_demo_shifts_if_present();
-                        self.set_c13_picked(Some(ds), DataOrigin::User);
-                        self.regime_kind = GuiRegimeKind::Idp13C;
-                        self.workspace_mode = WorkspaceMode::ProteinNmr;
-                        if !self.sequence.is_empty() {
+                        self.install_user_c13_dataset(ds);
+                        if !self.sequence.is_empty() && self.sequence_origin != DataOrigin::Demo {
                             self.run_assignment();
                         } else {
                             self.status_msg = format!(
@@ -10328,11 +10377,7 @@ impl NmrWorkbenchApp {
                         if let Some(ds) = parse_gui_c13_tsv_str(&raw_txt) {
                             let n_con = ds.con_roots.len();
                             let n_strip = ds.strip_peaks.len();
-                            self.clear_joint_route_state();
-                            self.clear_demo_shifts_if_present();
-                            self.set_c13_picked(Some(ds), DataOrigin::User);
-                            self.regime_kind = GuiRegimeKind::Idp13C;
-                            self.workspace_mode = WorkspaceMode::ProteinNmr;
+                            self.install_user_c13_dataset(ds);
                             self.status_msg = format!(
                                 "Loaded 13C-IDP TSV from {} ({n_con} CON roots, {n_strip} 3D peaks)",
                                 p.display()
@@ -12209,12 +12254,17 @@ impl NmrWorkbenchApp {
             prot
         });
 
+        let excl_label = if self.peaks_origin == DataOrigin::Demo {
+            "demo"
+        } else {
+            "simulated"
+        };
         if prot_opt.is_none() && peak_lists.is_empty() {
             self.status_msg = if is_demo_data {
                 "Demo data is loaded; load your own shifts or peaks to export as XEASY/CARA.".into()
             } else if skipped_sim_count > 0 {
                 format!(
-                    "No user chemical shifts or measured peaks available to export as XEASY/CARA (excluded {skipped_sim_count} simulated peak(s))."
+                    "No user chemical shifts or measured peaks available to export as XEASY/CARA (excluded {skipped_sim_count} {excl_label} peak(s))."
                 )
             } else {
                 "No user chemical shifts or measured peaks available to export as XEASY/CARA".into()
@@ -12299,7 +12349,7 @@ impl NmrWorkbenchApp {
         self.exported_in_session = true;
 
         let sim_note = if skipped_sim_count > 0 {
-            format!(" (excluded {skipped_sim_count} simulated peak(s))")
+            format!(" (excluded {skipped_sim_count} {excl_label} peak(s))")
         } else {
             String::new()
         };
@@ -37479,6 +37529,186 @@ HSQC\t7.890\t122.100\t.\t1
             list_files(&dir, "peaks").is_empty(),
             "B5: reopened session must NOT export demo peaks: {:?}",
             list_files(&dir, "peaks")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_t36_1_r10_c13_tsv_after_demo_both_orders_match_empty_app() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferric_xeasy_gui_r10_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("r10").to_string_lossy().into_owned();
+        let prot_out = dir.join("r10.prot");
+        let ctx = eframe::egui::Context::default();
+
+        // 5-residue IDP sequence (A-T-G-S-K) with realistic C'-detected CON/CACO/CANCO/CBCACON peaks
+        let seq_fasta = ">idp5\nATGSK\n";
+        let c13_tsv = "\
+# exp\tdim1\tdim2\tdim3\tsign\theight
+CON\t177.20\t114.50\t.\t1\t1200.0
+CON\t174.10\t109.20\t.\t1\t1150.0
+CON\t173.40\t116.80\t.\t1\t1180.0
+CON\t174.60\t121.40\t.\t1\t1100.0
+CACO\t177.20\t52.40\t.\t1\t950.0
+CACO\t174.10\t61.80\t.\t1\t920.0
+CACO\t173.40\t45.10\t.\t1\t960.0
+CACO\t174.60\t58.30\t.\t1\t910.0
+CANCO\t177.20\t114.50\t52.40\t1\t650.0
+CANCO\t174.10\t109.20\t61.80\t1\t630.0
+CANCO\t173.40\t116.80\t45.10\t1\t640.0
+CANCO\t174.60\t121.40\t58.30\t1\t620.0
+CBCACON\t177.20\t114.50\t19.10\t1\t520.0
+CBCACON\t174.10\t109.20\t69.60\t1\t510.0
+CBCACON\t174.60\t121.40\t63.70\t1\t500.0
+";
+
+        let clear_dir = |d: &std::path::Path| {
+            for entry in std::fs::read_dir(d).unwrap().flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        };
+
+        // Baseline: empty app -> 13C TSV -> 5-res sequence -> Run Assignment -> export .prot
+        clear_dir(&dir);
+        let mut app_empty = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_empty.load_text_in_memory(c13_tsv, "idp5_c13.tsv");
+        app_empty.load_text_in_memory(seq_fasta, "idp5.fasta");
+        app_empty.run_assignment();
+        app_empty.export_xeasy_action(&ctx);
+        assert!(
+            prot_out.is_file(),
+            "empty app must export .prot (status={})",
+            app_empty.status_msg
+        );
+        let baseline_prot = std::fs::read_to_string(&prot_out).unwrap();
+        let baseline_parsed = nmr_core::xeasy_io::parse_prot_str(&baseline_prot).unwrap();
+        assert!(
+            baseline_parsed.assigned_count() > 0,
+            "baseline .prot must have assigned shifts"
+        );
+
+        // Order A: Demo -> 13C TSV -> 5-res sequence -> Run Assignment -> export .prot
+        clear_dir(&dir);
+        let mut app_a = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_a.load_builtin_demo_suite();
+        app_a.load_text_in_memory(c13_tsv, "idp5_c13.tsv");
+        assert!(
+            app_a.peaks.is_empty(),
+            "Order A: demo peaks must be cleared"
+        );
+        assert!(
+            app_a.systems.is_empty(),
+            "Order A: demo spin systems must be cleared"
+        );
+        assert!(
+            app_a.hsqc_spec.is_none(),
+            "Order A: demo 2D spectrum must be cleared"
+        );
+        assert!(
+            app_a.workbook.pages_2d.iter().all(|p| !p.is_demo),
+            "Order A: demo 2D pages must be evicted"
+        );
+        assert!(
+            app_a.cubes_3d.is_empty() && app_a.hncacb_3d.is_none() && app_a.hnco_3d.is_none(),
+            "Order A: demo 3D spectra must be cleared"
+        );
+        app_a.load_text_in_memory(seq_fasta, "idp5.fasta");
+        app_a.run_assignment();
+        app_a.export_xeasy_action(&ctx);
+        assert!(
+            prot_out.is_file(),
+            "Order A must export .prot (status={})",
+            app_a.status_msg
+        );
+        let prot_a = std::fs::read_to_string(&prot_out).unwrap();
+        assert_eq!(
+            prot_a, baseline_prot,
+            "Order A .prot must match empty-app baseline"
+        );
+
+        // Order B: Demo -> 5-res sequence -> 13C TSV -> Run Assignment -> export .prot
+        clear_dir(&dir);
+        let mut app_b = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_b.load_builtin_demo_suite();
+        app_b.load_text_in_memory(seq_fasta, "idp5.fasta");
+        app_b.load_text_in_memory(c13_tsv, "idp5_c13.tsv");
+        assert!(
+            app_b.peaks.is_empty(),
+            "Order B: demo peaks must be cleared"
+        );
+        assert!(
+            app_b.systems.is_empty(),
+            "Order B: demo spin systems must be cleared"
+        );
+        assert!(
+            app_b.hsqc_spec.is_none(),
+            "Order B: demo 2D spectrum must be cleared"
+        );
+        assert!(
+            app_b.workbook.pages_2d.iter().all(|p| !p.is_demo),
+            "Order B: demo 2D pages must be evicted"
+        );
+        assert!(
+            app_b.cubes_3d.is_empty() && app_b.hncacb_3d.is_none() && app_b.hnco_3d.is_none(),
+            "Order B: demo 3D spectra must be cleared"
+        );
+        app_b.run_assignment();
+        app_b.export_xeasy_action(&ctx);
+        assert!(
+            prot_out.is_file(),
+            "Order B must export .prot (status={})",
+            app_b.status_msg
+        );
+        let prot_b = std::fs::read_to_string(&prot_out).unwrap();
+        assert_eq!(
+            prot_b, baseline_prot,
+            "Order B .prot must match empty-app baseline"
+        );
+
+        // File-path loader (`load_path_auto`) uses the same helper and clears demo peaks/spectra
+        clear_dir(&dir);
+        let tsv_path = dir.join("idp5_c13.tsv");
+        std::fs::write(&tsv_path, c13_tsv).unwrap();
+        let mut app_c = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            path_input: tsv_path.to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        app_c.load_builtin_demo_suite();
+        app_c.load_text_in_memory(seq_fasta, "idp5.fasta");
+        app_c.load_path_auto();
+        assert!(
+            app_c.peaks.is_empty(),
+            "load_path_auto: demo peaks must be cleared"
+        );
+        assert!(
+            app_c.hsqc_spec.is_none(),
+            "load_path_auto: demo 2D spectrum must be cleared"
+        );
+        assert!(app_c.workbook.pages_2d.iter().all(|p| !p.is_demo));
+        app_c.run_assignment();
+        app_c.export_xeasy_action(&ctx);
+        assert_eq!(
+            std::fs::read_to_string(&prot_out).unwrap(),
+            baseline_prot,
+            "load_path_auto .prot must match empty-app baseline"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
