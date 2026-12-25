@@ -1892,6 +1892,7 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
     };
 
     let calib = calibration_for_nucleus(gnn_opt, nucleus);
+    let use_hose_guard = opts.custom_hose.is_none();
     build_signals(
         prot_mol,
         protium_filter_mol,
@@ -1901,6 +1902,7 @@ pub fn try_predict_nmr_with_options_and_scaffolds(
         canon_sol,
         opts.mode,
         hose_tbl,
+        use_hose_guard,
         gnn_preds.as_ref(),
         calib,
     )
@@ -1994,6 +1996,7 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
         _ => (None, None),
     };
 
+    let use_hose_guard = opts.custom_hose.is_none();
     let c13 = build_signals(
         prot_mol,
         protium_filter_mol,
@@ -2003,6 +2006,7 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
         canon_sol,
         opts.mode,
         hose_tbl,
+        use_hose_guard,
         gnn_c.as_ref(),
         calibration_for_nucleus(gnn_opt, NmrNucleus::C13),
     )?;
@@ -2015,6 +2019,7 @@ pub fn try_predict_nmr_both_with_options_and_scaffolds(
         canon_sol,
         opts.mode,
         hose_tbl,
+        use_hose_guard,
         gnn_h.as_ref(),
         calibration_for_nucleus(gnn_opt, NmrNucleus::H1),
     )?;
@@ -2070,6 +2075,7 @@ fn predict_additivity_only(
         None,
         NmrPredictorMode::Additivity,
         None,
+        false,
         None,
         calibration_for_nucleus(None, nucleus),
     )
@@ -2081,15 +2087,21 @@ fn predict_additivity_only(
 }
 
 /// S2 HOSE-vs-GNN disagreement guard thresholds (tuned strictly on `inner_val_clean`,
-/// 3,482 non-peptide NMRShiftDB2 records excluding the 96 `NMRexp`-overlap keys).
+/// 3,482 non-peptide NMRShiftDB2 records excluding the 96 `NMRexp`-overlap keys;
+/// reproducible via `scripts/tune_s2_hose_guard.py`).
 ///
-/// Redescending Student-t / Cauchy M-estimation (Huber 1964; Lange, Little & Taylor 1989):
-/// given standardized discrepancy `z = |mu_gnn - mu_hose| / sqrt(sd_g^2 + var_h_eff)`:
+/// Redescending Student-t / Cauchy M-estimation (Huber 1964; Lange, Little & Taylor 1989).
+/// Applied **only** to the embedded `nmr_hose_v2.onmr` table (`use_hose_guard == true`);
+/// caller/user-supplied `--hose-table` tables are exempt so measured in-house library
+/// entries preserve exact Spec 26 §3.1 fusion and disagreement-inflated SD.
+///
+/// Given standardized discrepancy `z = |mu_gnn - mu_hose| / sqrt(sd_g^2 + var_h_eff)`:
 /// - `z <= HOSE_GUARD_Z_SAFE`: exact Spec 26 §3.1 inverse-variance fusion (`w_rob = 1.0`).
-/// - `HOSE_GUARD_Z_SAFE < z <= HOSE_GUARD_Z_REJECT`: C¹-smooth Cauchy/Student-t(ν=1)
-///   precision downweighting `w_rob = ν / (ν + (z - z_safe)^2)` on `inv_h`.
-/// - `z > HOSE_GUARD_Z_REJECT` (or non-finite): gross outlier rejection; falls back
-///   cleanly to `ShiftSource::Gnn` with `(gh.mu, sd_g_final, 0, None)`.
+/// - `HOSE_GUARD_Z_SAFE < z <= HOSE_GUARD_Z_REJECT`: C¹-smooth for `z <= 4.0` using
+///   Cauchy/Student-t(ν=1) precision downweighting `w_rob = ν / (ν + (z - z_safe)^2)` on `inv_h`.
+/// - `z > HOSE_GUARD_Z_REJECT` (or non-finite): discrete cutoff falling back cleanly to
+///   `ShiftSource::Gnn` with `(gh.mu, sd_g_final, 0, None)` (0.75 ppm median step, up to
+///   1.77 ppm on the 4 rejected ¹³C development atoms).
 const HOSE_GUARD_Z_SAFE: f64 = 1.0;
 const HOSE_GUARD_NU: f64 = 1.0;
 const HOSE_GUARD_Z_REJECT: f64 = 4.0;
@@ -2101,6 +2113,7 @@ fn fuse_gnn_and_hose(
     calib: NucleusCalib,
     s_novel_mult: f64,
     canon_sol: Option<&'static str>,
+    use_hose_guard: bool,
 ) -> (f64, f64, usize, ShiftSource, Option<String>) {
     let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
     let sd_g_final = if gh.is_novel {
@@ -2112,17 +2125,20 @@ fn fuse_gnn_and_hose(
     let var_h_eff =
         empirical_bayes_hose_var(nucleus, hh.level, hh.sd_raw_ppm, hh.count).clamp(1e-6, 1e4);
     let diff = gh.mu - hh.shift_ppm;
-    let z = diff.abs() / (var_g + var_h_eff).sqrt();
 
-    if !z.is_finite() || z > HOSE_GUARD_Z_REJECT {
-        return (gh.mu, sd_g_final, 0, ShiftSource::Gnn, None);
-    }
-
-    let w_rob = if z <= HOSE_GUARD_Z_SAFE {
-        1.0
+    let w_rob = if use_hose_guard {
+        let z = diff.abs() / (var_g + var_h_eff).sqrt();
+        if !z.is_finite() || z > HOSE_GUARD_Z_REJECT {
+            return (gh.mu, sd_g_final, 0, ShiftSource::Gnn, None);
+        }
+        if z <= HOSE_GUARD_Z_SAFE {
+            1.0
+        } else {
+            let dz = z - HOSE_GUARD_Z_SAFE;
+            HOSE_GUARD_NU / (HOSE_GUARD_NU + dz * dz)
+        }
     } else {
-        let dz = z - HOSE_GUARD_Z_SAFE;
-        HOSE_GUARD_NU / (HOSE_GUARD_NU + dz * dz)
+        1.0
     };
 
     // Spec 26 §3.1 inverse-variance fusion with robust precision weight `w_rob` on HOSE.
@@ -2164,6 +2180,7 @@ fn build_signals(
     canon_sol: Option<&'static str>,
     mode: NmrPredictorMode,
     hose_tbl: Option<&OnmrTables>,
+    use_hose_guard: bool,
     gnn_preds: Option<&HashMap<usize, GnnAtomHit>>,
     calib: NucleusCalib,
 ) -> Result<NmrPrediction, String> {
@@ -2288,9 +2305,15 @@ fn build_signals(
             (NmrPredictorMode::GnnOnly, None, _) => {
                 (add_mu, add_sd, 0, ShiftSource::Additivity, None)
             }
-            (NmrPredictorMode::Ensemble, Some(gh), Some(hh)) => {
-                fuse_gnn_and_hose(nucleus, gh, hh, calib, s_novel_mult, canon_sol)
-            }
+            (NmrPredictorMode::Ensemble, Some(gh), Some(hh)) => fuse_gnn_and_hose(
+                nucleus,
+                gh,
+                hh,
+                calib,
+                s_novel_mult,
+                canon_sol,
+                use_hose_guard,
+            ),
             (NmrPredictorMode::Ensemble, Some(gh), None) => {
                 let sd_g = (gh.sd * calib.gnn_sd_scale).clamp(1e-4, 100.0);
                 let sd_final = if gh.is_novel {
@@ -8924,6 +8947,7 @@ mod s2_hose_guard_tests {
             calib,
             calib.s_novel_ch,
             Some("CDCl3"),
+            true,
         );
         assert_eq!(src, ShiftSource::Ensemble);
         assert_eq!(lv, 5);
@@ -8960,7 +8984,7 @@ mod s2_hose_guard_tests {
         let unguarded_mu = (inv_g * gh.mu + inv_h * hh.shift_ppm) / (inv_g + inv_h);
 
         let (mu, sd, lv, src, sol) =
-            fuse_gnn_and_hose(NmrNucleus::C13, gh, hh, calib, calib.s_novel_ch, None);
+            fuse_gnn_and_hose(NmrNucleus::C13, gh, hh, calib, calib.s_novel_ch, None, true);
         assert_eq!(src, ShiftSource::Ensemble);
         assert_eq!(lv, 5);
         assert_eq!(sol, None);
@@ -8994,6 +9018,7 @@ mod s2_hose_guard_tests {
             calib,
             calib.s_novel_ch,
             Some("CDCl3"),
+            true,
         );
         assert_eq!(src, ShiftSource::Gnn);
         assert_eq!(lv, 0);
@@ -9013,12 +9038,89 @@ mod s2_hose_guard_tests {
             calib,
             calib.s_novel_ch,
             Some("CDCl3"),
+            true,
         );
         assert_eq!(src2, ShiftSource::Gnn);
         assert_eq!(lv2, 0);
         assert_eq!(sol2, None);
         assert!((mu2 - gh.mu).abs() < 1e-12);
         assert!((sd2 - gh.sd * calib.s_novel_ch).abs() < 1e-12);
+    }
+
+    #[test]
+    fn custom_hose_table_is_exempt_from_s2_guard() {
+        let calib = test_calib();
+        let gh = GnnAtomHit {
+            mu: 16.2,
+            sd: 1.4,
+            is_novel: false,
+        };
+        let hh = HoseLookupHit {
+            shift_ppm: 70.1,
+            sd_raw_ppm: 0.8,
+            count: 50,
+            level: 6,
+            from_solvent: true,
+        };
+        let (mu, sd, lv, src, sol) = fuse_gnn_and_hose(
+            NmrNucleus::C13,
+            gh,
+            hh,
+            calib,
+            calib.s_novel_ch,
+            Some("CDCl3"),
+            false,
+        );
+        assert_eq!(src, ShiftSource::Ensemble);
+        assert_eq!(lv, 6);
+        assert_eq!(sol.as_deref(), Some("CDCl3"));
+        assert!(
+            mu > gh.mu + 15.0,
+            "user-supplied HOSE entry must fuse without rejection: mu={mu:.3}"
+        );
+        assert!(
+            sd > gh.sd + 10.0,
+            "user-supplied HOSE disagreement must inflate SD: sd={sd:.3}"
+        );
+
+        // Embedded table still guards the imine CH3 end-to-end.
+        let omol = crate::chem_mol::parse_smiles(r"C=CC/N=C(\C)c1ccccc1").expect("parse imine");
+        let mol = AnalytMol::from(&omol);
+        let env = perceive_topological_env(&mol);
+        let ch3_idx = (0..env.atoms.len())
+            .find(|&i| env.atoms[i].element == "C" && env.atoms[i].h_count == 3)
+            .expect("CH3 carbon");
+        let ch3_code = all_hose_codes(&env, ch3_idx).last().cloned().unwrap();
+        let custom_tbl = OnmrTables {
+            c13: OnmrShiftTable {
+                hashes: vec![fnv1a_code_hash(NmrNucleus::C13, &ch3_code)],
+                shifts_centi_ppm: vec![7010],
+                sds_centi_ppm: vec![80],
+                counts: vec![50],
+            },
+            h1: OnmrShiftTable::default(),
+            solvent_c13: None,
+            solvent_h1: None,
+        };
+        let p_custom = predict_nmr_with_options(
+            &mol,
+            NmrNucleus::C13,
+            Some("CDCl3"),
+            &NmrPredictOptions {
+                mode: NmrPredictorMode::Ensemble,
+                custom_hose: Some(&custom_tbl),
+                custom_gnn: None,
+            },
+        );
+        let ch3_custom = p_custom
+            .signals
+            .iter()
+            .find(|s| s.group_label == "CH3")
+            .expect("custom CH3 signal");
+        assert_eq!(ch3_custom.source, ShiftSource::Ensemble);
+        assert_eq!(ch3_custom.sphere_level, 6);
+        assert!(ch3_custom.shift_ppm > 35.0);
+        assert!(ch3_custom.sd_ppm > 10.0);
     }
 
     #[test]
