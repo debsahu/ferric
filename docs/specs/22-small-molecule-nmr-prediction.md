@@ -84,6 +84,17 @@ Small-molecule ${}^{1}\text{H}$ and ${}^{13}\text{C}$ shift prediction (`nmr_cor
 
 ### 2.3 Shipped Binary Assets & Size Budget
 
+#### Current Shipped `v0.22.2` Assets (`K = 8`, `4x Arm2 + 4x CompactVN_r32`, Clean `M6`)
+
+| Artifact | Path | Exact Size | SHA-256 Digest |
+| :--- | :--- | ---: | :--- |
+| **`FERRIC_NMRGNN_V2` bundle** | `crates/nmr-core/data/nmr_gnn_v2.bin` | `5,429,070` B (`5.178 MiB`) | `a7907981e6b31c1ee4391217b4162311d43a65b50bf4f8ea9437c7f9f18c4d80` |
+| **Pruned `ONMR v2` HOSE table** | `crates/nmr-core/data/nmr_hose_v2.onmr` | `2,003,464` B (`1.911 MiB`) | `8fffbf01f3e7f9980604dbfacf7c96c2677f7651780104e1c04a6e2a6a09c5b8` (`200,344` entries: `122,171` `13C`, `41,408` `1H`, `26,854` solv `13C`, `9,911` solv `1H`) |
+| **Gold-only scaffold table** | `crates/nmr-core/data/nmr_train_scaffolds_v2.bin` | `59,872` B (`0.057 MiB`) | `c7b3fe1b52ca78c4174f1927975dc6c5e2d81137e72efd8f14b0cba9528cd1f1` (`7,482` cyclic hashes) |
+| **Combined Embedded Total** | `nmr_gnn_v2.bin + nmr_hose_v2.onmr + nmr_train_scaffolds_v2.bin` | **`7,492,406` B** (`7.15 MiB` / `7.49 MB`, `<= 8.0 MB`) | `PASS` |
+
+*Historical `v0.19.0` baseline (synced via `V0190-SYNC`, retained for longitudinal reference):*
+
 <!-- V0190-SYNC:BEGIN spec22_assets_table -->
 | Artifact | Path | Exact Size | SHA-256 Digest |
 | :--- | :--- | ---: | :--- |

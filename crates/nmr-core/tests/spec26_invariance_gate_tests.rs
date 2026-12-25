@@ -281,7 +281,7 @@ fn compare_signals_strict(
             continue;
         }
         if skip_non_hose && (e.source == "gnn" || e.source == "ensemble") {
-            // Checked strictly at `< 1e-6 ppm` rounded / `< 2e-5` sd against `spec26_v0222_gnn_baseline.json`.
+            // Checked unrounded at `< 1e-4 ppm` / `< 2e-5` sd against `spec26_v0222_gnn_baseline.json`.
             continue;
         }
         let unrounded_delta = (g.shift_ppm - e.shift_ppm).abs();
@@ -295,9 +295,17 @@ fn compare_signals_strict(
             max_rounded_delta = rounded_delta;
         }
         let sd_delta = (g.sd_ppm - e.sd_ppm).abs();
-        if rounded_delta >= 1e-6 || sd_delta >= 2e-5 {
+        // For the v0.22.2 GNN/ensemble pin (`skip_non_hose == false`), compare unrounded shifts
+        // with `< 1e-4 ppm` to avoid false `0.01 ppm` flips on x86/arm64 rounding boundaries
+        // (e.g. Ibuprofen c13_gnn 129.2950038910). Keep strict `< 1e-6` rounded for HOSE.
+        let shift_fail = if skip_non_hose {
+            rounded_delta >= 1e-6
+        } else {
+            unrounded_delta >= 1e-4
+        };
+        if shift_fail || sd_delta >= 2e-5 {
             eprintln!(
-                "[{mol_name}/{label}] value mismatch for atoms {atoms:?}: got={g:?} exp={e:?} rounded_delta={rounded_delta:.3e} sd_delta={sd_delta:.3e}"
+                "[{mol_name}/{label}] value mismatch for atoms {atoms:?}: got={g:?} exp={e:?} unrounded_delta={unrounded_delta:.3e} rounded_delta={rounded_delta:.3e} sd_delta={sd_delta:.3e}"
             );
             mismatches += 1;
         }
@@ -334,6 +342,7 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
     let v0222_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/spec26_v0222_gnn_baseline.json");
     let gnn_sha = nmr_core::torsion_db::sha256_hex(include_bytes!("../data/nmr_gnn_v2.bin"));
+    // Manual-only baseline regeneration switch; NEVER set `UPDATE_SPEC26_V0222_BASELINE=1` in CI.
     let write_v0222 = std::env::var("UPDATE_SPEC26_V0222_BASELINE").as_deref() == Ok("1");
     let mut new_v0222_mols = Vec::new();
     let v0222_baseline: Option<V0222GnnBaseline> = if write_v0222 {
@@ -351,7 +360,7 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
         Some(parsed)
     };
     let mut total_v0222_mismatches = 0usize;
-    let mut max_v0222_rounded = 0.0f64;
+    let mut max_v0222_unrounded = 0.0f64;
 
     for (mi, m) in baseline.molecules.iter().enumerate() {
         let mol = chem_mol::parse_smiles(&m.smiles)
@@ -429,9 +438,9 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
                 ("v0222_c13_gnn", &c13_gnn, &vm.c13_gnn),
                 ("v0222_c13_ensemble", &c13_ens, &vm.c13_ensemble),
             ] {
-                let (mm, rd, _, _, _) = compare_signals_strict(&m.name, label, got, exp, false);
+                let (mm, _, ud, _, _) = compare_signals_strict(&m.name, label, got, exp, false);
                 total_v0222_mismatches += mm;
-                max_v0222_rounded = max_v0222_rounded.max(rd);
+                max_v0222_unrounded = max_v0222_unrounded.max(ud);
             }
         }
     }
@@ -454,14 +463,14 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
     }
 
     println!(
-        "Spec 26 invariance gate: {} molecules, feature_mismatches={}, hose_meta_mismatches={}, hose_max_rounded_delta_ppm={:.3e}, hose_max_unrounded_delta_ppm={:.3e}, v0222_gnn_mismatches={}, v0222_max_rounded_delta_ppm={:.3e}, additivity_fallback_signals={}, additivity_max_delta_ppm={:.3}",
+        "Spec 26 invariance gate: {} molecules, feature_mismatches={}, hose_meta_mismatches={}, hose_max_rounded_delta_ppm={:.3e}, hose_max_unrounded_delta_ppm={:.3e}, v0222_gnn_mismatches={}, v0222_max_unrounded_delta_ppm={:.3e}, additivity_fallback_signals={}, additivity_max_delta_ppm={:.3}",
         baseline.molecule_count,
         total_feat_mismatches,
         total_sig_mismatches,
         max_rounded_delta,
         max_unrounded_delta,
         total_v0222_mismatches,
-        max_v0222_rounded,
+        max_v0222_unrounded,
         total_additivity,
         max_additivity_delta,
     );
@@ -477,10 +486,10 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
     );
     assert_eq!(
         total_v0222_mismatches, 0,
-        "expected 0 v0.22.2 GNN/ensemble mismatches (< 1e-6 ppm rounded, < 2e-5 sd), got {total_v0222_mismatches}"
+        "expected 0 v0.22.2 GNN/ensemble mismatches (< 1e-4 ppm unrounded, < 2e-5 sd), got {total_v0222_mismatches}"
     );
     assert!(
-        max_rounded_delta < 1e-6 && max_v0222_rounded < 1e-6,
-        "expected max rounded shift delta < 1e-6 ppm, got hose={max_rounded_delta:.3e} v0222={max_v0222_rounded:.3e}"
+        max_rounded_delta < 1e-6 && max_v0222_unrounded < 1e-4,
+        "expected hose rounded delta < 1e-6 ppm and v0222 unrounded delta < 1e-4 ppm, got hose={max_rounded_delta:.3e} v0222={max_v0222_unrounded:.3e}"
     );
 }
