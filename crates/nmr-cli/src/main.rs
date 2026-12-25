@@ -29,6 +29,7 @@ pub mod predict_shifts_cmd;
 pub mod project_cmd;
 pub mod reaction_cmd;
 pub mod relax_cmd;
+pub mod xeasy_cmd;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -253,6 +254,8 @@ fn usage() -> String {
        ferric structure       --pae-domains --af-structure <model.cif> --af-pae <pae.json> [--rdc <rdcs.tsv|nef>] [--pcs <pcs.tsv>] [--pre <pre.tsv>] [--noesy <inter_noe.tsv>] [--rdc-free-frac 0.20] [--ensemble-size 10] [--engine auto|gpu|cpu] -o <docked.pdb|docked.cif>\n\
        ferric nef-import      --in <project.nef> [--out-star <shifts.str>] [--out-peaks <peaks.tsv>]\n\
        ferric nef-export      --star <shifts.str> [--peaks <peaks.tsv>] --out <project.nef> [--name <entry>]\n\
+       ferric xeasy-import    --prot <file.prot> [--peaks <file.peaks>] [--out-star <shifts.str>] [--out-peaks <peaks.tsv>] [--out-nef <out.nef>] [--exp <EXP>]\n\
+       ferric xeasy-export    (--star <shifts.str> | --nef <in.nef>) [--peaks <peaks.tsv>] [--out-prot <out.prot>] [--out-peaks <out.peaks>]\n\
        ferric report          --star|--shifts <shifts.str|shifts.nef> [--peaks <peaks.tsv>] [--pdb <ensemble.pdb>] [--rdc <rdcs.tsv|rdcs.nef>] [--idp-propensity] [--temp-k 298.15] [--ph <f64>] --out <report.html> [--title <name>]\n\
        ferric pipeline        (--seq <SEQ|fasta|file.seq> (--hsqc <path> [--triple EXP=path ...] | --fid-hsqc <dir> [--fid-triple EXP=dir ...] | --fid <dir> | --peaks <peaks.tsv>) | --star <entry.str> | --nef <project.nef>) [--first-seq-id <N> | --start-res <N>] --out-dir <dir> [--regime globular|idp-13c|idp-joint|paramagnetic] [--hncacb-polarity auto|cb-negative|cb-positive] [--roots all|hnco] [--cas X=path ...] [--hncacon <path> ...] [--hncaconh <path>] [--metal-ligands <SPEC>] [--pdb <model.pdb>] [--pcs <pcs.tsv>] [--temp-k 298.15] [--ph <f64>] [--idp-propensity] [--recipe <json>] [--no-crop] [--lp] [--auto-phase] [--solver evo-graph|standard|bayes-sa] [--no-auto-ref] [--locks <SPEC>] [--method classical|neural] [--engine auto|gpu|cpu] [--fold] [--pdb-ref <ref.pdb>]\n\
        ferric serve           [--bind 127.0.0.1:8080] [--storage ./jobs]\n\
@@ -9974,6 +9977,8 @@ fn main() {
         "structure" => cmd_structure(&args[1..]),
         "nef-import" => cmd_nef_import(&args[1..]),
         "nef-export" => cmd_nef_export(&args[1..]),
+        "xeasy-import" => xeasy_cmd::run_xeasy_import_cli(&args[1..]),
+        "xeasy-export" => xeasy_cmd::run_xeasy_export_cli(&args[1..]),
         "report" => cmd_report(&args[1..]),
         "pipeline" => cmd_pipeline(&args[1..]),
         "serve" => cmd_serve(&args[1..]),

@@ -9191,6 +9191,18 @@ impl NmrWorkbenchApp {
             return;
         }
 
+        // Check XEASY/CARA `.prot` shift list or `.peaks` peak list (`T36.1`)
+        if lower_label.ends_with(".prot") {
+            self.load_xeasy_prot_text(trimmed, source_label);
+            return;
+        }
+        if lower_label.ends_with(".peaks")
+            || nmr_core::xeasy_io::looks_like_xeasy_peaks_str(trimmed)
+        {
+            self.load_xeasy_peaks_text(trimmed, source_label);
+            return;
+        }
+
         // Check 1D JCAMP-DX (`.jdx` / `.dx` / `.jcamp` / `##TITLE=`) or 1D `ppm\treal` trace TSV for Stack1dPanel
         if lower_label.ends_with(".jdx")
             || lower_label.ends_with(".dx")
@@ -9423,6 +9435,8 @@ impl NmrWorkbenchApp {
                                 "Loaded 13C-IDP TSV ({n_con} CON roots, {n_strip} 3D peaks) — load sequence/.str to assign"
                             );
                         }
+                    } else if nmr_core::xeasy_io::looks_like_prot_str(trimmed) {
+                        self.load_xeasy_prot_text(trimmed, source_label);
                     } else if !trimmed.lines().any(|l| l.contains('\t')) {
                         match nmr_core::sequence::parse_sequence_text(
                             trimmed,
@@ -9991,6 +10005,14 @@ impl NmrWorkbenchApp {
             "list" => match std::fs::read_to_string(p) {
                 Ok(txt) => self.load_sparky_list_text(&txt, &p.display().to_string()),
                 Err(e) => self.status_msg = format!("Sparky .list read error: {e}"),
+            },
+            "prot" => match std::fs::read_to_string(p) {
+                Ok(txt) => self.load_xeasy_prot_text(&txt, &p.display().to_string()),
+                Err(e) => self.status_msg = format!("XEASY/CARA .prot read error: {e}"),
+            },
+            "peaks" => match std::fs::read_to_string(p) {
+                Ok(txt) => self.load_xeasy_peaks_text(&txt, &p.display().to_string()),
+                Err(e) => self.status_msg = format!("XEASY/CARA .peaks read error: {e}"),
             },
             "nef" => match std::fs::read_to_string(p) {
                 Ok(txt) => self.load_text_in_memory(&txt, &p.display().to_string()),
@@ -11681,6 +11703,134 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn load_xeasy_prot_text(&mut self, text: &str, source_label: &str) {
+        match nmr_core::xeasy_io::parse_prot_str(text) {
+            Ok(prot) => {
+                let n_assigned = prot.assigned_count();
+                let n_unassigned = prot.unassigned_count();
+                match prot.to_reference() {
+                    Ok(r) => {
+                        self.load_from_reference(r);
+                        self.workspace_mode = WorkspaceMode::ProteinNmr;
+                        self.status_msg = format!(
+                            "Loaded XEASY/CARA .prot from {source_label} ({n_assigned} assigned, {n_unassigned} unassigned)"
+                        );
+                    }
+                    Err(e) => {
+                        self.status_msg =
+                            format!("XEASY/CARA .prot conversion error ({source_label}): {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                self.status_msg = format!("XEASY/CARA .prot parse error ({source_label}): {e}");
+            }
+        }
+    }
+
+    fn load_xeasy_peaks_text(&mut self, text: &str, source_label: &str) {
+        match nmr_core::xeasy_io::parse_peaks_str(text) {
+            Ok(pl) => {
+                let ndim = pl.ndim;
+                match pl.to_peaks(None) {
+                    Ok(pks) => {
+                        let count = pks.len();
+                        self.clear_joint_route_state();
+                        self.peaks = pks;
+                        self.truth = None;
+                        self.metrics = None;
+                        self.regenerate_synthetic_spectra();
+                        self.sync_session_from_app_fresh("xeasy_peaks");
+                        self.rebuild_systems_and_matrices();
+                        self.workspace_mode = WorkspaceMode::ProteinNmr;
+                        self.status_msg =
+                            format!("Loaded {count} {ndim}D XEASY/CARA peaks from {source_label}");
+                    }
+                    Err(e) => {
+                        self.status_msg =
+                            format!("XEASY/CARA .peaks conversion error ({source_label}): {e}");
+                    }
+                }
+            }
+            Err(e) => {
+                self.status_msg = format!("XEASY/CARA .peaks parse error ({source_label}): {e}");
+            }
+        }
+    }
+
+    fn export_xeasy_action(&mut self, ctx: &egui::Context) {
+        let Some(ref_data) = self.pred_ref.as_ref().or(self.reference.as_ref()) else {
+            self.status_msg = "No chemical shifts available to export as XEASY/CARA .prot".into();
+            return;
+        };
+        let prot = nmr_core::xeasy_io::ProtList::from_reference(ref_data);
+        let prot_text = nmr_core::xeasy_io::format_prot(&prot);
+        let peak_lists =
+            nmr_core::xeasy_io::XeasyPeakList::from_peaks_grouped(&self.peaks).unwrap_or_default();
+
+        let mut preview = format!("# --- shifts.prot ---\n{prot_text}");
+        #[cfg(target_arch = "wasm32")]
+        let mut peak_files: Vec<(String, String)> = Vec::with_capacity(peak_lists.len());
+        for (idx, pl) in peak_lists.iter().enumerate() {
+            let label = pl
+                .spectrum
+                .clone()
+                .unwrap_or_else(|| format!("spec{}", idx + 1));
+            let fname = format!("{label}.peaks");
+            let body = nmr_core::xeasy_io::format_peaks(pl);
+            preview.push_str(&format!("\n# --- {fname} ---\n{body}"));
+            #[cfg(target_arch = "wasm32")]
+            peak_files.push((fname, body));
+        }
+
+        self.export_text_buf = preview.clone();
+        self.exported_in_session = true;
+
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let _ = ctx;
+            let stem = Path::new(self.export_prefix.trim()).with_extension("");
+            let prot_out = PathBuf::from(format!("{}.prot", stem.display()));
+            if let Err(e) = nmr_core::xeasy_io::write_prot(&prot_out, &prot) {
+                self.status_msg = format!("XEASY/CARA .prot export failed: {e}");
+                return;
+            }
+            let mut n_written_peaks = 0usize;
+            for (idx, pl) in peak_lists.iter().enumerate() {
+                let label = pl
+                    .spectrum
+                    .clone()
+                    .unwrap_or_else(|| format!("spec{}", idx + 1));
+                let pk_out = PathBuf::from(format!("{}_{label}.peaks", stem.display()));
+                if let Err(e) = nmr_core::xeasy_io::write_xeasy_peaks(&pk_out, pl) {
+                    self.status_msg = format!("XEASY/CARA .peaks export failed: {e}");
+                    return;
+                }
+                n_written_peaks += pl.peaks.len();
+            }
+            self.status_msg = format!(
+                "Exported XEASY/CARA {} ({} shifts) + {} peak list(s) ({n_written_peaks} peaks)",
+                prot_out.display(),
+                prot.assigned_count(),
+                peak_lists.len()
+            );
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = trigger_browser_nef_download("shifts.prot", prot_text.as_bytes());
+            for (fname, body) in &peak_files {
+                let _ = trigger_browser_nef_download(fname, body.as_bytes());
+            }
+            ctx.copy_text(preview);
+            self.show_text_io_modal = true;
+            self.status_msg = format!(
+                "Exported XEASY/CARA shifts.prot + {} peak list(s) in memory (copied to clipboard)",
+                peak_files.len()
+            );
+        }
+    }
+
     fn is_1d_studio_active(&self) -> bool {
         self.workspace_mode == WorkspaceMode::ProteinNmr && self.show_stack1d_panel
     }
@@ -12572,6 +12722,10 @@ impl NmrWorkbenchApp {
                                 let ctx = ui.ctx().clone();
                                 self.export_assigned_sparky_action(&ctx);
                             }
+                            if ui.small_button("Export XEASY/CARA (.prot/.peaks)").clicked() {
+                                let ctx = ui.ctx().clone();
+                                self.export_xeasy_action(&ctx);
+                            }
                         }
                     });
                     if !self.export_text_buf.is_empty() {
@@ -12837,6 +12991,16 @@ impl NmrWorkbenchApp {
                         {
                             ui.close();
                             self.export_assigned_sparky_action(&ctx);
+                        }
+                        if ui
+                            .add_enabled(
+                                self.pred_ref.is_some() || self.reference.is_some(),
+                                egui::Button::new("Export XEASY/CARA (.prot/.peaks)"),
+                            )
+                            .clicked()
+                        {
+                            ui.close();
+                            self.export_xeasy_action(&ctx);
                         }
                         if ui.button("Save Session (.nef)").clicked() {
                             ui.close();

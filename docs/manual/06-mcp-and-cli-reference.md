@@ -34,6 +34,7 @@ Every `ferric` subcommand (the deprecated `v0.14.x` `nmrassign` compatibility al
 | **Interchange & Reports** | `report` | Standalone `HTML+SVG` quality report (`CSI`, strip ladders, Ramachandran, `RDC` $Q$/$Q_{\text{free}}$, IDP propensities) |
 | **Interchange & Reports** | `export-fig` | Deterministic publication-ready SVG figure showcase generator across all 8 workbench modalities |
 | **Interchange & Reports** | `nef-import` / `nef-export` | Lossless conversion between `NEF v1.1` (`.nef`), `NMR-STAR v3.2` (`.str`), and 7-column Peak `TSV` |
+| **Interchange & Reports** | `xeasy-import` / `xeasy-export` | Clean-room XEASY/CARA `.prot` chemical-shift and 2D/3D/4D `.peaks` round-trip with `NMR-STAR v3`, `NEF v1.1`, and Peak `TSV` |
 | **Dynamics & Exchange** | `relax` / `modelfree` / `cest` / `cpmg` / `exchange-state` / `csp` | Batched GPU $R_1$/$R_2$/hetNOE, Lipari–Szabo `M1`–`M5` $S^2$, Bloch–McConnell `CEST`, Baldwin `CPMG`, Bayesian `BIC` excited-state classifier, and tight-binding `CSP` $K_d$ |
 | **1D, DOSY & Chemometrics** | `nmr1d` / `dosy` / `metabolomics` / `reaction` / `chem` | Analytical 1D (`process`/`multiplet`/`qnmr`/`qm-fit`/`dossier`), pseudo-2D `DOSY` (`fit`/`ilt`/`mw`), untargeted 1D `metabolomics` (`bin`/`pca`/`oplsda`/`stocsy`), time-resolved `reaction` (`drift`/`fit`/`mcr`/`vtna`/`eyring`), and 2D structure + `GNN`/`HOSE` shift prediction |
 | **Services & AI** | `serve` / `mcp` / `mcp-config` | Self-hosted loopback REST job dashboard (`serve`) and sandboxed JSON-RPC 2.0 `MCP` server & client config generator |
@@ -143,6 +144,10 @@ ferric pipeline \
 # Lossless NEF v1.1 round-trip interchange
 ferric nef-export --star ./out/all_atom.str --peaks ./out/peaks.tsv --out ./out/project.nef
 ferric nef-import --in ./out/project.nef --out-star ./out/reloaded.str --out-peaks ./out/reloaded.tsv
+
+# Clean-room XEASY/CARA .prot / .peaks round-trip interchange
+ferric xeasy-import --prot ./data/shifts.prot [--peaks ./data/hncacb.peaks] [--exp HNCACB] [--out-star ./out/shifts.str] [--out-peaks ./out/peaks.tsv] [--out-nef ./out/project.nef]
+ferric xeasy-export (--star ./out/shifts.str | --nef ./out/project.nef) [--peaks ./out/peaks.tsv] [--out-prot ./out/shifts.prot] [--out-peaks ./out/peaks.peaks]
 
 # AlphaFold concordance, firewalled 3D shift prediction, PAE domain docking & co-folding (Chapter 9)
 # (the PCS metal position comes from the pcs.tsv header: "# metal_pos: x y z" or "# metal_anchor: A:66 CB")

@@ -645,6 +645,17 @@ pub fn extract_sequence_from_auxiliary_text(filename: &str, text: &str) -> Optio
             }
         }
     }
+    if lower.ends_with(".prot") {
+        if let Ok(prot) = nmr_core::xeasy_io::parse_prot_str(text) {
+            if !prot.embedded_sequence_map().is_empty() {
+                if let Ok(r) = prot.to_reference() {
+                    if !r.sequence.is_empty() {
+                        return Some(format_reference_for_ingest_box(&r.sequence, &r.seq_ids));
+                    }
+                }
+            }
+        }
+    }
     if lower.ends_with(".fasta")
         || lower.ends_with(".fasta.txt")
         || lower.ends_with(".fa")
@@ -1503,6 +1514,8 @@ pub fn ingest_dropped_payloads(payloads: &[DroppedPayload]) -> Result<IngestDrop
                 || lower.ends_with(".star")
                 || lower.ends_with(".tsv")
                 || lower.ends_with(".list")
+                || lower.ends_with(".prot")
+                || lower.ends_with(".peaks")
             {
                 if let Ok(text) = std::str::from_utf8(&p.bytes) {
                     return Ok(IngestDropOutcome::TextTable {
@@ -1806,6 +1819,8 @@ pub fn load_native_path_1d_or_workspace(path: &Path) -> Result<IngestDropOutcome
             || lower.ends_with(".star")
             || lower.ends_with(".tsv")
             || lower.ends_with(".list")
+            || lower.ends_with(".prot")
+            || lower.ends_with(".peaks")
             || lower.ends_with(".pdb")
             || lower.ends_with(".ent")
             || lower.ends_with(".cif")
@@ -2066,7 +2081,9 @@ pub fn ingest_dropped_files_native(
                 && (lower.ends_with(".str")
                     || lower.ends_with(".star")
                     || lower.ends_with(".tsv")
-                    || lower.ends_with(".list"))
+                    || lower.ends_with(".list")
+                    || lower.ends_with(".prot")
+                    || lower.ends_with(".peaks"))
             {
                 let text = std::fs::read_to_string(p)
                     .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
