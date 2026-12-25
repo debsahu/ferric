@@ -124,7 +124,11 @@ All macromolecular assignment solvers (`evo-graph` default, `standard` parallel-
 | **Heldout `N=9` Real BMRB Raw-FID Cohort** (`5` seeds, `evo-graph`) | **79.1% macro** / **80.0% micro** (`2327/2907`) acc, **71.6%** macro rec, **95.6% macro** / **94.7% micro** (`1442/1522`) HC-prec | `--` | `--` | `--` |
 | **Unseen Cold BMRB Cohorts** (`cold_p12` `7/7`, `cold_p13` `5/7`, `seen_p13_w2` `5/7`) | `66.88%` macro-acc on `seen_p13_w2`; unseen cold micro HC-prec **88.25%–95.30%** | `63.28%` macro-acc on `seen_p13_w2`; unseen cold micro HC-prec **89.14%–94.14%** | `61.63%` macro-acc on `seen_p13_w2`; unseen cold micro HC-prec **88.58%–96.31%** | `79.08% / 80.56%` macro-acc on `seen_p13_w2`; unseen cold micro HC-prec **86.18% / 88.03%** |
 
-### Small-Molecule ${}^{1}\text{H}$/${}^{13}\text{C}$ Prediction (`FERRIC_NMRGNN_V2 + HOSE`, Atom-/Bond-Line Order-Invariant Round 3, [Spec 22](docs/specs/22-small-molecule-nmr-prediction.md))
+### Small-Molecule ${}^{1}\text{H}$/${}^{13}\text{C}$ Prediction (`FERRIC_NMRGNN_V2` `K=8` + `HOSE`, [Spec 22](docs/specs/22-small-molecule-nmr-prediction.md))
+
+Shipped **`v0.22.2`** bundle (`7.49 MB` combined embedded assets = `5,429,070 B` `nmr_gnn_v2.bin` [`K=8`, `4x Arm2 + 4x CompactVN_r32`, `108`-dim features, int8 PTQ FP32 weights warm-started on `NMRShiftDB2` `CC0` + `NMRexp` `CC-BY-4.0` teacher Hungarian pseudo-labels, clean `M6` calibration] + `ONMR v2` HOSE + gold-only scaffold tables; SHA-256 `a7907981e6b31c1ee4391217b4162311d43a65b50bf4f8ea9437c7f9f18c4d80`). On `Holdout C` (`250` mols, `0` `InChIKey-14` overlap; 4,000-resample paired bootstrap): `gnn` `13C` `1.8465 → 1.8294 ppm` (`[-0.0253, -0.0086]`), `gnn` `1H` `0.1696 → 0.1657` (`[-0.0050, -0.0027]`), default `ensemble` `13C` `1.8717 → 1.8622` (`[-0.0210, +0.0047]`, not sig.), default `ensemble` `1H` `0.1706 → 0.1671` (`[-0.0047, -0.0024]`). See [Manual Ch. 5](docs/manual/05-nmr1d-multiplets-and-dosy.md) and [`THIRD_PARTY.md`](THIRD_PARTY.md) for full provenance, overlap accounting, and caveats.
+
+*Historical `v0.19.0` baseline comparison (preserved for longitudinal reference):*
 
 <!-- V0190-SYNC:BEGIN readme_small_mol_summary -->
 Pure-Rust CPU (`4.73 ms/mol`, `27.89 MB` peak RSS, `4.62 MB` [`4.40 MiB`] embedded assets = `2,663,532 B` `nmr_gnn_v2.bin` + `1,952,954 B` `nmr_hose_v2.onmr`, zero external runtime libraries, atom- and bond-line order-invariant on `HEAD` `3db8a88` with `v0.19.0` Kekule caveat on conjugated macrocycles and `Se+`/`Te+` rings deferred to `v0.19.1`):

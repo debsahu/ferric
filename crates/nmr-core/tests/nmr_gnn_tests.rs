@@ -2563,7 +2563,7 @@ fn test_t25_2a_m6_uncertainty_calibration_backcompat_and_validation() {
     assert!(parsed.uncertainty_calibration.is_none());
     assert!((parsed.sigma_scale_h1_xh - 1.65).abs() < 1e-6);
 
-    // 2. Shipped v0.19.4 Leg 2 K=8 assets must decode with M6 calibration, 108-d H-bond features,
+    // 2. Shipped K=8 V2 Leg 2 assets must decode with M6 calibration, 108-d H-bond features,
     // has_solvent_physics=true, 4 Arm 2 + 4 CompactVN_r32 members, <= 5.5 MB GNN / <= 8.0 MB total,
     // and 7,482 training scaffolds.
     let shipped_gnn = embedded_gnn_ensemble().expect("shipped nmr_gnn_v2.bin");
@@ -3561,13 +3561,13 @@ fn test_p1_1_v0192_legacy_bundle_h2o_d2o_gating() {
         );
     }
 
-    // 3. Shipped v0.19.4 bundle (`has_solvent_physics == true`) must enable solvent physics and
+    // 3. Shipped K=8 V2 bundle (`has_solvent_physics == true`) must enable solvent physics and
     // distinguish "90% H2O/10% D2O" (s6 + aqueous physics) from both "Unreported" and "D2O" (s3).
-    let v2_shipped =
-        NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin")).expect("decode v0.19.4");
+    let v2_shipped = NmrGnnBundle::from_bytes(include_bytes!("../data/nmr_gnn_v2.bin"))
+        .expect("decode shipped K=8 V2");
     assert!(
         v2_shipped.uses_solvent_physics(),
-        "shipped v0.19.4 bundle must report uses_solvent_physics=true"
+        "shipped K=8 V2 bundle must report uses_solvent_physics=true"
     );
     let s_c13_h2o_d2o = v2_shipped
         .predict_c13(&mol, Some("90% H2O/10% D2O"))
@@ -3580,14 +3580,14 @@ fn test_p1_1_v0192_legacy_bundle_h2o_d2o_gating() {
             .iter()
             .zip(s_c13_unrep.iter())
             .any(|(a, b)| (a.mu_ppm - b.mu_ppm).abs() > 1e-5),
-        "shipped v0.19.4 bundle must distinguish 90% H2O/10% D2O from Unreported"
+        "shipped K=8 V2 bundle must distinguish 90% H2O/10% D2O from Unreported"
     );
     assert!(
         s_c13_h2o_d2o
             .iter()
             .zip(s_c13_d2o.iter())
             .any(|(a, b)| (a.mu_ppm - b.mu_ppm).abs() > 1e-5),
-        "shipped v0.19.4 bundle must distinguish 90% H2O/10% D2O (s6) from D2O (s3)"
+        "shipped K=8 V2 bundle must distinguish 90% H2O/10% D2O (s6) from D2O (s3)"
     );
 }
 

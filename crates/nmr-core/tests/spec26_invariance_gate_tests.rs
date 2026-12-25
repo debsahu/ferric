@@ -62,6 +62,26 @@ struct InvarianceBaseline {
     molecules: Vec<MoleculeBaseline>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct V0222GnnMoleculeBaseline {
+    name: String,
+    smiles: String,
+    solvent: String,
+    h1_gnn: Vec<SignalSnapshot>,
+    h1_ensemble: Vec<SignalSnapshot>,
+    c13_gnn: Vec<SignalSnapshot>,
+    c13_ensemble: Vec<SignalSnapshot>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct V0222GnnBaseline {
+    schema_version: u32,
+    generator: String,
+    nmr_gnn_v2_sha256: String,
+    molecule_count: usize,
+    molecules: Vec<V0222GnnMoleculeBaseline>,
+}
+
 fn predict_snaps(
     mol: &AnalytMol,
     nucleus: NmrNucleus,
@@ -198,19 +218,20 @@ fn parse_hose_hash(raw: &str, radix: u32) -> Option<u64> {
     u64::from_str_radix(raw, radix).ok()
 }
 
-fn compare_signals(
+fn compare_signals_strict(
     mol_name: &str,
     label: &str,
     got: &[SignalSnapshot],
     exp: &[SignalSnapshot],
-) -> (usize, f64, f64, usize, f64, usize, f64) {
+    skip_non_hose: bool,
+) -> (usize, f64, f64, usize, f64) {
     if got.len() != exp.len() {
         eprintln!(
             "[{mol_name}/{label}] signal count mismatch: got {} exp {}",
             got.len(),
             exp.len()
         );
-        return (1, f64::INFINITY, f64::INFINITY, 0, 0.0, 0, 0.0);
+        return (1, f64::INFINITY, f64::INFINITY, 0, 0.0);
     }
     let g_map: BTreeMap<Vec<usize>, &SignalSnapshot> =
         got.iter().map(|s| (s.atoms.clone(), s)).collect();
@@ -222,8 +243,6 @@ fn compare_signals(
     let mut max_unrounded_delta = 0.0f64;
     let mut additivity_count = 0usize;
     let mut additivity_max_delta = 0.0f64;
-    let mut gnn_updated_count = 0usize;
-    let mut gnn_max_delta = 0.0f64;
 
     for (atoms, e) in &e_map {
         let Some(g) = g_map.get(atoms) else {
@@ -231,12 +250,16 @@ fn compare_signals(
             mismatches += 1;
             continue;
         };
-        let hash_match = match (
-            parse_hose_hash(&g.hose_hash, 16),
-            parse_hose_hash(&e.hose_hash, 36),
-        ) {
-            (Some(gh), Some(eh)) => gh == eh,
-            _ => g.hose_hash == e.hose_hash,
+        let hash_match = if skip_non_hose {
+            match (
+                parse_hose_hash(&g.hose_hash, 16),
+                parse_hose_hash(&e.hose_hash, 36),
+            ) {
+                (Some(gh), Some(eh)) => gh == eh,
+                _ => g.hose_hash == e.hose_hash,
+            }
+        } else {
+            g.hose_hash == e.hose_hash
         };
         if !hash_match
             || g.nuclei != e.nuclei
@@ -250,7 +273,6 @@ fn compare_signals(
             continue;
         }
         if e.source == "additivity" {
-            // Pure empirical additivity was intentionally replaced by the clean-room Ridge fit in T32.3.
             additivity_count += 1;
             let d = (g.shift_ppm - e.shift_ppm).abs();
             if d > additivity_max_delta {
@@ -258,40 +280,21 @@ fn compare_signals(
             }
             continue;
         }
-        if e.source == "gnn" || e.source == "ensemble" {
-            // GNN weights were intentionally upgraded from v0.19.4 to v0.22.2 (NMRShiftDB2 + NMRexp co-trained,
-            // SHA-256 322b76193379...); preserve exact metadata/HOSE invariance and bound shift drift.
-            gnn_updated_count += 1;
-            let d = (g.shift_ppm - e.shift_ppm).abs();
-            if d > gnn_max_delta {
-                gnn_max_delta = d;
-            }
-            let max_allowed = if label.starts_with("c13_") { 3.0 } else { 0.5 };
-            if !g.shift_ppm.is_finite()
-                || !g.sd_ppm.is_finite()
-                || g.sd_ppm <= 0.0
-                || d > max_allowed
-            {
-                eprintln!(
-                    "[{mol_name}/{label}] v0.22.2 GNN/ensemble drift bound violated for atoms {atoms:?}: got={g:?} exp={e:?} delta={d:.3e} max_allowed={max_allowed}"
-                );
-                mismatches += 1;
-            }
+        if skip_non_hose && (e.source == "gnn" || e.source == "ensemble") {
+            // Checked strictly at `< 1e-6 ppm` rounded / `< 2e-5` sd against `spec26_v0222_gnn_baseline.json`.
             continue;
         }
         let unrounded_delta = (g.shift_ppm - e.shift_ppm).abs();
         if unrounded_delta > max_unrounded_delta {
             max_unrounded_delta = unrounded_delta;
         }
-        // Baseline `octet_analyt` rounded shift_ppm to 2 decimal places; `chem_analyt` emits unrounded f64.
         let g_rounded = (g.shift_ppm * 100.0).round() / 100.0;
-        let rounded_delta = (g_rounded - e.shift_ppm).abs();
+        let e_rounded = (e.shift_ppm * 100.0).round() / 100.0;
+        let rounded_delta = (g_rounded - e_rounded).abs();
         if rounded_delta > max_rounded_delta {
             max_rounded_delta = rounded_delta;
         }
         let sd_delta = (g.sd_ppm - e.sd_ppm).abs();
-        // Allow cross-architecture x86_64 vs ARM64 libm/FMA rounding drift on `sd_ppm` (observed max 6.76e-6)
-        // while keeping shift invariance strictly `< 1e-6 ppm` rounded.
         if rounded_delta >= 1e-6 || sd_delta >= 2e-5 {
             eprintln!(
                 "[{mol_name}/{label}] value mismatch for atoms {atoms:?}: got={g:?} exp={e:?} rounded_delta={rounded_delta:.3e} sd_delta={sd_delta:.3e}"
@@ -305,8 +308,6 @@ fn compare_signals(
         max_unrounded_delta,
         additivity_count,
         additivity_max_delta,
-        gnn_updated_count,
-        gnn_max_delta,
     )
 }
 
@@ -329,10 +330,30 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
     let mut max_unrounded_delta = 0.0f64;
     let mut total_additivity = 0usize;
     let mut max_additivity_delta = 0.0f64;
-    let mut total_gnn_updated = 0usize;
-    let mut max_gnn_delta = 0.0f64;
 
-    for m in &baseline.molecules {
+    let v0222_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/spec26_v0222_gnn_baseline.json");
+    let gnn_sha = nmr_core::torsion_db::sha256_hex(include_bytes!("../data/nmr_gnn_v2.bin"));
+    let write_v0222 = std::env::var("UPDATE_SPEC26_V0222_BASELINE").as_deref() == Ok("1");
+    let mut new_v0222_mols = Vec::new();
+    let v0222_baseline: Option<V0222GnnBaseline> = if write_v0222 {
+        None
+    } else {
+        let s = std::fs::read_to_string(&v0222_path)
+            .expect("read tests/fixtures/spec26_v0222_gnn_baseline.json");
+        let parsed: V0222GnnBaseline =
+            serde_json::from_str(&s).expect("parse v0222 GNN baseline JSON");
+        assert_eq!(
+            parsed.nmr_gnn_v2_sha256, gnn_sha,
+            "nmr_gnn_v2.bin SHA-256 drifted from spec26_v0222_gnn_baseline.json"
+        );
+        assert_eq!(parsed.molecule_count, baseline.molecule_count);
+        Some(parsed)
+    };
+    let mut total_v0222_mismatches = 0usize;
+    let mut max_v0222_rounded = 0.0f64;
+
+    for (mi, m) in baseline.molecules.iter().enumerate() {
         let mol = chem_mol::parse_smiles(&m.smiles)
             .unwrap_or_else(|e| panic!("chem_mol::parse_smiles failed for {}: {e}", m.name));
         let amol = AnalytMol::from(&mol);
@@ -341,65 +362,106 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
             .unwrap_or_else(|e| panic!("feature extraction failed for {}: {e}", m.name));
         total_feat_mismatches += compare_features(&m.name, &feats, &m.features);
 
-        for (label, nucleus, mode, exp) in [
-            (
-                "h1_gnn",
-                NmrNucleus::H1,
-                NmrPredictorMode::GnnOnly,
-                &m.h1_gnn,
-            ),
-            (
-                "h1_hose",
-                NmrNucleus::H1,
-                NmrPredictorMode::HoseOnly,
-                &m.h1_hose,
-            ),
-            (
-                "h1_ensemble",
-                NmrNucleus::H1,
-                NmrPredictorMode::Ensemble,
-                &m.h1_ensemble,
-            ),
-            (
-                "c13_gnn",
-                NmrNucleus::C13,
-                NmrPredictorMode::GnnOnly,
-                &m.c13_gnn,
-            ),
-            (
-                "c13_hose",
-                NmrNucleus::C13,
-                NmrPredictorMode::HoseOnly,
-                &m.c13_hose,
-            ),
-            (
-                "c13_ensemble",
-                NmrNucleus::C13,
-                NmrPredictorMode::Ensemble,
-                &m.c13_ensemble,
-            ),
+        let h1_gnn = predict_snaps(&amol, NmrNucleus::H1, &m.solvent, NmrPredictorMode::GnnOnly);
+        let h1_hose = predict_snaps(
+            &amol,
+            NmrNucleus::H1,
+            &m.solvent,
+            NmrPredictorMode::HoseOnly,
+        );
+        let h1_ens = predict_snaps(
+            &amol,
+            NmrNucleus::H1,
+            &m.solvent,
+            NmrPredictorMode::Ensemble,
+        );
+        let c13_gnn = predict_snaps(
+            &amol,
+            NmrNucleus::C13,
+            &m.solvent,
+            NmrPredictorMode::GnnOnly,
+        );
+        let c13_hose = predict_snaps(
+            &amol,
+            NmrNucleus::C13,
+            &m.solvent,
+            NmrPredictorMode::HoseOnly,
+        );
+        let c13_ens = predict_snaps(
+            &amol,
+            NmrNucleus::C13,
+            &m.solvent,
+            NmrPredictorMode::Ensemble,
+        );
+
+        for (label, got, exp) in [
+            ("h1_gnn", &h1_gnn, &m.h1_gnn),
+            ("h1_hose", &h1_hose, &m.h1_hose),
+            ("h1_ensemble", &h1_ens, &m.h1_ensemble),
+            ("c13_gnn", &c13_gnn, &m.c13_gnn),
+            ("c13_hose", &c13_hose, &m.c13_hose),
+            ("c13_ensemble", &c13_ens, &m.c13_ensemble),
         ] {
-            let got = predict_snaps(&amol, nucleus, &m.solvent, mode);
-            let (mm, rd, ud, ac, ad, gc, gd) = compare_signals(&m.name, label, &got, exp);
+            let (mm, rd, ud, ac, ad) = compare_signals_strict(&m.name, label, got, exp, true);
             total_sig_mismatches += mm;
             max_rounded_delta = max_rounded_delta.max(rd);
             max_unrounded_delta = max_unrounded_delta.max(ud);
             total_additivity += ac;
             max_additivity_delta = max_additivity_delta.max(ad);
-            total_gnn_updated += gc;
-            max_gnn_delta = max_gnn_delta.max(gd);
+        }
+
+        if write_v0222 {
+            new_v0222_mols.push(V0222GnnMoleculeBaseline {
+                name: m.name.clone(),
+                smiles: m.smiles.clone(),
+                solvent: m.solvent.clone(),
+                h1_gnn,
+                h1_ensemble: h1_ens,
+                c13_gnn,
+                c13_ensemble: c13_ens,
+            });
+        } else if let Some(ref vb) = v0222_baseline {
+            let vm = &vb.molecules[mi];
+            assert_eq!(vm.name, m.name);
+            for (label, got, exp) in [
+                ("v0222_h1_gnn", &h1_gnn, &vm.h1_gnn),
+                ("v0222_h1_ensemble", &h1_ens, &vm.h1_ensemble),
+                ("v0222_c13_gnn", &c13_gnn, &vm.c13_gnn),
+                ("v0222_c13_ensemble", &c13_ens, &vm.c13_ensemble),
+            ] {
+                let (mm, rd, _, _, _) = compare_signals_strict(&m.name, label, got, exp, false);
+                total_v0222_mismatches += mm;
+                max_v0222_rounded = max_v0222_rounded.max(rd);
+            }
         }
     }
 
+    if write_v0222 {
+        let out = V0222GnnBaseline {
+            schema_version: 1,
+            generator: "ferric_v0222_nmrexp_cotrain_k8_ptq".to_string(),
+            nmr_gnn_v2_sha256: gnn_sha,
+            molecule_count: new_v0222_mols.len(),
+            molecules: new_v0222_mols,
+        };
+        std::fs::write(
+            &v0222_path,
+            serde_json::to_string_pretty(&out).unwrap() + "\n",
+        )
+        .expect("write spec26_v0222_gnn_baseline.json");
+        println!("WROTE {}", v0222_path.display());
+        return;
+    }
+
     println!(
-        "Spec 26 invariance gate: {} molecules, feature_mismatches={}, signal_mismatches={}, hose_max_rounded_delta_ppm={:.3e}, hose_max_unrounded_delta_ppm={:.3e}, gnn_updated_signals={}, gnn_max_delta_ppm={:.3}, additivity_fallback_signals={}, additivity_max_delta_ppm={:.3}",
+        "Spec 26 invariance gate: {} molecules, feature_mismatches={}, hose_meta_mismatches={}, hose_max_rounded_delta_ppm={:.3e}, hose_max_unrounded_delta_ppm={:.3e}, v0222_gnn_mismatches={}, v0222_max_rounded_delta_ppm={:.3e}, additivity_fallback_signals={}, additivity_max_delta_ppm={:.3}",
         baseline.molecule_count,
         total_feat_mismatches,
         total_sig_mismatches,
         max_rounded_delta,
         max_unrounded_delta,
-        total_gnn_updated,
-        max_gnn_delta,
+        total_v0222_mismatches,
+        max_v0222_rounded,
         total_additivity,
         max_additivity_delta,
     );
@@ -410,11 +472,15 @@ fn spec26_invariance_gate_chem_mol_and_chem_analyt() {
     );
     assert_eq!(
         total_sig_mismatches, 0,
-        "expected 0 signal mismatches (< 1e-6 ppm rounded delta) across {} molecules, got {total_sig_mismatches}",
+        "expected 0 metadata/HOSE mismatches across {} molecules, got {total_sig_mismatches}",
         baseline.molecule_count
     );
+    assert_eq!(
+        total_v0222_mismatches, 0,
+        "expected 0 v0.22.2 GNN/ensemble mismatches (< 1e-6 ppm rounded, < 2e-5 sd), got {total_v0222_mismatches}"
+    );
     assert!(
-        max_rounded_delta < 1e-6,
-        "expected max rounded shift delta < 1e-6 ppm, got {max_rounded_delta:.3e}"
+        max_rounded_delta < 1e-6 && max_v0222_rounded < 1e-6,
+        "expected max rounded shift delta < 1e-6 ppm, got hose={max_rounded_delta:.3e} v0222={max_v0222_rounded:.3e}"
     );
 }
