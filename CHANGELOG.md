@@ -4,6 +4,35 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.22.0]: 2026-12-24
+
+### Phase 35: 3D Conformer-Aware Shifts, Closed-Loop CASE Elucidation, Exotic-Nucleus 2D Sketching & `NMRexp` Foundations (`T35.1` - `T35.5`, `Spec 29`)
+
+- **3D Conformer-Aware Shifts & `DP4` / `DP4+` (`nmr-core::chem_analyt::conformer_shifts`, `T35.1`):**
+  - Implemented Boltzmann-averaged 3D conformer chemical-shift contributions (ring currents with self-bonded aromatic H exclusion, McConnell anisotropy, and smooth $C^1$ Hermite Grant–Cheney H–H steric cutoff taper over `2.80..3.20 Å`), `DP4` / `DP4+` stereoisomer posterior scoring, and lazy 3D plugin hook.
+- **Closed-Loop CASE Elucidation Engine (`nmr-core::chem_analyt::elucidation`, `T35.2`):**
+  - Added deterministic `validate -> simulate -> score -> rank -> suggest-2D-experiment` loop with pentavalent nitro normalization (`CN(=O)=O`, `c1ccc(cc1)N(=O)=O`, `TNT` → `[N+](=O)[O-]`), rejected-candidate reporting in `summary_note`, exact Kuhn–Munkres matching, bit-exact `0.0` Shannon mutual-information clamp below `1e-12`, and `EvidenceGraph` `11B` / `29Si` wiring.
+  - Enabled `serde_json` `float_roundtrip` in `Cargo.toml` (zero new external crates; `Cargo.lock` external dependencies unchanged) for bit-exact `f64` JSON SHA-256 verification.
+- **`NMRexp` Multi-Nucleus Foundations & Curator (`nmr-core::chem_analyt::heteronuclei_nmrexp`, `scripts/curate_nmrexp_corpus.py`, `T35.5`):**
+  - Implemented rule-based `19F`, `31P`, `11B`, and `29Si` chemical-shift predictors with characteristic *J*-couplings, `29Si` silyl-alkyne / disilane / silacycle buckets, Kuhn–Munkres peak matching, and honest uncalibrated pre-training `literature-estimate ±σ` uncertainties.
+  - Added fail-closed SHA-256-verified lazy `NMREXP-V1` loader (0 bytes bundled; when a valid trained bundle loads on the CLI, linear `shift_scale` / `shift_offset_ppm` calibration is applied while `layer_weights` are integrity-verified only).
+  - Updated `curate_nmrexp_corpus.py` for `UTF-8` / `GB18030` decoding, `\xa8C` / `¨C` / `–` range normalization, native CSV parsing, mandatory `--holdout-inchikeys` or `--no-holdout`, and explicit `inchikey14` / `inchikey` CSV column requirement.
+  - Note: trained `NMREXP-V1` GNN weights and full neural forward-pass inference are tracked for **`v0.22.1`**.
+- **CLI, Sandboxed MCP, Exotic-Nucleus 2D Sketcher, GUI Studio & Manual Chapter 14:**
+  - Added `ferric elucidate` (with `--demo` synthetic disclosure, documented JSON schema, bounded `<= 1024` peaks per spectrum, and non-zero exit when all candidates are rejected) and `ferric heteronuclei` (with fail-closed `--nmrexp-weights` / `--nmrexp-sha256` verification).
+  - Added 3 read-only sandboxed MCP tools (`elucidate_structure_loop`, `predict_heteronucleus_shifts`, `conformer_dp4_score`; `34` total / `28` read-only).
+  - Extended `chem_canvas.rs` with exotic-nucleus placement tools (`F`, `P`, `B`, `Si`) and functional-group expansions (`CF3`, `B(OH)2`, `SiMe3`, `PO(OEt)2`) inside the `"More"` rail menu (preserving `<= 12` primary controls at `1440×900`) plus a live heteronuclear shift readout strip.
+  - Added the 3-tab `Elucidation` Studio (`elucidation_panel.rs`), `docs/manual/14-structure-elucidation-and-heteronuclei.md`, and `docs/specs/29-agentic-structure-elucidation.md`.
+- **Staged Review & Release Polish:**
+  - Both staged reviews earned **`commit=GO, release=GO`**: `p35_core_elucidation` R2 (`04b159c`) and `phase35_v0220_final` R1 (`8f9ba0a`).
+  - Applied all R1 polish items (`S1`–`S4` + 3 minor fixes) with regression tests (`9c3ac70`): MCP bundle-verification table honesty, `NMREXP-V1` light-frame text contrast, `"no gain"` / single `"recommended"` MI suggestion badges, `1024` peak-per-spectrum CLI cap, `PO(OEt)2` menu label, custom-session `EvidenceGraph` provenance clearing, and non-zero exit on all-invalid candidates.
+- **Verified Pre-Release Gates (final `0.22.0` gate run):**
+  - Release `--workspace`: `164 suites, 1,787 passed, 0 failed, 9 ignored`; `fmt`, workspace & `wasm32` `clippy -D warnings`, `scripts/build_web_demo.sh`, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, `curate_nmrexp_corpus.py --self-test`, and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2% (243/346)`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.327 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed: `standard=53.33%`, `evo-graph=55.43%`, `rec=38.04%`, `HC_prec=100.00%`.
+
+---
+
 ## [0.21.0]: 2026-12-24
 
 ### Phase 34: Protein Chemical-Shift Prediction, IDP `BME` Ensemble Reweighting, Day-1 Starting-Point Planner & Lazy SHA-256 Weight Loader (`T34.1` - `T34.7`, `Spec 28`)
