@@ -36,15 +36,15 @@ use nmr_core::chem_analyt::elucidation::{
     ScoringConfig, SuggestionConfig,
 };
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
-    embedded_hetero_gnn_total_bytes, predict_all_heteronucleus_shifts, HeteroNucleus,
-    HeteroShiftPrediction, NMREXP_CANONICAL_LICENSE, NMREXP_GNN_SOURCE_TAG, NMREXP_RULE_SOURCE_TAG,
-    NMREXP_SOURCE_DOI,
+    assess_hetero_calibration, embedded_hetero_gnn_total_bytes,
+    predict_all_heteronucleus_shifts_in_solvent, HeteroNucleus, HeteroShiftPrediction,
+    NMREXP_CANONICAL_LICENSE, NMREXP_GNN_SOURCE_TAG, NMREXP_RULE_SOURCE_TAG, NMREXP_SOURCE_DOI,
 };
 use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::evidence_graph::EvidenceGraph;
 use nmr_core::lazy_model_loader::LazyModelState;
 
-use crate::chem_canvas::HETERO_UNCALIBRATED_NOTE;
+use crate::chem_canvas::HETERO_GNN_NOTE;
 use crate::workbench_mode::{TYPE_BODY_PX, TYPE_CAPTION_PX, TYPE_HEADER_PX};
 
 /// Active tab inside the `Elucidation` Workbench Studio.
@@ -142,6 +142,7 @@ pub struct ElucidationPanelState {
     pub loop_error: Option<String>,
     // --- Tab 2: Heteronuclei ---
     pub hetero_smiles: String,
+    pub hetero_solvent: String,
     pub hetero_predictions: Vec<HeteroShiftPrediction>,
     pub hetero_error: Option<String>,
     pub nmrexp_state: LazyModelState,
@@ -173,6 +174,7 @@ impl ElucidationPanelState {
             evidence_json: String::new(),
             loop_error: None,
             hetero_smiles: "FC(F)(F)c1ccccc1".to_string(),
+            hetero_solvent: "CDCl3".to_string(),
             hetero_predictions: Vec::new(),
             hetero_error: None,
             nmrexp_state: LazyModelState::NotLoaded,
@@ -331,7 +333,7 @@ impl ElucidationPanelState {
                 return;
             }
         };
-        match predict_all_heteronucleus_shifts(&mol) {
+        match predict_all_heteronucleus_shifts_in_solvent(&mol, Some(&self.hetero_solvent)) {
             Ok(preds) => {
                 let count = preds.len();
                 self.hetero_predictions = preds;
@@ -768,7 +770,7 @@ fn render_loop_tab(
             .suggestions
             .iter()
             .enumerate()
-            .filter(|(_, s)| !s.already_acquired && s.information_gain_bits > 1e-12)
+            .filter(|(_, s)| !s.already_acquired && s.information_gain_bits > 5e-4)
             .max_by(|(_, a), (_, b)| a.information_gain_bits.total_cmp(&b.information_gain_bits))
             .map(|(idx, _)| idx);
         for (idx, sugg) in res.suggestions.iter().enumerate() {
@@ -776,7 +778,7 @@ fn render_loop_tab(
                 ("acquired", egui::Color32::from_gray(130))
             } else if Some(idx) == best_unacquired_idx {
                 ("recommended", egui::Color32::from_rgb(15, 118, 110))
-            } else if sugg.information_gain_bits > 1e-12 {
+            } else if sugg.information_gain_bits > 5e-4 {
                 ("unacquired", egui::Color32::from_rgb(51, 65, 85))
             } else {
                 ("no gain", egui::Color32::from_gray(130))
@@ -871,19 +873,49 @@ fn render_hetero_tab(
         {
             actions.push(ElucidationAction::PullSmilesFromCanvas);
         }
+        let prev_solv = state.hetero_solvent.clone();
+        egui::ComboBox::from_id_salt("eluc_hetero_solvent")
+            .selected_text(&state.hetero_solvent)
+            .width(96.0)
+            .show_ui(ui, |ui| {
+                for s in [
+                    "CDCl3",
+                    "DMSO-d6",
+                    "CD3OD",
+                    "D2O",
+                    "Acetone-d6",
+                    "C6D6",
+                    "Other",
+                ] {
+                    ui.selectable_value(&mut state.hetero_solvent, s.to_string(), s);
+                }
+            });
+        if state.hetero_solvent != prev_solv {
+            state.run_hetero_prediction();
+        }
     });
 
     ui.add_space(4.0);
     let total_mb = embedded_hetero_gnn_total_bytes() as f64 / (1024.0 * 1024.0);
+    let (is_cal, cal_note) = AnalytMol::from_smiles(state.hetero_smiles.trim())
+        .map_or((false, HETERO_GNN_NOTE), |m| {
+            assess_hetero_calibration(&m, &state.hetero_predictions, true)
+        });
+    let border_col = if is_cal {
+        egui::Color32::from_rgb(15, 118, 110)
+    } else {
+        egui::Color32::from_rgb(180, 83, 9)
+    };
     egui::Frame::NONE
         .fill(egui::Color32::from_rgb(241, 245, 249))
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(15, 118, 110)))
+        .stroke(egui::Stroke::new(1.0, border_col))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(format!(
-                    "Embedded NMRexp GNN v1 (4-member int8 ensembles) — {total_mb:.2} MB bundled, SHA-256 verified"
+                    "Embedded NMRexp GNN v1 (4-member int8 ensembles) — {total_mb:.2} MB bundled, SHA-256 verified | solvent: {}",
+                    state.hetero_solvent
                 ))
                 .strong()
                 .size(TYPE_BODY_PX)
@@ -891,7 +923,7 @@ fn render_hetero_tab(
             );
             ui.label(
                 egui::RichText::new(format!(
-                    "{HETERO_UNCALIBRATED_NOTE} | License: {NMREXP_CANONICAL_LICENSE} | DOI: {NMREXP_SOURCE_DOI} | Fallback: {NMREXP_RULE_SOURCE_TAG}"
+                    "{cal_note} | License: {NMREXP_CANONICAL_LICENSE} | DOI: {NMREXP_SOURCE_DOI} | Fallback: {NMREXP_RULE_SOURCE_TAG}"
                 ))
                 .size(TYPE_CAPTION_PX)
                 .color(egui::Color32::from_gray(70)),
@@ -1042,10 +1074,15 @@ fn draw_hetero_stick_plot(ui: &mut egui::Ui, preds: &[HeteroShiftPrediction]) {
             [egui::pos2(x, base_y), egui::pos2(x, base_y + 4.0)],
             egui::Stroke::new(1.0, egui::Color32::from_gray(110)),
         );
+        let tick_lbl = if (hi - lo).abs() < 20.0 {
+            format!("{ppm:.1}")
+        } else {
+            format!("{ppm:.0}")
+        };
         painter.text(
             egui::pos2(x, base_y + 6.0),
             egui::Align2::CENTER_TOP,
-            format!("{ppm:.0}"),
+            tick_lbl,
             egui::FontId::proportional(TYPE_CAPTION_PX),
             egui::Color32::from_gray(75),
         );

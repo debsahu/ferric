@@ -30,7 +30,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 
 use crate::chem_analyt::nmr_gnn::{try_extract_nmr_graph_features_t25_1, NmrGnnBundle};
-use crate::chem_analyt::nmr_predict::{NmrNucleus, NmrSignal};
+use crate::chem_analyt::nmr_predict::{perceive_topological_env, NmrNucleus, NmrSignal};
 use crate::chem_analyt::AnalytMol;
 use crate::csp::hungarian_min_cost_assignment;
 use crate::lazy_model_loader::{
@@ -62,9 +62,114 @@ pub const NMREXP_RULE_SOURCE_TAG: &str = "literature-rule-v1";
 /// Provenance tag emitted by the embedded 4-member `NMRexp` heteronucleus GNN ensembles.
 pub const NMREXP_GNN_SOURCE_TAG: &str = "nmrexp-gnn-v1";
 
-/// Honest calibrated uncertainty label emitted when `nmrexp-gnn-v1` predictions are active.
+/// Honest calibrated uncertainty label emitted strictly for single-env in-domain GNN outputs.
 pub const NMREXP_CALIBRATED_UNCERTAINTY_LABEL: &str =
-    "Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)";
+    "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)";
+
+/// Honest uncertainty label emitted for multi-environment GNN predictions.
+pub const NMREXP_MULTI_ENV_UNCERTAINTY_LABEL: &str =
+    "GNN ±σ (uncalibrated for multi-environment molecules; calibrated on single-env scaffold val only)";
+
+/// Honest uncertainty label emitted for rule-based / fallback / empty outputs.
+pub const NMREXP_RULE_UNCERTAINTY_LABEL: &str = "literature-estimate ±σ (uncalibrated)";
+
+/// Predictor engine selector for heteronuclear chemical-shift evaluation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum HeteroPredictorMode {
+    #[default]
+    Gnn,
+    Rule,
+}
+
+impl HeteroPredictorMode {
+    /// Parse `"gnn"` or `"rule"` (case-insensitive).
+    pub fn parse(raw: &str) -> Result<Self, HeteroNucleusError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "gnn" => Ok(Self::Gnn),
+            "rule" | "rules" | "literature" => Ok(Self::Rule),
+            other => Err(HeteroNucleusError::InvalidParameter(format!(
+                "unsupported predictor '{other}'; expected 'gnn' or 'rule'"
+            ))),
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Gnn => "gnn",
+            Self::Rule => "rule",
+        }
+    }
+}
+
+/// Validate a user-supplied solvent string and resolve it to one of FERRIC's 7 canonical
+/// buckets (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `Other`).
+/// Rejects empty strings, typos like `"CDC13"`, and unrecognized names fail-closed.
+pub fn resolve_hetero_solvent(raw: &str) -> Result<&'static str, HeteroNucleusError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(HeteroNucleusError::InvalidParameter(
+            "solvent must not be empty; expected CDCl3, DMSO-d6, CD3OD, D2O, Acetone-d6, C6D6, CD2Cl2, CD3CN, THF-d8, Toluene-d8, or Other"
+                .to_string(),
+        ));
+    }
+    let norm = trimmed.to_ascii_lowercase().replace('\u{2013}', "-");
+    match norm.as_str() {
+        "cdcl3" | "chloroform" | "chloroform-d" => Ok("CDCl3"),
+        "dmso-d6" | "dmso" | "(cd3)2so" | "d6-dmso" => Ok("DMSO-d6"),
+        "cd3od" | "meod" | "meod-d4" | "methanol-d4" | "cd3od-d4" | "methanol" => Ok("CD3OD"),
+        "d2o" | "deuterium oxide" | "h2o/d2o" | "h2o" => Ok("D2O"),
+        "acetone-d6" | "acetone" | "cd3cocd3" | "d6-acetone" => Ok("Acetone-d6"),
+        "c6d6" | "benzene-d6" | "benzene" => Ok("C6D6"),
+        "cd2cl2" | "dcm-d2" | "dcm" | "ch2cl2" | "cd3cn" | "mecn-d3" | "thf-d8" | "thf"
+        | "toluene-d8" | "toluene" | "other" => Ok("Other"),
+        _ => Err(HeteroNucleusError::InvalidParameter(format!(
+            "unrecognized solvent '{trimmed}'; expected CDCl3, DMSO-d6, CD3OD, D2O, Acetone-d6, C6D6, CD2Cl2, CD3CN, THF-d8, Toluene-d8, or Other"
+        ))),
+    }
+}
+
+/// Exact-identity inorganic counterions and reference standards kept on literature rule
+/// values in GNN mode (sparse/absent in organic `NMRexp` training corpora).
+fn is_exact_identity_inorganic_site(label: &str) -> bool {
+    matches!(label, "PF6-" | "BH4-" | "BF4-" | "CFCl3" | "PH3")
+}
+
+/// Assess honestly whether `uncertainty_calibrated` holds for `(mol, predictions)`.
+/// Returns `true` ONLY when `predictions` is non-empty, `bundle_calibrated` is `true`,
+/// every site came from the GNN (no rule fallback or exact-identity inorganic rule),
+/// and every predicted nucleus has at most one distinct topological symmetry environment.
+pub fn assess_hetero_calibration(
+    mol: &AnalytMol,
+    predictions: &[HeteroShiftPrediction],
+    bundle_calibrated: bool,
+) -> (bool, &'static str) {
+    if predictions.is_empty() || !bundle_calibrated {
+        return (false, NMREXP_RULE_UNCERTAINTY_LABEL);
+    }
+    let all_gnn = predictions
+        .iter()
+        .all(|p| p.source == NMREXP_GNN_SOURCE_TAG || p.source == "external-fnmrgn01-v2");
+    if !all_gnn {
+        return (false, NMREXP_RULE_UNCERTAINTY_LABEL);
+    }
+    let env = perceive_topological_env(mol);
+    for nuc in HeteroNucleus::ALL {
+        let mut classes = std::collections::BTreeSet::new();
+        for p in predictions.iter().filter(|p| p.nucleus == nuc) {
+            if let Some(&mol_idx) = p.atom_indices.first() {
+                if let Some(heavy_pos) = env.from_mol.iter().position(|&m| m == mol_idx) {
+                    if let Some(&cls) = env.symmetry_class.get(heavy_pos) {
+                        classes.insert(cls);
+                    }
+                }
+            }
+        }
+        if classes.len() > 1 {
+            return (false, NMREXP_MULTI_ENV_UNCERTAINTY_LABEL);
+        }
+    }
+    (true, NMREXP_CALIBRATED_UNCERTAINTY_LABEL)
+}
 
 const EMBEDDED_F19_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_19f_v1.bin");
 const EMBEDDED_P31_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_31p_v1.bin");
@@ -239,7 +344,7 @@ pub struct HeteroCoupling {
     pub label: String,
 }
 
-/// Predicted chemical shift, literature-estimate uncertainty (uncalibrated pre-training),
+/// Predicted chemical shift, uncertainty (`±σ`),
 /// and *J*-couplings for one heteronucleus site.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HeteroShiftPrediction {
@@ -271,8 +376,9 @@ pub fn predict_heteronucleus_shifts(
 }
 
 /// Predict chemical shifts in a specified `solvent` (e.g. `Some("CDCl3")`, `Some("DMSO-d6")`)
-/// using the embedded `NMRexp` `FNMRGN01` V2 GNN ensemble for `nucleus`, falling back to
-/// `literature-rule-v1` if graph extraction exceeds `MAX_ATOMS` / `MAX_BONDS`.
+/// using the embedded `NMRexp` `FNMRGN01` V2 GNN ensemble for `nucleus`, keeping exact-identity
+/// inorganic counterions/standards on `literature-rule-v1` and falling back cleanly if graph
+/// extraction exceeds `MAX_ATOMS` / `MAX_BONDS`.
 pub fn predict_heteronucleus_shifts_in_solvent(
     mol: &AnalytMol,
     nucleus: HeteroNucleus,
@@ -296,6 +402,9 @@ pub fn predict_heteronucleus_shifts_in_solvent(
         by_mol_idx.insert(ap.mol_atom_idx, (ap.mu_ppm, ap.sd_ppm));
     }
     for p in &mut preds {
+        if is_exact_identity_inorganic_site(&p.environment_label) {
+            continue;
+        }
         if let Some(&atom_idx) = p.atom_indices.first() {
             if let Some(&(mu, sd)) = by_mol_idx.get(&atom_idx) {
                 if mu.is_finite() && sd.is_finite() && sd > 0.0 {
@@ -307,6 +416,35 @@ pub fn predict_heteronucleus_shifts_in_solvent(
         }
     }
     Ok(preds)
+}
+
+/// Predict chemical shifts for `nucleus` using an explicit [`HeteroPredictorMode`].
+pub fn predict_heteronucleus_shifts_with_mode(
+    mol: &AnalytMol,
+    nucleus: HeteroNucleus,
+    solvent: Option<&str>,
+    mode: HeteroPredictorMode,
+) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
+    match mode {
+        HeteroPredictorMode::Gnn => predict_heteronucleus_shifts_in_solvent(mol, nucleus, solvent),
+        HeteroPredictorMode::Rule => predict_heteronucleus_shifts_rule_based(mol, nucleus),
+    }
+}
+
+/// Predict chemical shifts across all four heteronuclei using an explicit [`HeteroPredictorMode`].
+pub fn predict_all_heteronucleus_shifts_with_mode(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+    mode: HeteroPredictorMode,
+) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
+    validate_molecule(mol)?;
+    let mut out = Vec::new();
+    for nuc in HeteroNucleus::ALL {
+        out.extend(predict_heteronucleus_shifts_with_mode(
+            mol, nuc, solvent, mode,
+        )?);
+    }
+    Ok(out)
 }
 
 /// Predict heteronuclear chemical shifts using a caller-supplied verified `FNMRGN01` V2
@@ -346,7 +484,7 @@ pub fn predict_heteronucleus_shifts_with_gnn_bundle(
     Ok(preds)
 }
 
-/// Predict chemical shifts, literature-estimate `±σ` uncertainties (uncalibrated pre-training),
+/// Predict chemical shifts, `±σ` uncertainties,
 /// and characteristic *J*-couplings strictly from peer-reviewed rule tables (`literature-rule-v1`).
 pub fn predict_heteronucleus_shifts_rule_based(
     mol: &AnalytMol,
@@ -615,6 +753,24 @@ fn predict_f19_site(
                     label: "1J(C,F)".to_string(),
                 });
                 (28.0, 12.0, "acyl-F".to_string())
+            } else if c_h_count == 0
+                && adj[nb]
+                    .iter()
+                    .filter(|&&(x, _)| mol.atoms[x].element == "Cl")
+                    .count()
+                    == 3
+                && f_on_c == 1
+                && adj[nb].len() == 4
+            {
+                couplings.push(HeteroCoupling {
+                    j_hz: 337.0,
+                    n_bonds: 1,
+                    partner_element: "C".to_string(),
+                    partner_atoms: vec![nb],
+                    multiplicity_count: 1,
+                    label: "1J(C,F)".to_string(),
+                });
+                (0.0, 1.0, "CFCl3".to_string())
             } else if is_arom_c {
                 // Ar-F with simple electronic substituent adjustment.
                 let mut shift = -113.5_f64;
@@ -934,6 +1090,8 @@ fn predict_p31_site(
         (shift, 16.0, label.to_string(), false)
     } else if h_count > 0 && n_c >= 1 {
         (-45.0, 25.0, "RPH2/R2PH".to_string(), false)
+    } else if h_count == 3 && n_c == 0 && n_f == 0 && n_o_single == 0 && n_o_double == 0 {
+        (-240.0, 5.0, "PH3".to_string(), false)
     } else {
         (0.0, 65.0, "P(generic)".to_string(), false)
     };

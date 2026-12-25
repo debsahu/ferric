@@ -2,11 +2,12 @@
 
 FERRIC provides a clean-room, pure-Rust suite (`wasm32`-ready) for 3D conformer-aware small-molecule chemical-shift prediction and `DP4`/`DP4+` stereoisomer probabilities (`nmr-core::chem_analyt::conformer_shifts`), closed-loop computer-assisted structure elucidation (`CASE`, `nmr-core::chem_analyt::elucidation`, `nmr-core::evidence_graph`), exotic heteronucleus shift and *J*-coupling prediction (`19F`, `31P`, `11B`, `29Si`, `nmr-core::chem_analyt::heteronuclei_nmrexp`), and license-audited `NMRexp` corpus curation (`scripts/curate_nmrexp_corpus.py`).
 
-> [!IMPORTANT] Validation Scope & Pre-Training Weight Status
-> - **Heteronucleus baselines (`19F`, `31P`, `11B`, `29Si`)** are evaluated honestly against experimental `NMRexp` `*_50_checked.csv` subsets (`CC-BY-4.0`, Wang & Zhu 2025) in the verified R2 table below. Current uncertainties are **uncalibrated pre-training `literature-estimate ±σ` ranges**, not calibrated GNN posteriors.
-> - **`NMREXP-V1` neural heads and optional 3D conformer plugins (`CONFORMER-PLUGIN-V1`) ship with zero embedded weights** (zero startup RAM or `wasm32` bundle bloat). Loading fails closed unless a user-supplied, SHA-256-verified bundle marked as trained is provided via `nmr-core::lazy_model_loader`.
+> [!IMPORTANT] Validation Scope & Embedded Heteronucleus GNN Status
+> - **Heteronucleus GNNs (`19F`, `31P`, `11B`, `29Si`)** ship as four embedded int8 **`FNMRGN01` V2** 4-member ensembles (`4.10 MB` total, `CC-BY-4.0`, trained on `NMRexp`, Wang & Zhu 2025, DOI `10.5281/zenodo.17296666`).
+> - **`uncertainty_calibrated` applies strictly to single-environment in-domain molecules:** training, early stopping, and Student-t5 `sigma_scale` calibration used single-environment (`Atom_number_diff_env == 1`) scaffold-split data. Multi-environment molecules, exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `BF4-`, `CFCl3`, `PH3`), rule fallbacks, and empty-target molecules (`CCO`) report `uncertainty_calibrated: false`.
+> - **Optional 3D conformer plugins (`CONFORMER-PLUGIN-V1`) and legacy `NMREXP-V1` JSON bundles** ship with zero embedded weights and fail closed unless a SHA-256-verified, trained file is supplied.
 > - **`ferric elucidate --demo`** runs a **synthetic** closed-loop demonstration on an illustrative candidate set and is labeled as synthetic wherever shown; real elucidation runs pass experimental peaks via `ferric elucidate --input <elucidation.json>`.
-> - **No bundled external binaries or network calls:** All 3D physics calculators, Hungarian optimal-assignment solvers, Shannon mutual-information selectors, and heteronucleus predictors execute offline inside `nmr-core` with deterministic `f64` math (`serde_json` `float_roundtrip` enabled workspace-wide for bit-exact JSON provenance).
+> - **No bundled external binaries or network calls:** All 3D physics calculators, GNN forward passes, Hungarian optimal-assignment solvers, Shannon mutual-information selectors, and heteronucleus predictors execute offline inside `nmr-core` with deterministic `f64` math (`serde_json` `float_roundtrip` enabled workspace-wide for bit-exact JSON provenance).
 
 ---
 
@@ -148,41 +149,49 @@ The input JSON schema mirrors the `nmr-core::chem_analyt::elucidation` data stru
 
 ---
 
-## 3. Exotic Heteronuclei (`19F`, `31P`, `11B`, `29Si`) & `NMRexp` Baseline
+## 3. Exotic Heteronuclei (`19F`, `31P`, `11B`, `29Si`) & Embedded `NMRexp` GNN Ensembles
 
-`nmr-core::chem_analyt::heteronuclei_nmrexp` predicts chemical shifts, **uncalibrated pre-training `literature-estimate ±σ`** uncertainties, and characteristic *J*-couplings (`1J(C,F)`, `2J(H,F)`, `1J(P,F)`, `1J(Si,F)`, `1J(Si,C)`, `2J(Si,H)`) across four heteronuclei referenced to standard IUPAC zero points:
+`nmr-core::chem_analyt::heteronuclei_nmrexp` ships four embedded int8 **`FNMRGN01` V2** 4-member heteroscedastic GINE ensembles (`nmr_gnn_{19f,31p,11b,29si}_v1.bin`, `4.10 MB` total, `CC-BY-4.0` derived from `NMRexp`) while retaining rule-based `environment_label`, `h_count`, `multiplicity`, characteristic *J*-couplings (`1J(C,F)`, `2J(H,F)`, `1J(P,F)`, `1J(Si,F)`, `1J(Si,C)`, `2J(Si,H)`), and exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `BF4-`, `CFCl3`, `PH3`) referenced to IUPAC zero points:
 
 - **`19F`**: `CFCl3 (0.0 ppm)` — Dolbier (2009)
 - **`31P`**: `85% H3PO4 (0.0 ppm)` — Kühl (2008)
 - **`11B`**: `BF3·OEt2 (0.0 ppm)` — Nöth & Wrackmeyer (1978)
-- **`29Si`**: `TMS (0.0 ppm)` — Marsmann (1981), updated with **silyl-alkyne (`R3Si-alkyne`, `-18.0 ppm`)**, **disilane (`Si-Si`, `-20.0 ppm`)**, and **4/5/6-membered silacycle (`silacycle`, `-14.0 ppm`)** buckets.
+- **`29Si`**: `TMS (0.0 ppm)` — Marsmann (1981)
 
-### Verified R2 `NMRexp` `*_50_checked.csv` Baseline Table
+### Verified Single-Environment & Multi-Environment Accuracy (`NMRexp`)
 
-Evaluated against experimental `NMRexp` checked subsets (Wang & Zhu 2025, `CC-BY-4.0`; honest uncalibrated pre-training `literature-estimate ±σ`, **before** any `NMREXP-V1` GNN training):
+Evaluated strictly with `InChIKey-14` firewall exclusions (`540` keys across `*_50_checked.csv`, `test_300_checked.csv`, and external benchmarks; `0` train/val/test `InChIKey-14` overlap). **Caveats:** scaffold `val` was also used for early stopping and Student-t5 `sigma_scale` calibration; `151` of `192` molecules in the same-corpus `*_50_checked.csv` subsets share a Bemis–Murcko generic scaffold with training; and multi-environment rows were matched by Hungarian assignment against unassigned parquet peaks:
 
-| Nucleus | n | MAE (ppm) | RMSE (ppm) | Bias (ppm) | Median Err (ppm) | <= 1σ (R1 -> R2) | <= 3σ (R1 -> R2) |
-| :--- | ---: | ---: | ---: | ---: | ---: | :--- | :--- |
-| 19F | 58 | 14.54 | 34.36 | -3.74 | +0.27 | 48% -> 81% | 91% -> 98% |
-| 31P | 49 | 16.41 | 32.81 | -3.30 | +6.83 | 45% -> 84% | 88% -> 100% |
-| 11B | 51 | 5.95 | 13.85 | +2.92 | +0.19 | 71% -> 90% | 92% -> 96% |
-| 29Si | 61 | 11.55 | 18.77 | +5.75 | +1.74 | 34% -> 77% | 61% -> 98% |
+| Nucleus | Size (int8) | Val MAE / Med AE (`rule` → **GNN**) | `*_50_checked.csv` Single-Env MAE / **Med AE** (`rule` → **GNN**) | `*_50` `≤1σ/≤2σ/≤3σ` | Multi-Env MAE (`rule` → **GNN**) | Multi-Env `≤1σ/≤2σ/≤3σ` |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| **19F** | `1,599 KB` | `9.75` → **`2.42`** / **`0.36`** | `16.79` → **`10.60`*** / **`0.42`** | `69 / 77 / 89 %` | `13.12` → **`7.14`** | `54 / 75 / 85 %` |
+| **31P** | `1,180 KB` | `14.14` → **`2.48`** / **`0.62`** | `16.75` → **`0.85`** / **`0.37`** | `79 / 96 / 100 %` | `13.16` → **`4.67`** | `35 / 61 / 78 %` |
+| **11B** | `903 KB` | `6.29` → **`0.98`** / **`0.33`** | `5.94` → **`0.73`** / **`0.33`** | `74 / 88 / 98 %` | `5.93` → **`3.06`** | `42 / 69 / 78 %` |
+| **29Si** | `521 KB` | `9.07` → **`2.18`** / **`0.65`** | `9.43` → **`1.07`** / **`0.56`** | `78 / 93 / 100 %` | `12.25` → **`7.70`** | `39 / 60 / 70 %` |
 
-> [!WARNING] Honest Pre-Training Accuracy Caveats
-> - **`29Si` accuracy improved genuinely** between R1 and R2 (MAE `16.26 -> 11.55 ppm`, bias `+14.51 -> +5.75 ppm`) due to the added silyl-alkyne, disilane, and silacycle chemical-environment buckets.
-> - **`19F`, `31P`, and `11B` MAE/RMSE are unchanged** pending `NMRexp` GNN training; R2 coverage improvements (`<= 1σ` and `<= 3σ`) reflect widened, honest `literature-estimate ±σ` uncertainties rather than lower prediction error.
-> - **Heavy tails persist** on rare bonding motifs and extreme oxidation/coordination states (for example `19F` `-229.4 ppm` and `31P` `-143.6 ppm` outliers in the checked subsets). Always treat rule-based shifts as starting estimates until trained `NMREXP-V1` weights are loaded.
+> [!WARNING] Honest Accuracy & Calibration Caveats
+> - **`19F` `*_50` outliers:** Removing the single sign-flip row (`pred = -115.22` vs `obs = +115.95 ppm`) reduces MAE from `10.60` to **`4.11 ppm`**, with three additional large residuals (`53.8`, `44.9`, and `21.8 ppm`) that may include source-label errors or rare motifs.
+> - **Multi-environment uncertainty:** Although GNN MAE beats rules substantially on multi-environment molecules, `1σ` coverage drops to `35–54%`. Accordingly, `uncertainty_calibrated` is **`false`** for multi-environment molecules, rule/inorganic outputs, and molecules with zero target atoms.
+> - **Exact-identity inorganic ions/standards:** `PF6-`, `BH4-`, `BF4-`, `CFCl3`, and `PH3` are sparse/absent in organic `NMRexp` and stay on `literature-rule-v1` in default `gnn` mode. Pass `--predictor rule` (CLI) or `"predictor": "rule"` (MCP) to force rule estimates for any molecule.
 
 ### CLI Usage (`ferric heteronuclei`)
 
 ```bash
-# Predict 19F shifts, literature-estimate ±σ, and J-couplings for a fluorinated aromatic
+# Default embedded NMRexp GNN v1 (CDCl3)
 ferric heteronuclei --smiles "FC(F)(F)c1ccc(F)cc1" --nucleus 19F --json
 
-# Predict all supported heteronuclei (19F, 31P, 11B, 29Si) and write JSON output
-ferric heteronuclei --smiles "C[Si](C)(C)C#Cc1ccc(B(O)O)cc1" --nucleus all -o ./out/hetero.json
+# Explicit solvent conditioning and rule-based engine comparison
+ferric heteronuclei --smiles "C[Si](C)(C)C#Cc1ccc(B(O)O)cc1" --nucleus all --solvent DMSO-d6 --json
+ferric heteronuclei --smiles "CP(C)C" --nucleus 31P --predictor rule --json
 
-# Optional fail-closed SHA-256-verified NMREXP-V1 neural head bundle
+# External SHA-256-verified FNMRGN01 V2 binary GNN bundle (requires matching target_nucleus + CC-BY-4.0)
+ferric heteronuclei \
+  --smiles "CCOP(=O)(OCC)C" --nucleus 31P \
+  --nmrexp-weights ./weights/nmr_gnn_31p_v1.bin \
+  --nmrexp-sha256 <64-hex-sha256> \
+  --json
+
+# Legacy NMREXP-V1 JSON linear-calibration bundle (applied on top of literature-rule-v1; layer_weights verify-only)
 ferric heteronuclei \
   --smiles "CCOP(=O)(OCC)C" --nucleus 31P \
   --nmrexp-weights ./weights/nmrexp_p31_v1.json \
@@ -190,9 +199,9 @@ ferric heteronuclei \
   --json
 ```
 
-Supported CLI flags for `ferric heteronuclei`: `--smiles`, `--nucleus` (`19F`, `31P`, `11B`, `29Si`, `all`), `--nmrexp-weights`, `--nmrexp-sha256`, `--json`, `-o`, `--out`, `-h`, `--help`.
+Supported CLI flags for `ferric heteronuclei`: `--smiles`, `--nucleus` (`19F`, `31P`, `11B`, `29Si`, `all`), `--predictor` (`gnn`, `rule`), `--solvent` (`CDCl3`, `DMSO-d6`, `CD3OD`, `D2O`, `Acetone-d6`, `C6D6`, `CD2Cl2`, `CD3CN`, `THF-d8`, `Toluene-d8`, `Other`; unknown names fail closed), `--nmrexp-weights`, `--nmrexp-sha256`, `--json`, `-o`, `--out`, `-h`, `--help`.
 
-Unverified or untrained `NMREXP-V1` bundles (`MAX_NMREXP_BUNDLE_BYTES = 32 MiB`, `MAX_NMREXP_LAYERS = 16`, `MAX_NMREXP_LAYER_PARAMS = 131,072`, `NMREXP_CANONICAL_LICENSE = "CC-BY-4.0"`) are rejected fail-closed by `nmr-core::lazy_model_loader`.
+External `FNMRGN01` V2 binary bundles must declare matching `metadata.target_nucleus` and `metadata.license = "CC-BY-4.0"`, and are refused fail-closed on missing/mismatched metadata, tampered bytes, or untrained flags. Legacy `NMREXP-V1` JSON bundles (`MAX_NMREXP_BUNDLE_BYTES = 32 MiB`, `MAX_NMREXP_LAYERS = 16`, `MAX_NMREXP_LAYER_PARAMS = 131,072`, `NMREXP_CANONICAL_LICENSE = "CC-BY-4.0"`) are applied strictly on top of `literature-rule-v1` (not on top of GNN shifts) and rejected fail-closed by `nmr-core::lazy_model_loader` if unverified or untrained.
 
 ### Optimal-Transport Unassigned-Peak Matching
 
@@ -228,7 +237,7 @@ In `ferric-gui` (**Small molecule → Sketcher**), `crates/nmr-gui/src/chem_canv
 
 - **`"More"` → `"Exotic Nuclei"` tool menu**: One-click placement tools for **`F`**, **`P`**, **`B`**, and **`Si`** (preserving the 2D Sketcher `<= 12` primary control budget).
 - **Functional-group expansions**: Pre-built single-click templates for **`-CF3`**, **`-B(OH)2`**, **`-SiMe3`**, and **`-PO(OEt)2`** groups with clean 2D layout geometry.
-- **Live heteronuclear readout strip**: Displays predicted `19F`, `31P`, `11B`, and `29Si` chemical shifts, uncalibrated `literature-estimate ±σ` uncertainties, and characteristic *J*-couplings interactively as the molecule is sketched or edited.
+- **Live heteronuclear readout strip**: Displays predicted `19F`, `31P`, `11B`, and `29Si` chemical shifts (conditioned on the sketcher's active solvent), dynamic calibration scope note (single-env GNN vs multi-env/rule uncalibrated), and characteristic *J*-couplings interactively as the molecule is sketched or edited.
 
 ---
 

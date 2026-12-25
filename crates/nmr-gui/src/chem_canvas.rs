@@ -11,7 +11,7 @@ use std::f64::consts::PI;
 use eframe::egui;
 use nmr_core::chem_analyt;
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
-    predict_all_heteronucleus_shifts, HeteroShiftPrediction,
+    assess_hetero_calibration, predict_all_heteronucleus_shifts_in_solvent, HeteroShiftPrediction,
 };
 use nmr_core::chem_analyt::{AnalytAtom, AnalytBond, AnalytMol};
 use nmr_core::chem_assign::AutoAssign1DResult;
@@ -36,8 +36,12 @@ const BOND_SNAP_DEG: f64 = 30.0;
 const ARROW_SNAP_DEG: f64 = 15.0;
 const DEFAULT_PIXELS_PER_BOND: f32 = 38.0;
 
-/// Provenance disclosure rendered with heteronuclear shift predictions (retains constant name for callers).
-pub const HETERO_UNCALIBRATED_NOTE: &str = "Student-t5 calibrated ±σ (NMRexp GNN v1)";
+/// Provenance note rendered for single-env calibrated heteronuclear GNN predictions.
+pub const HETERO_GNN_NOTE: &str =
+    "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)";
+
+/// Provenance note rendered for rule-based / fallback heteronuclear shift predictions.
+pub const HETERO_RULE_NOTE: &str = "literature-estimate ±σ (uncalibrated)";
 
 /// Exotic NMR nuclei exposed in the 1-click `"Nuc"` tool rail.
 pub const EXOTIC_NUCLEUS_STAMPS: &[&str] = &["F", "P", "B", "Si"];
@@ -1212,7 +1216,10 @@ impl ChemDrawPanel {
             cached_13c: c13,
             cached_1h_meta: h1_meta,
             cached_13c_meta: c13_meta,
-            cached_hetero_shifts: predict_hetero_shifts_for_scene(&active_scene),
+            cached_hetero_shifts: predict_hetero_shifts_for_scene(
+                &active_scene,
+                &self.prediction_solvent,
+            ),
             prediction_solvent: self.prediction_solvent.clone(),
             pending_send_to_1d: self.pending_send_to_1d.clone(),
             experimental_spectra: self.experimental_spectra.clone(),
@@ -1272,7 +1279,8 @@ impl ChemDrawPanel {
         self.cached_1h_meta = h1_meta;
         self.cached_13c = c13;
         self.cached_13c_meta = c13_meta;
-        self.cached_hetero_shifts = predict_hetero_shifts_for_scene(&active_scene);
+        self.cached_hetero_shifts =
+            predict_hetero_shifts_for_scene(&active_scene, &self.prediction_solvent);
         self.scene_dirty = false;
         self.pending_live_predict = false;
         self.pending_predict_since_s = None;
@@ -3863,15 +3871,8 @@ impl ChemDrawPanel {
         }
         let max_lines = 4usize;
         let mut lines = Vec::with_capacity(max_lines + 2);
-        let all_gnn = self
-            .cached_hetero_shifts
-            .iter()
-            .all(|p| p.source == nmr_core::chem_analyt::heteronuclei_nmrexp::NMREXP_GNN_SOURCE_TAG);
-        let note = if all_gnn {
-            HETERO_UNCALIBRATED_NOTE
-        } else {
-            "literature-estimate ±σ (rule fallback)"
-        };
+        let amol = active_scene_to_analyt_mol(&self.scene);
+        let (_, note) = assess_hetero_calibration(&amol, &self.cached_hetero_shifts, true);
         lines.push(format!(
             "Heteronuclear Shifts ({}) — {note}",
             self.cached_hetero_shifts.len()
@@ -4685,7 +4686,10 @@ fn active_scene_to_analyt_mol(scene: &RenderScene) -> AnalytMol {
     mol
 }
 
-fn predict_hetero_shifts_for_scene(scene: &RenderScene) -> Vec<HeteroShiftPrediction> {
+fn predict_hetero_shifts_for_scene(
+    scene: &RenderScene,
+    solvent: &str,
+) -> Vec<HeteroShiftPrediction> {
     let has_exotic = scene
         .atoms
         .iter()
@@ -4697,7 +4701,7 @@ fn predict_hetero_shifts_for_scene(scene: &RenderScene) -> Vec<HeteroShiftPredic
     if amol.atoms.is_empty() {
         return Vec::new();
     }
-    predict_all_heteronucleus_shifts(&amol).unwrap_or_default()
+    predict_all_heteronucleus_shifts_in_solvent(&amol, Some(solvent)).unwrap_or_default()
 }
 
 fn scene_to_chem_mol(scene: &RenderScene) -> chem_mol::graph::Molecule {

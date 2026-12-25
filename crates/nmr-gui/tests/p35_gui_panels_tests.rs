@@ -8,7 +8,7 @@ use eframe::egui;
 use nmr_core::chem_analyt::heteronuclei_nmrexp::HeteroNucleus;
 use nmr_core::chem_render::{RenderScene, SceneAtom};
 use nmr_gui::chem_canvas::{
-    ChemDrawPanel, DrawTool, EXOTIC_NUCLEUS_STAMPS, HETERO_UNCALIBRATED_NOTE,
+    ChemDrawPanel, DrawTool, EXOTIC_NUCLEUS_STAMPS, HETERO_GNN_NOTE, HETERO_RULE_NOTE,
 };
 use nmr_gui::command_palette::CommandPalette;
 use nmr_gui::elucidation_panel::{
@@ -270,8 +270,8 @@ fn nmr_functional_group_expansions_and_live_hetero_readout() {
         );
         let texts = collect_texts(&out.shapes);
         assert!(
-            texts.iter().any(|t| t.contains(HETERO_UNCALIBRATED_NOTE)),
-            "missing honest uncalibrated note in canvas readout for {group}"
+            texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)),
+            "missing honest single-env GNN note in canvas readout for {group}"
         );
 
         // Test expand_atom_abbreviation directly on atom #0.
@@ -398,10 +398,25 @@ fn elucidation_tab2_heteronuclei_presets_stick_plot_nmrexp_and_stale_clear() {
             audit.min_font_px
         );
         let texts = collect_texts(&out.shapes);
-        assert!(texts.iter().any(|t| t.contains(HETERO_UNCALIBRATED_NOTE)));
+        assert!(texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)));
         assert!(texts.iter().any(|t| t.contains("Embedded NMRexp GNN v1")));
         assert!(texts.iter().any(|t| t.contains("SHA-256 verified")));
     }
+
+    // R2 B2/B3/S2: Exact-identity PF6- stays on literature-rule-v1 and reports uncalibrated note;
+    // solvent selector state defaults to CDCl3 and accepts DMSO-d6 cleanly.
+    st.hetero_solvent = "DMSO-d6".to_string();
+    st.set_hetero_smiles("F[P-](F)(F)(F)(F)F".to_string());
+    assert!(st.hetero_error.is_none());
+    assert!(!st.hetero_predictions.is_empty());
+    let out_pf6 = run_frame(&ctx, |ui| {
+        let _ = render_elucidation_panel(ui, &mut st);
+    });
+    let texts_pf6 = collect_texts(&out_pf6.shapes);
+    assert!(
+        texts_pf6.iter().any(|t| t.contains(HETERO_RULE_NOTE)),
+        "PF6- must render uncalibrated rule note"
+    );
 
     // Invalid SMILES clears stale predictions and shows banner.
     st.set_hetero_smiles("INVALID(((".to_string());

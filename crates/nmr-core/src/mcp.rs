@@ -66,8 +66,9 @@ use crate::chem_analyt::elucidation::{
     ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig,
 };
 use crate::chem_analyt::heteronuclei_nmrexp::{
-    predict_all_heteronucleus_shifts_in_solvent, predict_heteronucleus_shifts_in_solvent,
-    HeteroNucleus, NMREXP_CALIBRATED_UNCERTAINTY_LABEL, NMREXP_GNN_SOURCE_TAG,
+    assess_hetero_calibration, predict_all_heteronucleus_shifts_with_mode,
+    predict_heteronucleus_shifts_with_mode, resolve_hetero_solvent, HeteroNucleus,
+    HeteroPredictorMode,
 };
 use crate::chem_analyt::AnalytMol;
 use crate::classify::classify_nmr_workspace;
@@ -226,10 +227,6 @@ const MAX_MCP_P35_CONFORMERS: usize = 256;
 
 /// Maximum shift array length per nucleus accepted by `conformer_dp4_score`.
 const MAX_MCP_P35_SHIFTS: usize = 512;
-
-/// Honest uncertainty label emitted by `predict_heteronucleus_shifts`.
-const MCP_HETERONUCLEI_UNCERTAINTY_LABEL: &str =
-    "literature-estimate ±σ (uncalibrated pre-training)";
 
 /// JSON-RPC 2.0 standard parse error (`Invalid JSON was received by the server`).
 pub const ERR_PARSE_ERROR: i32 = -32700;
@@ -9778,7 +9775,7 @@ impl McpServer {
         let solvent = match args.get("solvent") {
             None | Some(Value::Null) => "CDCl3",
             Some(v) => match v.as_str() {
-                Some(s) if !s.trim().is_empty() && s.len() <= 64 => s.trim(),
+                Some(s) if s.len() <= 64 => s.trim(),
                 _ => {
                     return McpCallToolResult::domain_error(
                         "invalid_arguments",
@@ -9786,6 +9783,36 @@ impl McpServer {
                     );
                 }
             },
+        };
+        let solvent_bucket = match resolve_hetero_solvent(solvent) {
+            Ok(b) => b,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    structured_parse_error("invalid_solvent", &e.to_string()),
+                );
+            }
+        };
+        let predictor_raw = match args.get("predictor") {
+            None | Some(Value::Null) => "gnn",
+            Some(v) => match v.as_str() {
+                Some(s) if !s.trim().is_empty() => s.trim(),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'predictor' must be 'gnn' or 'rule'",
+                    );
+                }
+            },
+        };
+        let predictor_mode = match HeteroPredictorMode::parse(predictor_raw) {
+            Ok(m) => m,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    structured_parse_error("invalid_predictor", &e.to_string()),
+                );
+            }
         };
 
         let mol = match AnalytMol::from_smiles(smiles) {
@@ -9799,8 +9826,17 @@ impl McpServer {
         };
         let canonical_smiles = mol.to_smiles();
         let predictions = match nucleus_filter {
-            Some(nuc) => predict_heteronucleus_shifts_in_solvent(&mol, nuc, Some(solvent)),
-            None => predict_all_heteronucleus_shifts_in_solvent(&mol, Some(solvent)),
+            Some(nuc) => predict_heteronucleus_shifts_with_mode(
+                &mol,
+                nuc,
+                Some(solvent_bucket),
+                predictor_mode,
+            ),
+            None => predict_all_heteronucleus_shifts_with_mode(
+                &mol,
+                Some(solvent_bucket),
+                predictor_mode,
+            ),
         };
         let predictions = match predictions {
             Ok(p) => p,
@@ -9811,20 +9847,18 @@ impl McpServer {
                 );
             }
         };
-        let calibrated = predictions.is_empty()
-            || predictions
-                .iter()
-                .all(|p| p.source == NMREXP_GNN_SOURCE_TAG);
-        let uncertainty_label = if calibrated {
-            NMREXP_CALIBRATED_UNCERTAINTY_LABEL
-        } else {
-            MCP_HETERONUCLEI_UNCERTAINTY_LABEL
-        };
+        let (calibrated, uncertainty_label) = assess_hetero_calibration(
+            &mol,
+            &predictions,
+            predictor_mode == HeteroPredictorMode::Gnn,
+        );
 
         McpCallToolResult::ok_json(&json!({
             "smiles": smiles,
             "canonical_smiles": canonical_smiles,
+            "predictor": predictor_mode.as_str(),
             "solvent": solvent,
+            "solvent_bucket": solvent_bucket,
             "nucleus": nucleus_filter.map_or_else(|| "all".to_string(), |n| n.as_str().to_string()),
             "uncertainty_label": uncertainty_label,
             "uncertainty_calibrated": calibrated,
@@ -13690,7 +13724,12 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
                     },
                     "solvent": {
                         "type": "string",
-                        "description": "Optional NMR solvent conditioning (default: CDCl3)."
+                        "description": "Optional NMR solvent conditioning (default: CDCl3; unknown names rejected)."
+                    },
+                    "predictor": {
+                        "type": "string",
+                        "enum": ["gnn", "rule"],
+                        "description": "Prediction engine (default: gnn; rule selects literature-rule-v1)."
                     }
                 },
                 "required": ["smiles"],

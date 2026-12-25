@@ -5789,6 +5789,21 @@ pub struct GnnBundleMetadata {
     /// Optional Student-t (`nu = 5`) uncertainty calibration (`M6_alea_epi_hose_scaf_ens`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub uncertainty_calibration: Option<UncertaintyCalibrationV1>,
+    /// Optional target heteronucleus tag (`"19F"`, `"31P"`, `"11B"`, `"29Si"`) for single-nucleus bundles.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_nucleus: Option<String>,
+    /// Optional SPDX data/weights license tag (e.g. `"CC-BY-4.0"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub license: Option<String>,
+    /// Optional indicator that training excluded sealed holdout `InChIKey-14` sets.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub holdout_firewall_verified: Option<bool>,
+    /// Optional indicator that ensemble `sd_ppm` values were post-hoc calibrated.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibrated: Option<bool>,
+    /// Optional scope description for `calibrated` (e.g. `"single-env-scaffold-val-only"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calibration_scope: Option<String>,
 }
 
 impl Default for GnnBundleMetadata {
@@ -5803,6 +5818,11 @@ impl Default for GnnBundleMetadata {
             solvent_names: SOLVENT_NAMES.iter().map(|s| (*s).to_string()).collect(),
             sigma_scale_h1_xh: 1.0,
             uncertainty_calibration: None,
+            target_nucleus: None,
+            license: None,
+            holdout_firewall_verified: None,
+            calibrated: None,
+            calibration_scope: None,
         }
     }
 }

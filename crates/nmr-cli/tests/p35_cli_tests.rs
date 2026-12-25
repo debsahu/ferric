@@ -321,7 +321,9 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
     );
     let txt = String::from_utf8_lossy(&txt_out.stdout);
     assert!(
-        txt.contains("Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)"),
+        txt.contains(
+            "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)"
+        ),
         "missing calibrated GNN uncertainty label in:\n{txt}"
     );
     assert!(txt.contains("1J(C,F)"));
@@ -348,31 +350,39 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
     assert_eq!(base_val["uncertainty_calibrated"], true);
     assert_eq!(
         base_val["uncertainty_label"],
-        "Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)"
+        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)"
     );
+    assert_eq!(base_val["predictor"], "gnn");
+    assert_eq!(base_val["solvent_requested"], "D2O");
+    assert_eq!(base_val["solvent_bucket"], "D2O");
     assert_eq!(base_val["nucleus"], "all");
     assert_eq!(base_val["prediction_count"], 2);
     for pred in base_val["predictions"].as_array().unwrap() {
         assert_eq!(pred["source"], "nmrexp-gnn-v1");
     }
 
-    // Capture baseline 19F shift before loading bundle
-    let f19_base_out = Command::new(ferric_bin())
+    // Capture rule baseline 19F shift (S3: legacy NMREXP-V1 JSON applies on rule baseline!)
+    let f19_rule_out = Command::new(ferric_bin())
         .args([
             "heteronuclei",
             "--smiles",
             "Fc1ccccc1",
             "--nucleus",
             "19F",
+            "--predictor",
+            "rule",
             "--json",
         ])
         .output()
-        .expect("baseline 19F");
-    assert!(f19_base_out.status.success());
-    let f19_base: Value = serde_json::from_slice(&f19_base_out.stdout).unwrap();
-    let base_shift = f19_base["predictions"][0]["shift_ppm"].as_f64().unwrap();
+        .expect("rule baseline 19F");
+    assert!(f19_rule_out.status.success());
+    let f19_rule: Value = serde_json::from_slice(&f19_rule_out.stdout).unwrap();
+    assert_eq!(f19_rule["predictor"], "rule");
+    assert_eq!(f19_rule["uncertainty_calibrated"], false);
+    assert_eq!(f19_rule["predictions"][0]["source"], "literature-rule-v1");
+    let rule_base_shift = f19_rule["predictions"][0]["shift_ppm"].as_f64().unwrap();
 
-    // 3. Valid trained NMREXP-V1 bundle loads, verifies SHA-256, applies linear offset, and discloses mode
+    // 3. Valid trained NMREXP-V1 bundle loads, verifies SHA-256, applies linear offset on rule baseline, and discloses mode
     let valid_bundle = make_bundle(HeteroNucleus::F19, true, "nmrexp-corpus-v1-trained-fold0");
     let valid_bytes = serde_json::to_vec(&valid_bundle).unwrap();
     let valid_sha = sha256_hex(&valid_bytes);
@@ -400,15 +410,16 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
         String::from_utf8_lossy(&with_bundle.stderr)
     );
     let bv: Value = serde_json::from_slice(&with_bundle.stdout).unwrap();
+    assert_eq!(bv["uncertainty_calibrated"], false);
     let cal_shift = bv["predictions"][0]["shift_ppm"].as_f64().unwrap();
     assert!(
-        (cal_shift - (base_shift + 1.5)).abs() <= 1e-9,
-        "expected shift_offset_ppm=+1.5 applied: base={base_shift}, cal={cal_shift}"
+        (cal_shift - (rule_base_shift + 1.5)).abs() <= 1e-9,
+        "expected shift_offset_ppm=+1.5 applied on rule baseline: rule_base={rule_base_shift}, cal={cal_shift}"
     );
     assert!(bv["nmrexp_bundle"]["application_mode"]
         .as_str()
         .unwrap()
-        .contains("linear-calibration-applied"));
+        .contains("linear-calibration-applied-on-rule-baseline"));
 
     // 4. Fail-closed checks: wrong nucleus, --nucleus all, missing file, tampered file, untrained bundle, missing paired flag
     let wrong_nuc = Command::new(ferric_bin())
@@ -533,7 +544,150 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
         "--nmrexp-weights without --nmrexp-sha256 must fail closed"
     );
 
-    // 5. Verify top-level `ferric --help` lists both new subcommands
+    // 5. R2 B1: External FNMRGN01 V2 binary bundles enforce matching target_nucleus + CC-BY-4.0
+    let data_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("nmr-core")
+        .join("data");
+    let hetero_bins = [
+        ("19F", "nmr_gnn_19f_v1.bin"),
+        ("31P", "nmr_gnn_31p_v1.bin"),
+        ("11B", "nmr_gnn_11b_v1.bin"),
+        ("29Si", "nmr_gnn_29si_v1.bin"),
+    ];
+    let smiles_for = |nuc: &str| match nuc {
+        "19F" => "Fc1ccccc1",
+        "31P" => "OP(=O)(O)O",
+        "11B" => "OB(O)c1ccccc1",
+        "29Si" => "C[Si](C)(C)C",
+        _ => unreachable!(),
+    };
+    for &(bundle_nuc, fname) in &hetero_bins {
+        let p = data_dir.join(fname);
+        let sha = sha256_hex(&fs::read(&p).expect("read embedded hetero bin"));
+        // Matching nucleus succeeds and reports real bundle metadata.
+        let ok_run = Command::new(ferric_bin())
+            .args([
+                "heteronuclei",
+                "--smiles",
+                smiles_for(bundle_nuc),
+                "--nucleus",
+                bundle_nuc,
+                "--nmrexp-weights",
+                p.to_str().unwrap(),
+                "--nmrexp-sha256",
+                &sha,
+                "--json",
+            ])
+            .output()
+            .expect("matching external FNMRGN01");
+        assert!(
+            ok_run.status.success(),
+            "matching {fname} for {bundle_nuc} failed: {}",
+            String::from_utf8_lossy(&ok_run.stderr)
+        );
+        let ov: Value = serde_json::from_slice(&ok_run.stdout).unwrap();
+        assert_eq!(ov["nmrexp_bundle"]["nucleus"], bundle_nuc);
+        assert_eq!(ov["nmrexp_bundle"]["license"], "CC-BY-4.0");
+        assert_eq!(ov["nmrexp_bundle"]["holdout_firewall_verified"], true);
+        // Every cross-nucleus mismatch fails closed.
+        for &(req_nuc, _) in &hetero_bins {
+            if req_nuc == bundle_nuc {
+                continue;
+            }
+            let bad_run = Command::new(ferric_bin())
+                .args([
+                    "heteronuclei",
+                    "--smiles",
+                    smiles_for(req_nuc),
+                    "--nucleus",
+                    req_nuc,
+                    "--nmrexp-weights",
+                    p.to_str().unwrap(),
+                    "--nmrexp-sha256",
+                    &sha,
+                ])
+                .output()
+                .expect("mismatched external FNMRGN01");
+            assert!(
+                !bad_run.status.success(),
+                "{fname} ({bundle_nuc}) must fail closed when queried as {req_nuc}"
+            );
+        }
+    }
+    // 13C/1H nmr_gnn_v2.bin has no heteronucleus target_nucleus -> must fail closed.
+    let v2_path = data_dir.join("nmr_gnn_v2.bin");
+    let v2_sha = sha256_hex(&fs::read(&v2_path).expect("read nmr_gnn_v2.bin"));
+    let v2_bad = Command::new(ferric_bin())
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "Fc1ccccc1",
+            "--nucleus",
+            "19F",
+            "--nmrexp-weights",
+            v2_path.to_str().unwrap(),
+            "--nmrexp-sha256",
+            &v2_sha,
+        ])
+        .output()
+        .expect("nmr_gnn_v2.bin rejected for 19F");
+    assert!(
+        !v2_bad.status.success(),
+        "13C/1H nmr_gnn_v2.bin must fail closed for --nucleus 19F"
+    );
+
+    // 6. R2 B2/B3/S1: PF6-, BH4-, multi-env, CCO, and invalid --solvent
+    for (smi, nuc, expected_ppm) in [
+        ("F[P-](F)(F)(F)(F)F", "31P", -144.0),
+        ("[BH4-]", "11B", -40.0),
+    ] {
+        let out = Command::new(ferric_bin())
+            .args(["heteronuclei", "--smiles", smi, "--nucleus", nuc, "--json"])
+            .output()
+            .expect("exact-identity inorganic");
+        assert!(out.status.success());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["uncertainty_calibrated"], false);
+        assert_eq!(v["predictions"][0]["source"], "literature-rule-v1");
+        let got = v["predictions"][0]["shift_ppm"].as_f64().unwrap();
+        assert!(
+            (got - expected_ppm).abs() <= 2.0,
+            "{smi} ({nuc}) got {got}, expected ~{expected_ppm}"
+        );
+    }
+    for (smi, nuc) in [("FC(F)(F)c1ccc(F)cc1", "19F"), ("CCO", "19F")] {
+        let out = Command::new(ferric_bin())
+            .args(["heteronuclei", "--smiles", smi, "--nucleus", nuc, "--json"])
+            .output()
+            .expect("uncalibrated check");
+        assert!(out.status.success());
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(
+            v["uncertainty_calibrated"], false,
+            "{smi} ({nuc}) must report uncertainty_calibrated=false"
+        );
+    }
+    for bad_solv in ["banana", "CDC13", ""] {
+        let out = Command::new(ferric_bin())
+            .args([
+                "heteronuclei",
+                "--smiles",
+                "Fc1ccccc1",
+                "--nucleus",
+                "19F",
+                "--solvent",
+                bad_solv,
+            ])
+            .output()
+            .expect("bad solvent");
+        assert!(
+            !out.status.success(),
+            "--solvent '{bad_solv}' must fail closed"
+        );
+    }
+
+    // 7. Verify top-level `ferric --help` lists both new subcommands
     let top_help = Command::new(ferric_bin())
         .arg("--help")
         .output()

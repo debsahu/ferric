@@ -614,7 +614,7 @@ Phase 34 adds **3 new read-only sandboxed tools** to `nmr-core::mcp`, bringing t
 
 ## Phase 35 CLI & MCP Additions (Structure Elucidation, Conformer Shifts & Heteronuclei)
 
-See [Chapter 14: Structure Elucidation, Conformer Shifts & Heteronuclei](14-structure-elucidation-and-heteronuclei.md) for clean-room provenance, `ferric elucidate --input` JSON schema, verified R2 `NMRexp` `*_50_checked.csv` baseline tables (uncalibrated pre-training `literature-estimate ±σ`), exotic-nucleus 2D drawing tools, and `scripts/curate_nmrexp_corpus.py` requirements.
+See [Chapter 14: Structure Elucidation, Conformer Shifts & Heteronuclei](14-structure-elucidation-and-heteronuclei.md) for clean-room provenance, `ferric elucidate --input` JSON schema, verified single-env and multi-env `NMRexp` GNN v1 accuracy tables, exotic-nucleus 2D drawing tools, and `scripts/curate_nmrexp_corpus.py` requirements.
 
 ### New CLI Subcommands
 
@@ -630,12 +630,13 @@ ferric elucidate \
 ferric heteronuclei \
   --smiles "FC(F)(F)c1ccc(F)cc1" \
   [--nucleus 19F|31P|11B|29Si|all] \
-  [--nmrexp-weights ./weights/nmrexp_f19_v1.json --nmrexp-sha256 <64-hex-sha256>] \
+  [--predictor gnn|rule] [--solvent CDCl3] \
+  [--nmrexp-weights ./weights/nmr_gnn_19f_v1.bin --nmrexp-sha256 <64-hex-sha256>] \
   [--json] [-o ./out/hetero.json] [--out ./out/hetero.json] [-h|--help]
 ```
 
 - **`ferric elucidate --demo` is synthetic**: Uses a built-in illustrative candidate set; pass `--input` with experimental 1D/2D peaks (`ObservedSpectra` schema in Chapter 14) for real elucidation. Standard pentavalent nitro groups (`CN(=O)=O`, `TNT`) are normalized internally to `R-[N+](=O)[O-]`; other invalid candidates are surfaced in `rejected_candidates` and `summary_note`.
-- **`ferric heteronuclei` fail-closed neural heads**: Ships zero embedded weights and reports honest uncalibrated pre-training `literature-estimate ±σ` uncertainties. Optional `NMREXP-V1` bundles (`--nmrexp-weights` / `--nmrexp-sha256`) load strictly on demand via `nmr-core::lazy_model_loader` and fail closed on untrained or tampered files.
+- **`ferric heteronuclei` embedded GNN & fail-closed external bundles**: Ships four embedded int8 `FNMRGN01` V2 heteronucleus GNN ensembles (`4.10 MB` total, `CC-BY-4.0` `NMRexp`), keeps exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `BF4-`, `CFCl3`, `PH3`) on `literature-rule-v1`, validates `--solvent` fail-closed, exposes `--predictor gnn|rule`, and reports `uncertainty_calibrated: true` strictly for single-environment in-domain GNN outputs. External `FNMRGN01` V2 bundles require matching `target_nucleus` and `CC-BY-4.0` license metadata; legacy `NMREXP-V1` JSON bundles apply linear calibration strictly on top of `literature-rule-v1`.
 - **`NMRexp` corpus curator**: Use `python3 scripts/curate_nmrexp_corpus.py --holdout-inchikeys <path>`, `python3 scripts/curate_nmrexp_corpus.py --no-holdout`, or `python3 scripts/curate_nmrexp_corpus.py --source-license CC-BY-4.0`. Input CSVs require an `inchikey14` or `inchikey` column (raw Zenodo `NMRexp` CSVs provide `SMILES` / `smiles_actual` only) and decode as `UTF-8` or `GB18030` with `\xa8C` en-dash normalization.
 
 ### New Read-Only Sandboxed MCP Tools

@@ -4406,10 +4406,62 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
     assert_eq!(hsc["uncertainty_calibrated"], true);
     assert_eq!(
         hsc["uncertainty_label"],
-        "Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)"
+        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD)"
     );
+    assert_eq!(hsc["solvent_bucket"], "CDCl3");
     assert_eq!(hsc["prediction_count"], 3);
     assert_eq!(hsc["predictions"][0]["source"], "nmrexp-gnn-v1");
+
+    // R2 B2: predictor="rule" switches cleanly to literature-rule-v1 and uncalibrated=false
+    let het_rule = call(
+        &mut server,
+        "predict_heteronucleus_shifts",
+        json!({ "smiles": "Fc1ccccc1", "nucleus": "19F", "predictor": "rule" }),
+    );
+    assert_eq!(het_rule["result"]["isError"], false, "{het_rule}");
+    assert_eq!(
+        het_rule["result"]["structuredContent"]["uncertainty_calibrated"],
+        false
+    );
+    assert_eq!(
+        het_rule["result"]["structuredContent"]["predictions"][0]["source"],
+        "literature-rule-v1"
+    );
+
+    // R2 B3: multi-environment molecule and empty-target CCO report uncertainty_calibrated=false
+    let het_multi = call(
+        &mut server,
+        "predict_heteronucleus_shifts",
+        json!({ "smiles": "FC(F)(F)c1ccc(F)cc1", "nucleus": "19F" }),
+    );
+    assert_eq!(het_multi["result"]["isError"], false, "{het_multi}");
+    assert_eq!(
+        het_multi["result"]["structuredContent"]["uncertainty_calibrated"],
+        false
+    );
+    let het_empty = call(
+        &mut server,
+        "predict_heteronucleus_shifts",
+        json!({ "smiles": "CCO", "nucleus": "19F" }),
+    );
+    assert_eq!(het_empty["result"]["isError"], false, "{het_empty}");
+    assert_eq!(
+        het_empty["result"]["structuredContent"]["uncertainty_calibrated"],
+        false
+    );
+
+    // R2 S1: invalid solvent typos rejected fail-closed
+    for bad_solv in ["banana", "CDC13", ""] {
+        assert_eq!(
+            call(
+                &mut server,
+                "predict_heteronucleus_shifts",
+                json!({ "smiles": "Fc1ccccc1", "nucleus": "19F", "solvent": bad_solv }),
+            )["result"]["isError"],
+            true,
+            "solvent '{bad_solv}' must fail closed"
+        );
+    }
 
     let het_p = call(
         &mut server,
