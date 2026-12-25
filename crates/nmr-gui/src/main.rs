@@ -1739,6 +1739,14 @@ enum AppUndoPayload {
 #[cfg(target_arch = "wasm32")]
 type PendingRemoteProjectSlot = Arc<std::sync::Mutex<Option<Result<(String, Vec<u8>), String>>>>;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum DataOrigin {
+    #[default]
+    User,
+    Demo,
+    Simulated,
+}
+
 struct NmrWorkbenchApp {
     workspace_mode: WorkspaceMode,
     workbench_mode: WorkbenchMode,
@@ -1802,6 +1810,10 @@ struct NmrWorkbenchApp {
     pred_ref: Option<Reference>,
     pred_conf: BTreeMap<usize, f64>,
     pred_ambiguity_codes: BTreeMap<(usize, String), u8>,
+    sequence_origin: DataOrigin,
+    reference_origin: DataOrigin,
+    pred_ref_origin: DataOrigin,
+    peaks_origin: DataOrigin,
     peaks_are_simulated: bool,
     is_demo_sequence: bool,
     loaded_xeasy_prot: Option<nmr_core::xeasy_io::ProtList>,
@@ -3643,6 +3655,10 @@ impl Default for NmrWorkbenchApp {
             pred_ref: None,
             pred_conf: BTreeMap::new(),
             pred_ambiguity_codes: BTreeMap::new(),
+            sequence_origin: DataOrigin::User,
+            reference_origin: DataOrigin::User,
+            pred_ref_origin: DataOrigin::User,
+            peaks_origin: DataOrigin::User,
             peaks_are_simulated: false,
             is_demo_sequence: false,
             loaded_xeasy_prot: None,
@@ -5076,6 +5092,7 @@ impl NmrWorkbenchApp {
         if !keep_sequence {
             self.sequence.clear();
             self.seq_ids.clear();
+            self.set_sequence_origin(DataOrigin::User);
             self.strip_tiler.co_empty_note = None;
             self.octet_app.set_loaded_protein_sequence(Vec::new());
             let saved_ph = self.sidechain_ribbon_state.sample_ph;
@@ -5084,13 +5101,16 @@ impl NmrWorkbenchApp {
             self.ss_ribbon_state = SsRibbonState::new();
         }
         self.reference = None;
+        self.reference_origin = DataOrigin::User;
         self.peaks.clear();
+        self.set_peaks_origin(DataOrigin::User);
         self.truth = None;
         self.systems.clear();
         self.u_mat = None;
         self.p_mat = None;
         self.assign_res = None;
         self.pred_ref = None;
+        self.pred_ref_origin = DataOrigin::User;
         self.pred_conf.clear();
         self.pred_ambiguity_codes.clear();
         self.c13_picked_dataset = None;
@@ -5486,6 +5506,7 @@ impl NmrWorkbenchApp {
                 self.sidechain_ribbon_state
                     .sync_inferred_variants_from_reference(&empty_ref);
                 self.pred_ref = Some(empty_ref);
+                self.pred_ref_origin = self.current_shift_origin();
                 self.pred_conf.clear();
                 self.refresh_propensity_report();
                 self.sync_session_assignments_from_solver();
@@ -5581,6 +5602,7 @@ impl NmrWorkbenchApp {
                     self.sidechain_ribbon_state
                         .sync_inferred_variants_from_reference(&pred);
                     self.pred_ref = Some(pred);
+                    self.pred_ref_origin = self.current_shift_origin();
                     self.pred_conf = conf;
                     self.assign_res = Some(new_ar);
                 }
@@ -5642,6 +5664,7 @@ impl NmrWorkbenchApp {
             st.seq_ids = self.seq_ids.clone();
         }
         st.peaks = self.peaks.clone();
+        st.peaks_origin = Self::data_origin_to_opt(self.peaks_origin);
         let mut hsqc_layer = SessionContourParams::new("HSQC");
         hsqc_layer.base_level = self.contour_base;
         hsqc_layer.level_factor = self.contour_factor;
@@ -5658,6 +5681,7 @@ impl NmrWorkbenchApp {
             self.session.state.seq_ids = self.seq_ids.clone();
         }
         self.session.state.peaks = self.peaks.clone();
+        self.session.state.peaks_origin = Self::data_origin_to_opt(self.peaks_origin);
         self.session.state.qc_verdict = self.qc_report.as_ref().map(|q| q.verdict);
 
         let mut new_assign: BTreeMap<usize, ResidueAssignmentState> = BTreeMap::new();
@@ -5798,6 +5822,7 @@ impl NmrWorkbenchApp {
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&pred);
         self.pred_ref = Some(pred);
+        self.pred_ref_origin = self.current_shift_origin();
         self.pred_conf = conf;
         self.refresh_propensity_report();
         self.sync_mol3d_from_app();
@@ -7072,8 +7097,57 @@ impl NmrWorkbenchApp {
         out
     }
 
+    fn data_origin_from_opt(s: Option<&str>) -> DataOrigin {
+        match s.map(|v| v.to_ascii_lowercase()).as_deref() {
+            Some("demo") => DataOrigin::Demo,
+            Some("simulated") => DataOrigin::Simulated,
+            _ => DataOrigin::User,
+        }
+    }
+
+    fn data_origin_to_opt(origin: DataOrigin) -> Option<String> {
+        match origin {
+            DataOrigin::User => None,
+            DataOrigin::Demo => Some("demo".to_string()),
+            DataOrigin::Simulated => Some("simulated".to_string()),
+        }
+    }
+
+    fn set_sequence_origin(&mut self, origin: DataOrigin) {
+        self.sequence_origin = origin;
+        self.is_demo_sequence = origin == DataOrigin::Demo;
+    }
+
+    fn set_peaks_origin(&mut self, origin: DataOrigin) {
+        self.peaks_origin = origin;
+        self.peaks_are_simulated = origin == DataOrigin::Simulated;
+    }
+
+    fn current_shift_origin(&self) -> DataOrigin {
+        if self.sequence_origin == DataOrigin::Demo || self.reference_origin == DataOrigin::Demo {
+            DataOrigin::Demo
+        } else {
+            DataOrigin::User
+        }
+    }
+
+    fn clear_demo_shifts_if_present(&mut self) {
+        if self.reference_origin == DataOrigin::Demo {
+            self.reference = None;
+            self.truth = None;
+            self.reference_origin = DataOrigin::User;
+        }
+        if self.pred_ref_origin == DataOrigin::Demo {
+            self.pred_ref = None;
+            self.pred_ref_origin = DataOrigin::User;
+            self.pred_conf.clear();
+            self.pred_ambiguity_codes.clear();
+            self.assign_res = None;
+        }
+    }
+
     fn mark_user_sequence_loaded(&mut self, clear_xeasy_cache: bool) {
-        self.is_demo_sequence = false;
+        self.set_sequence_origin(DataOrigin::User);
         if clear_xeasy_cache {
             self.loaded_xeasy_prot = None;
             self.loaded_xeasy_peak_lists.clear();
@@ -7081,7 +7155,12 @@ impl NmrWorkbenchApp {
     }
 
     fn mark_demo_sequence_loaded(&mut self) {
-        self.is_demo_sequence = true;
+        self.set_sequence_origin(DataOrigin::Demo);
+        self.reference_origin = DataOrigin::Demo;
+        if self.pred_ref.is_some() {
+            self.pred_ref_origin = DataOrigin::Demo;
+        }
+        self.set_peaks_origin(DataOrigin::Simulated);
         self.loaded_xeasy_prot = None;
         self.loaded_xeasy_peak_lists.clear();
     }
@@ -7687,6 +7766,7 @@ impl NmrWorkbenchApp {
                 self.pred_ambiguity_codes.clear();
                 self.metrics = None;
                 self.qc_report = None;
+                self.mark_demo_sequence_loaded();
                 self.raw_fids_total = 0;
                 self.unprocessed_fids_remaining = 0;
                 self.exported_in_session = false;
@@ -7830,13 +7910,15 @@ impl NmrWorkbenchApp {
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&ref_data);
         self.reference = Some(ref_data);
+        self.reference_origin = DataOrigin::User;
         self.c13_picked_dataset = None;
         self.peaks = peaks;
         self.truth = Some(truth);
-        self.peaks_are_simulated = true;
+        self.set_peaks_origin(DataOrigin::Simulated);
         self.mark_user_sequence_loaded(true);
         self.assign_res = None;
         self.pred_ref = None;
+        self.pred_ref_origin = DataOrigin::User;
         self.pred_conf.clear();
         self.pred_ambiguity_codes.clear();
         self.metrics = None;
@@ -7999,6 +8081,7 @@ impl NmrWorkbenchApp {
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&pred);
         self.pred_ref = Some(pred);
+        self.pred_ref_origin = self.current_shift_origin();
         self.pred_conf = conf;
         self.assign_res = Some(idp_res.as_assign_result());
         self.metrics = None;
@@ -8066,6 +8149,7 @@ impl NmrWorkbenchApp {
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&pred);
         self.pred_ref = Some(pred);
+        self.pred_ref_origin = self.current_shift_origin();
         self.pred_conf = conf;
         self.assign_res = Some(result.as_assign_result());
         self.joint_idp_result = Some(result);
@@ -8537,15 +8621,19 @@ impl NmrWorkbenchApp {
                 match self.idp_joint_panel.load_synthetic_idp_demo() {
                     Ok((seq, seq_ids, ds, res)) => {
                         self.clear_joint_route_state();
+                        self.reference = None;
+                        self.truth = None;
                         self.mark_demo_sequence_loaded();
                         self.sequence = seq;
                         self.seq_ids = seq_ids;
                         self.peaks = ds.hn_peaks;
+                        self.set_peaks_origin(DataOrigin::Simulated);
                         self.c13_picked_dataset = Some(ds.c13_dataset);
                         self.regime_kind = GuiRegimeKind::IdpJoint;
                         self.assign_setup_drawer.regime = AssignProteinRegime::IdpJoint;
                         self.rebuild_systems_and_matrices();
                         self.apply_joint_idp_result(res, 0.0);
+                        self.pred_ref_origin = DataOrigin::Demo;
                         self.idp_joint_panel.synthetic_demo_loaded = true;
                     }
                     Err(err) => {
@@ -8686,6 +8774,7 @@ impl NmrWorkbenchApp {
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&pred);
         self.pred_ref = Some(pred);
+        self.pred_ref_origin = self.current_shift_origin();
         self.pred_conf = conf;
         self.assign_res = Some(res);
         self.refresh_propensity_report();
@@ -9106,6 +9195,7 @@ impl NmrWorkbenchApp {
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&pred);
         self.pred_ref = Some(pred);
+        self.pred_ref_origin = self.current_shift_origin();
         self.pred_conf = conf;
         self.assign_res = Some(res);
         self.refresh_propensity_report();
@@ -9341,9 +9431,19 @@ impl NmrWorkbenchApp {
                     .load_from_nef_str(trimmed, Some(source_label.to_string()))
                 {
                     Ok(summary) => {
+                        self.reference = None;
+                        self.reference_origin = DataOrigin::User;
+                        self.pred_ref = None;
+                        self.pred_ref_origin = DataOrigin::User;
+                        self.pred_conf.clear();
+                        self.pred_ambiguity_codes.clear();
+                        self.assign_res = None;
                         self.truth = None;
                         self.metrics = None;
                         self.peaks = self.session.state.peaks.clone();
+                        let restored_peaks_origin =
+                            Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
+                        self.set_peaks_origin(restored_peaks_origin);
                         self.sequence = self.session.state.sequence.clone();
                         self.seq_ids = self.session.state.seq_ids.clone();
                         self.mark_user_sequence_loaded(true);
@@ -9374,10 +9474,11 @@ impl NmrWorkbenchApp {
                         self.octet_app
                             .set_loaded_protein_sequence(self.sequence.clone());
                         self.reference = Some(r.clone());
+                        self.reference_origin = DataOrigin::User;
                         if !nef_pks.is_empty() {
                             self.peaks = nef_pks;
                             self.truth = None;
-                            self.peaks_are_simulated = false;
+                            self.set_peaks_origin(DataOrigin::User);
                             self.metrics = None;
                             self.regenerate_synthetic_spectra();
                             self.sync_session_from_app_fresh(&doc.project_name);
@@ -9439,9 +9540,10 @@ impl NmrWorkbenchApp {
             match read_peaks_str(trimmed) {
                 Ok(pks) => {
                     self.clear_joint_route_state();
+                    self.clear_demo_shifts_if_present();
                     self.peaks = pks;
                     self.truth = None;
-                    self.peaks_are_simulated = false;
+                    self.set_peaks_origin(DataOrigin::User);
                     self.loaded_xeasy_peak_lists.clear();
                     self.metrics = None;
                     self.regenerate_synthetic_spectra();
@@ -9499,9 +9601,23 @@ impl NmrWorkbenchApp {
 
     fn apply_parsed_sequence(&mut self, seq: Vec<String>, ids: Vec<i32>, status_msg: String) {
         self.clear_joint_route_state();
+        let was_demo_seq = self.sequence_origin == DataOrigin::Demo;
+        self.clear_demo_shifts_if_present();
+        // If replacing the built-in demo sequence and the user has NOT loaded measured peaks,
+        // clear the demo's simulated peaks so subsequent assignment cannot assign ubiquitin peaks
+        // onto the user's new sequence.
+        if was_demo_seq && self.peaks_origin != DataOrigin::User {
+            self.peaks.clear();
+            self.truth = None;
+            self.metrics = None;
+            self.systems.clear();
+            self.u_mat = None;
+            self.p_mat = None;
+            self.set_peaks_origin(DataOrigin::User);
+        }
         self.sequence = seq;
         self.seq_ids = ids;
-        self.is_demo_sequence = false;
+        self.set_sequence_origin(DataOrigin::User);
         // Keep loaded XEASY metadata when pasted sequence covers the same residue numbering
         // (so pasted residue names fill UNK while preserving 999.000 rows, atom IDs, and peak
         // assignments); otherwise clear both fields to prevent stale cross-protein references.
@@ -10102,9 +10218,10 @@ impl NmrWorkbenchApp {
             "tsv" => match read_peaks(p) {
                 Ok(pks) => {
                     self.clear_joint_route_state();
+                    self.clear_demo_shifts_if_present();
                     self.peaks = pks;
                     self.truth = None;
-                    self.peaks_are_simulated = false;
+                    self.set_peaks_origin(DataOrigin::User);
                     self.loaded_xeasy_peak_lists.clear();
                     self.metrics = None;
                     self.regenerate_synthetic_spectra();
@@ -11773,7 +11890,8 @@ impl NmrWorkbenchApp {
                 let n_unassigned = prot.unassigned_count();
                 // NEVER reuse a built-in demo sequence (B1). Only reuse a user-loaded sequence
                 // to fill missing names when it covers all .prot residues.
-                let can_reuse_seq = !self.is_demo_sequence && !self.sequence.is_empty();
+                let can_reuse_seq =
+                    self.sequence_origin != DataOrigin::Demo && !self.sequence.is_empty();
                 let existing_seq: BTreeMap<i32, String> = if can_reuse_seq {
                     self.seq_ids
                         .iter()
@@ -11792,13 +11910,13 @@ impl NmrWorkbenchApp {
                 let seq_opt = covers_all.then_some(&existing_seq);
                 match prot.to_reference_with_warnings(seq_opt) {
                     Ok((r, warnings)) => {
-                        let kept_measured_peaks = !self.peaks_are_simulated
+                        let kept_measured_peaks = self.peaks_origin == DataOrigin::User
                             && self.truth.is_none()
                             && !self.peaks.is_empty();
                         if !kept_measured_peaks {
                             self.peaks.clear();
                             self.truth = None;
-                            self.peaks_are_simulated = false;
+                            self.set_peaks_origin(DataOrigin::User);
                             self.loaded_xeasy_peak_lists.clear();
                         }
                         self.clear_joint_route_state();
@@ -11814,9 +11932,11 @@ impl NmrWorkbenchApp {
                         self.sidechain_ribbon_state
                             .sync_inferred_variants_from_reference(&r);
                         self.reference = Some(r);
+                        self.reference_origin = DataOrigin::User;
                         self.c13_picked_dataset = None;
                         self.assign_res = None;
                         self.pred_ref = None;
+                        self.pred_ref_origin = DataOrigin::User;
                         self.pred_conf.clear();
                         self.pred_ambiguity_codes.clear();
                         self.metrics = None;
@@ -11865,13 +11985,18 @@ impl NmrWorkbenchApp {
                     Ok(pks) => {
                         let count = pks.len();
                         self.clear_joint_route_state();
-                        if self.is_demo_sequence {
+                        if self.sequence_origin == DataOrigin::Demo
+                            || self.reference_origin == DataOrigin::Demo
+                            || self.pred_ref_origin == DataOrigin::Demo
+                        {
                             // Clear demo protein shifts/assignments so user's .peaks can never be
                             // paired with built-in ubiquitin demo shifts (R5 B1).
                             self.sequence.clear();
                             self.seq_ids.clear();
                             self.reference = None;
+                            self.reference_origin = DataOrigin::User;
                             self.pred_ref = None;
+                            self.pred_ref_origin = DataOrigin::User;
                             self.pred_conf.clear();
                             self.pred_ambiguity_codes.clear();
                             self.assign_res = None;
@@ -11879,7 +12004,7 @@ impl NmrWorkbenchApp {
                         }
                         self.peaks = pks;
                         self.truth = None;
-                        self.peaks_are_simulated = false;
+                        self.set_peaks_origin(DataOrigin::User);
                         self.loaded_xeasy_peak_lists = vec![pl];
                         self.metrics = None;
                         self.show_stack1d_panel = false;
@@ -11905,8 +12030,10 @@ impl NmrWorkbenchApp {
     }
 
     fn export_xeasy_action(&mut self, ctx: &egui::Context) {
-        // Do NOT export simulated peaks as measured experimental data (R1 B6).
-        let is_simulated = self.peaks_are_simulated || self.truth.is_some();
+        // Do NOT export simulated or demo peaks as measured experimental data (R1 B6, R8 B2).
+        let is_simulated = self.peaks_origin == DataOrigin::Simulated
+            || self.peaks_origin == DataOrigin::Demo
+            || self.truth.is_some();
         let skipped_sim_count = if is_simulated { self.peaks.len() } else { 0 };
         let mut peak_lists = if is_simulated || self.peaks.is_empty() {
             Vec::new()
@@ -11920,15 +12047,21 @@ impl NmrWorkbenchApp {
             }
         };
 
-        // Never pair a user's .peaks with built-in demo shifts (R5 B1).
-        let has_pred_shifts =
-            !self.is_demo_sequence && self.pred_ref.as_ref().is_some_and(|p| !p.shifts.is_empty());
-        let has_user_ref = !self.is_demo_sequence
+        // Never export built-in demo shifts or pair a user's .peaks with demo shifts (R5 B1, R8 B1).
+        let has_pred_shifts = self.pred_ref_origin == DataOrigin::User
+            && self.pred_ref.as_ref().is_some_and(|p| !p.shifts.is_empty());
+        let has_user_ref = self.reference_origin == DataOrigin::User
             && self
                 .reference
                 .as_ref()
                 .is_some_and(|r| !r.shifts.is_empty());
-        let used_fallback_ref = !has_pred_shifts && self.pred_ref.is_some() && has_user_ref;
+        let used_fallback_ref = !has_pred_shifts
+            && self.pred_ref_origin == DataOrigin::User
+            && self.pred_ref.is_some()
+            && has_user_ref;
+        let is_demo_data = self.sequence_origin == DataOrigin::Demo
+            || self.reference_origin == DataOrigin::Demo
+            || self.pred_ref_origin == DataOrigin::Demo;
         let ref_opt = if has_pred_shifts {
             self.pred_ref.as_ref()
         } else if has_user_ref {
@@ -11946,8 +12079,12 @@ impl NmrWorkbenchApp {
         });
 
         if prot_opt.is_none() && peak_lists.is_empty() {
-            self.status_msg = if self.is_demo_sequence {
+            self.status_msg = if is_demo_data {
                 "Demo data is loaded; load your own shifts or peaks to export as XEASY/CARA.".into()
+            } else if skipped_sim_count > 0 {
+                format!(
+                    "No user chemical shifts or measured peaks available to export as XEASY/CARA (excluded {skipped_sim_count} simulated peak(s))."
+                )
             } else {
                 "No user chemical shifts or measured peaks available to export as XEASY/CARA".into()
             };
@@ -16893,6 +17030,7 @@ impl NmrWorkbenchApp {
         let n_shifts = working_ref.shifts.len();
         let dt_ms = timer.elapsed_ms();
         self.pred_ref = Some(working_ref);
+        self.pred_ref_origin = self.current_shift_origin();
         self.pred_ambiguity_codes = amb_codes;
         if !loaded_sc_peaks.is_empty() || !loaded_arom_peaks.is_empty() {
             self.has_structure_or_dynamics = true;
@@ -18340,6 +18478,7 @@ impl NmrWorkbenchApp {
         self.session.state.sequence = self.sequence.clone();
         self.session.state.seq_ids = self.seq_ids.clone();
         self.session.state.peaks = self.peaks.clone();
+        self.session.state.peaks_origin = Self::data_origin_to_opt(self.peaks_origin);
         self.session.state.view_bounds_ppm = Some([
             self.view_h_left as f64,
             self.view_h_right as f64,
@@ -19576,12 +19715,17 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::ResetWorkspace => {
                 self.clear_joint_route_state();
+                self.reference = None;
+                self.reference_origin = DataOrigin::User;
                 self.peaks.clear();
+                self.set_peaks_origin(DataOrigin::User);
                 self.systems.clear();
                 self.sequence.clear();
                 self.seq_ids.clear();
+                self.mark_user_sequence_loaded(true);
                 self.assign_res = None;
                 self.pred_ref = None;
+                self.pred_ref_origin = DataOrigin::User;
                 self.pred_conf.clear();
                 self.pred_ambiguity_codes.clear();
                 let saved_ph = self.sidechain_ribbon_state.sample_ph;
@@ -22125,8 +22269,10 @@ impl NmrWorkbenchApp {
         self.sequence.clear();
         self.seq_ids.clear();
         self.reference = None;
+        self.reference_origin = DataOrigin::User;
         self.c13_picked_dataset = None;
         self.peaks.clear();
+        self.set_peaks_origin(DataOrigin::User);
         self.systems.clear();
         self.selected_ss = None;
         self.u_mat = None;
@@ -22135,6 +22281,7 @@ impl NmrWorkbenchApp {
         self.truth = None;
         self.assign_res = None;
         self.pred_ref = None;
+        self.pred_ref_origin = DataOrigin::User;
         self.pred_conf.clear();
         self.pred_ambiguity_codes.clear();
         self.metrics = None;
@@ -22476,9 +22623,16 @@ impl NmrWorkbenchApp {
             }
         } else {
             self.mark_user_sequence_loaded(true);
+            self.reference = None;
+            self.reference_origin = DataOrigin::User;
+            self.pred_ref = None;
+            self.pred_ref_origin = DataOrigin::User;
             self.sequence = self.session.state.sequence.clone();
             self.seq_ids = self.session.state.seq_ids.clone();
             self.peaks = self.session.state.peaks.clone();
+            let restored_peaks_origin =
+                Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
+            self.set_peaks_origin(restored_peaks_origin);
             if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
                 self.view_h_left = hl as f32;
                 self.view_h_right = hr as f32;
@@ -36699,6 +36853,253 @@ save_
         assert!(app1.is_demo_sequence);
         assert!(app1.loaded_xeasy_prot.is_none());
         assert!(app1.loaded_xeasy_peak_lists.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_t36_1_r8_data_origin_blocks_demo_and_simulated_exports() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferric_xeasy_gui_r8_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let prefix = dir.join("r8").to_string_lossy().into_owned();
+        let ctx = eframe::egui::Context::default();
+
+        let clear_dir = |d: &std::path::Path| {
+            for entry in std::fs::read_dir(d).unwrap().flatten() {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        };
+        let list_files = |d: &std::path::Path, ext: &str| -> Vec<std::path::PathBuf> {
+            let mut out: Vec<std::path::PathBuf> = std::fs::read_dir(d)
+                .unwrap()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some(ext))
+                .collect();
+            out.sort();
+            out
+        };
+
+        // 1. Demo -> apply sequence AGK (no assignment) -> 0 demo shifts and 0 demo peaks exported
+        clear_dir(&dir);
+        let mut app1 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app1.load_builtin_demo_suite();
+        app1.apply_parsed_sequence(
+            vec!["ALA".into(), "GLY".into(), "LYS".into()],
+            vec![1, 2, 3],
+            "AGK".into(),
+        );
+        app1.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "expected no .prot after AGK replaced demo, found {:?} (status={})",
+            list_files(&dir, "prot"),
+            app1.status_msg
+        );
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "expected no .peaks after AGK replaced demo"
+        );
+
+        // 2. Demo -> apply sequence AGK -> Run Assignment -> 0 ubiquitin demo shifts exported
+        app1.run_assignment();
+        app1.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "expected no ubiquitin demo shifts after AGK + Run Assignment"
+        );
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "expected no demo peaks after AGK + Run Assignment"
+        );
+
+        // 3. Demo -> load user HSQC TSV (3 peaks) -> apply/load AGK FASTA (without & with Run Assignment)
+        //    -> user's 3 peaks survive AND 0 ubiquitin demo shifts exported
+        clear_dir(&dir);
+        let mut app3 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app3.load_builtin_demo_suite();
+        let user_tsv = "\
+experiment\tH\tN\tC\tsign
+HSQC\t8.110\t120.500\t.\t1
+HSQC\t8.420\t109.200\t.\t1
+HSQC\t7.890\t122.100\t.\t1
+";
+        app3.load_text_in_memory(user_tsv, "user_hsqc.tsv");
+        app3.load_text_in_memory(">me\nAGK\n", "me.fasta");
+        app3.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "expected 0 ubiquitin demo shifts after user TSV + me.fasta"
+        );
+        let pk_files_3a = list_files(&dir, "peaks");
+        assert_eq!(pk_files_3a.len(), 1, "expected user HSQC .peaks file");
+        let parsed_3a =
+            nmr_core::xeasy_io::parse_peaks_str(&std::fs::read_to_string(&pk_files_3a[0]).unwrap())
+                .unwrap();
+        assert_eq!(parsed_3a.peaks.len(), 3, "user's 3 HSQC peaks must survive");
+
+        clear_dir(&dir);
+        app3.run_assignment();
+        app3.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "expected 0 ubiquitin demo shifts after user TSV + me.fasta + Run Assignment"
+        );
+        let pk_files_3b = list_files(&dir, "peaks");
+        assert_eq!(pk_files_3b.len(), 1);
+        let parsed_3b =
+            nmr_core::xeasy_io::parse_peaks_str(&std::fs::read_to_string(&pk_files_3b[0]).unwrap())
+                .unwrap();
+        assert_eq!(
+            parsed_3b.peaks.len(),
+            3,
+            "user's 3 HSQC peaks must survive Run Assignment"
+        );
+
+        // 4. Demo -> apply 80-residue poly-Ala -> 0 demo shifts exported
+        clear_dir(&dir);
+        let mut app4 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app4.load_builtin_demo_suite();
+        app4.apply_parsed_sequence(
+            vec!["ALA".to_string(); 80],
+            (1..=80).collect(),
+            "polyA80".into(),
+        );
+        app4.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "expected 0 demo shifts after 80-residue poly-Ala"
+        );
+        assert!(list_files(&dir, "peaks").is_empty());
+
+        // 5. Demo -> load saved workbench session (.nef, 3 aa) -> 0 demo shifts exported beside session peaks
+        clear_dir(&dir);
+        let mut sess_state = nmr_core::session::WorkbenchSessionState::new(
+            "small3",
+            vec!["ALA".into(), "GLY".into(), "SER".into()],
+        );
+        sess_state.peaks = vec![nmr_core::peaks::Peak::hsqc(8.15, 121.4)];
+        let sess_nef = nmr_core::session::write_session_nef_str(&sess_state);
+        assert!(sess_nef.contains("_nmrassign_workbench"));
+        let mut app5 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app5.load_builtin_demo_suite();
+        app5.load_text_in_memory(&sess_nef, "small3.nef");
+        app5.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "expected 0 demo shifts beside restored 3-aa workbench session"
+        );
+        let pk_files_5 = list_files(&dir, "peaks");
+        assert_eq!(pk_files_5.len(), 1);
+        let parsed_5 =
+            nmr_core::xeasy_io::parse_peaks_str(&std::fs::read_to_string(&pk_files_5[0]).unwrap())
+                .unwrap();
+        assert_eq!(parsed_5.peaks.len(), 1);
+        assert!((parsed_5.peaks[0].coords[0] - 8.15).abs() < 1e-3);
+
+        // 6. Fresh app -> IDP panel synthetic demo (LoadSyntheticDemo) -> 0 .peaks and 0 .prot exported
+        clear_dir(&dir);
+        let mut app6 = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app6.handle_idp_joint_action(super::IdpJointAction::LoadSyntheticDemo, None);
+        assert!(
+            app6.peaks.len() > 50,
+            "expected synthetic IDP demo peaks loaded, got {}",
+            app6.peaks.len()
+        );
+        app6.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "synthetic IDP demo peaks must NOT export as measured .peaks: {:?}",
+            list_files(&dir, "peaks")
+        );
+        assert!(
+            list_files(&dir, "prot").is_empty(),
+            "synthetic IDP demo shifts must NOT export as user .prot"
+        );
+        assert!(
+            app6.status_msg.contains("Demo data is loaded")
+                || app6.status_msg.contains("simulated"),
+            "unexpected status: {}",
+            app6.status_msg
+        );
+
+        // 7. Load STAR (simulated peaks) -> save workbench session (.nef) -> reopen in fresh app
+        //    -> export -> 0 simulated .peaks exported
+        clear_dir(&dir);
+        let star_txt = "\
+data_sim_roundtrip
+save_assigned_chem_shift_list_1
+   loop_
+      _Atom_chem_shift.ID
+      _Atom_chem_shift.Entity_ID
+      _Atom_chem_shift.Seq_ID
+      _Atom_chem_shift.Comp_ID
+      _Atom_chem_shift.Atom_ID
+      _Atom_chem_shift.Val
+      1 1 1 ALA H    8.120
+      2 1 1 ALA N  122.300
+      3 1 1 ALA CA  52.400
+      4 1 1 ALA CB  19.100
+      5 1 1 ALA C  177.200
+      6 1 2 GLY H    8.410
+      7 1 2 GLY N  108.900
+      8 1 2 GLY CA  45.100
+      9 1 2 GLY C  174.100
+   stop_
+save_
+";
+        let mut app7a = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app7a.load_text_in_memory(star_txt, "sim_user.str");
+        assert!(
+            !app7a.peaks.is_empty(),
+            "STAR load should generate simulated peaks"
+        );
+        assert_eq!(app7a.peaks_origin, super::DataOrigin::Simulated);
+        app7a.sync_session_state_from_workbench();
+        let saved_nef = app7a.format_session_nef_with_joint_qc();
+        assert!(
+            saved_nef.contains("_nmrassign_workbench.peaks_origin"),
+            "saved NEF workbench session must persist peaks_origin"
+        );
+
+        let mut app7b = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app7b.load_text_in_memory(&saved_nef, "sim_user_session.nef");
+        assert_eq!(app7b.peaks_origin, super::DataOrigin::Simulated);
+        assert!(app7b.peaks_are_simulated);
+        app7b.export_xeasy_action(&ctx);
+        assert!(
+            list_files(&dir, "peaks").is_empty(),
+            "reopened simulated-STAR session must export 0 .peaks, found {:?}",
+            list_files(&dir, "peaks")
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

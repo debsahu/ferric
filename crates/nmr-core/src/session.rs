@@ -267,6 +267,9 @@ pub struct WorkbenchSessionState {
     pub processing_recipes: BTreeMap<String, ProcessingRecipe>,
     /// Optional unlabelled per-dataset quality-control verdict (`Pass`, `Warn`, `Abstain`).
     pub qc_verdict: Option<DatasetQcVerdict>,
+    /// Optional provenance tag for `peaks` (`None` = measured/user, `Some("simulated")`, `Some("demo")`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peaks_origin: Option<String>,
     /// Non-fatal load warnings (e.g. when external edits to `nef_chemical_shift_list` are detected and adopted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_warnings: Vec<String>,
@@ -288,6 +291,7 @@ impl Default for WorkbenchSessionState {
             reference_offsets: [0.0; 5],
             processing_recipes: BTreeMap::new(),
             qc_verdict: None,
+            peaks_origin: None,
             load_warnings: Vec::new(),
         }
     }
@@ -590,6 +594,7 @@ impl WorkbenchSessionState {
             || !f64_slice_bitwise_eq(&self.reference_offsets, &other.reference_offsets)
             || self.processing_recipes.len() != other.processing_recipes.len()
             || self.qc_verdict != other.qc_verdict
+            || self.peaks_origin != other.peaks_origin
         {
             return false;
         }
@@ -1463,6 +1468,7 @@ pub fn write_session_nef_str(state: &WorkbenchSessionState) -> String {
         qc_verdict: state.qc_verdict.map(|v| v.as_str().to_string()),
         view_bounds_ppm: state.view_bounds_ppm,
         shift_list_crc32,
+        peaks_origin: state.peaks_origin.clone(),
         residues,
         peaks,
         assignments,
@@ -1618,6 +1624,7 @@ pub fn read_session_nef_str(text: &str) -> Result<WorkbenchSessionState, String>
             reference_offsets: wb.reference_offsets,
             processing_recipes,
             qc_verdict,
+            peaks_origin: wb.peaks_origin,
             load_warnings,
         };
         state.validate_invariants()?;
