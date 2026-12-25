@@ -26,7 +26,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Install build dependencies for wasm-bindgen-cli & tour video rendering
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends pkg-config libssl-dev ffmpeg binaryen
 
       - name: Install Rust stable toolchain with wasm32-unknown-unknown
         uses: dtolnay/rust-toolchain@stable

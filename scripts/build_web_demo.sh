@@ -246,7 +246,7 @@ render_demo_shell_html() {
       outline: none;
     }
     #nmr_loading {
-      position: absolute;
+      position: fixed;
       inset: 0;
       display: flex;
       flex-direction: column;
@@ -259,6 +259,27 @@ render_demo_shell_html() {
       background: var(--bg);
       z-index: 10;
       text-align: center;
+    }
+    .progress-track {
+      width: min(320px, 78vw);
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(95, 212, 255, 0.14);
+      overflow: hidden;
+      border: 1px solid rgba(95, 212, 255, 0.2);
+    }
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #5fd4ff);
+      transition: width 120ms ease-out;
+    }
+    .progress-meta {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      min-height: 16px;
     }
     #fallback {
       position: absolute;
@@ -376,6 +397,10 @@ render_demo_shell_html() {
       <div id="nmr_status_box" style="font-size: 14px; letter-spacing: 0.01em;">
         Initializing <strong>FERRIC</strong> WebAssembly + WebGPU Workbench&hellip;
       </div>
+      <div class="progress-track" aria-hidden="true">
+        <div id="nmr_progress_fill" class="progress-fill"></div>
+      </div>
+      <div id="nmr_progress_meta" class="progress-meta">Preparing WebAssembly module&hellip;</div>
     </div>
     <div id="fallback" role="alert" hidden></div>
     <canvas id="nmr_canvas"></canvas>
@@ -467,10 +492,80 @@ render_demo_shell_html() {
       }
 
       const bundlePath = "./ferric" + "_gui.js";
+      const wasmPath = "./ferric" + "_gui_bg.wasm";
+      const progressFillEl = document.getElementById("nmr_progress_fill");
+      const progressMetaEl = document.getElementById("nmr_progress_meta");
+
+      function updateWasmProgress(loadedBytes, totalBytes) {
+        const loadedMb = loadedBytes / (1024 * 1024);
+        if (totalBytes > 0) {
+          const pct = Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
+          const totalMb = totalBytes / (1024 * 1024);
+          if (progressFillEl) progressFillEl.style.width = pct + "%";
+          if (progressMetaEl) {
+            progressMetaEl.textContent =
+              loadedMb.toFixed(1) + " / " + totalMb.toFixed(1) + " MB (" + pct + "%)";
+          }
+        } else {
+          if (progressFillEl) progressFillEl.style.width = "35%";
+          if (progressMetaEl) {
+            progressMetaEl.textContent = loadedMb.toFixed(1) + " MB downloaded";
+          }
+        }
+      }
+
+      async function fetchWasmWithProgress(url) {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status + " fetching " + url);
+        }
+        const totalHeader = resp.headers.get("content-length");
+        const totalBytes = totalHeader ? parseInt(totalHeader, 10) || 0 : 0;
+        if (!resp.body || typeof resp.body.getReader !== "function") {
+          const buf = await resp.arrayBuffer();
+          updateWasmProgress(buf.byteLength, totalBytes || buf.byteLength);
+          return new Uint8Array(buf);
+        }
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let loadedBytes = 0;
+        updateWasmProgress(0, totalBytes);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            loadedBytes += value.byteLength;
+            updateWasmProgress(loadedBytes, totalBytes);
+          }
+        }
+        const merged = new Uint8Array(loadedBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        updateWasmProgress(loadedBytes, totalBytes || loadedBytes);
+        return merged;
+      }
+
       try {
         const wasmModule = await import(bundlePath);
         if (typeof wasmModule.default === "function") {
-          await wasmModule.default();
+          let wasmBytes = null;
+          try {
+            wasmBytes = await fetchWasmWithProgress(wasmPath);
+          } catch (_) {
+            wasmBytes = null;
+          }
+          if (wasmBytes) {
+            if (progressMetaEl) {
+              progressMetaEl.textContent = "Starting WebGPU workbench\u2026";
+            }
+            await wasmModule.default({ module_or_path: wasmBytes });
+          } else {
+            await wasmModule.default();
+          }
         }
       } catch (err) {
         const msg = err && err.message ? String(err.message) : String(err);
@@ -592,8 +687,8 @@ PY
 )"
 
 if [[ "$CHECK_ONLY" -eq 1 ]]; then
-  echo "[web-demo] Checking crates/nmr-gui for wasm32-unknown-unknown (wasm-bindgen $WB_LOCK_VERSION)..."
-  cargo check --manifest-path "$REPO_ROOT/Cargo.toml" --release -p nmr-gui --target wasm32-unknown-unknown
+  echo "[web-demo] Checking crates/nmr-gui for wasm32-unknown-unknown (release-wasm, lazy models, wasm-bindgen $WB_LOCK_VERSION)..."
+  cargo check --manifest-path "$REPO_ROOT/Cargo.toml" --profile release-wasm --no-default-features -p nmr-gui --target wasm32-unknown-unknown
   mkdir -p "$OUT_DIR"
   render_demo_shell_html > "$OUT_DIR/index.html"
   echo "[web-demo] Check-only passed -> $(basename "$OUT_DIR")/index.html"
@@ -619,12 +714,12 @@ ensure_wasm_bindgen_cli() {
 
 ensure_wasm_bindgen_cli
 
-echo "[web-demo] Building nmr-gui (release, wasm32-unknown-unknown)..."
-cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --release -p nmr-gui --target wasm32-unknown-unknown
+echo "[web-demo] Building nmr-gui (release-wasm, lazy models, wasm32-unknown-unknown)..."
+cargo build --manifest-path "$REPO_ROOT/Cargo.toml" --profile release-wasm --no-default-features -p nmr-gui --target wasm32-unknown-unknown
 
-WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release/ferric-gui.wasm"
+WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release-wasm/ferric-gui.wasm"
 if [[ ! -f "$WASM_BIN" ]]; then
-  WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release/nmrassign-gui.wasm"
+  WASM_BIN="$TARGET_DIR/wasm32-unknown-unknown/release-wasm/nmrassign-gui.wasm"
 fi
 if [[ ! -f "$WASM_BIN" ]]; then
   echo "error: expected compiled WASM binary at ferric-gui.wasm (or fallback nmrassign-gui.wasm)" >&2
@@ -640,6 +735,54 @@ wasm-bindgen \
   --out-name ferric_gui \
   "$WASM_BIN"
 
+if command -v wasm-opt >/dev/null 2>&1; then
+  echo "[web-demo] Optimizing ferric_gui_bg.wasm with wasm-opt -Oz..."
+  wasm-opt -Oz -o "$OUT_DIR/ferric_gui_bg.wasm.opt" "$OUT_DIR/ferric_gui_bg.wasm"
+  mv "$OUT_DIR/ferric_gui_bg.wasm.opt" "$OUT_DIR/ferric_gui_bg.wasm"
+else
+  echo "[web-demo] wasm-opt not found in PATH; skipping binaryen pass."
+fi
+
+echo "[web-demo] Staging lazy-loadable ML/HOSE models into models/..."
+MODEL_SRC_DIR="$REPO_ROOT/crates/nmr-core/data"
+MODEL_OUT_DIR="$OUT_DIR/models"
+mkdir -p "$MODEL_OUT_DIR"
+MODEL_FILES=(
+  "nmr_gnn_v2.bin"
+  "nmr_hose_v2.onmr"
+  "nmr_train_scaffolds_v2.bin"
+  "nmr_gnn_19f_v1.bin"
+  "nmr_gnn_31p_v1.bin"
+  "nmr_gnn_11b_v1.bin"
+  "nmr_gnn_29si_v1.bin"
+)
+for mf in "${MODEL_FILES[@]}"; do
+  if [[ ! -s "$MODEL_SRC_DIR/$mf" ]]; then
+    echo "error: missing or empty model asset $mf" >&2
+    exit 1
+  fi
+  cp "$MODEL_SRC_DIR/$mf" "$MODEL_OUT_DIR/$mf"
+done
+
+python3 - "$MODEL_OUT_DIR" "${MODEL_FILES[@]}" <<'PY'
+import hashlib, json, sys
+from pathlib import Path
+
+model_dir = Path(sys.argv[1])
+files = sys.argv[2:]
+entries = []
+for name in files:
+    path = model_dir / name
+    data = path.read_bytes()
+    entries.append({
+        "filename": name,
+        "bytes": len(data),
+        "sha256": hashlib.sha256(data).hexdigest(),
+    })
+manifest = {"schema": "ferric-web-models-v1", "models": entries}
+(model_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+PY
+
 render_demo_shell_html > "$OUT_DIR/index.html"
 cp "$REPO_ROOT/docs/assets/brand/favicon.svg" "$OUT_DIR/favicon.svg"
 cp "$REPO_ROOT/docs/assets/brand/favicon-32.png" "$OUT_DIR/favicon-32.png"
@@ -649,11 +792,19 @@ cp "$REPO_ROOT/THIRD_PARTY.md" "$OUT_DIR/THIRD_PARTY.md"
 cp "$REPO_ROOT/LICENSES/Apache-2.0.txt" "$OUT_DIR/LICENSES/Apache-2.0.txt"
 touch "$OUT_DIR/.nojekyll"
 
-for expected in "index.html" "ferric_gui.js" "ferric_gui_bg.wasm" "LICENSE" "THIRD_PARTY.md" "LICENSES/Apache-2.0.txt"; do
+for expected in "index.html" "ferric_gui.js" "ferric_gui_bg.wasm" "models/manifest.json" "LICENSE" "THIRD_PARTY.md" "LICENSES/Apache-2.0.txt"; do
   if [[ ! -s "$OUT_DIR/$expected" ]]; then
     echo "error: missing or empty output artifact $expected" >&2
     exit 1
   fi
 done
+for mf in "${MODEL_FILES[@]}"; do
+  if [[ ! -s "$MODEL_OUT_DIR/$mf" ]]; then
+    echo "error: missing or empty staged model models/$mf" >&2
+    exit 1
+  fi
+done
 
-echo "[web-demo] Built zero-install WebGPU demo bundle in $(basename "$OUT_DIR")/"
+RAW_BYTES="$(wc -c < "$OUT_DIR/ferric_gui_bg.wasm" | tr -d ' ')"
+GZIP_BYTES="$(gzip -c "$OUT_DIR/ferric_gui_bg.wasm" | wc -c | tr -d ' ')"
+echo "[web-demo] Built zero-install WebGPU demo bundle in $(basename "$OUT_DIR")/ (ferric_gui_bg.wasm: ${RAW_BYTES} bytes raw, ${GZIP_BYTES} bytes gzip)"

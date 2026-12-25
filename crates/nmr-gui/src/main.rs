@@ -183,7 +183,9 @@ use nmr_gui::{
         CspExchangeModeUi, DynamicsStudioOutput, DynamicsStudioPanel, DynamicsStudioTab,
         Overlaid2dConditionInput,
     },
-    elucidation_panel::{render_elucidation_panel, ElucidationAction, ElucidationPanelState},
+    elucidation_panel::{
+        render_elucidation_panel, ElucidationAction, ElucidationPanelState, ElucidationTab,
+    },
     ensemble_bme_panel::{render_ensemble_bme_panel, EnsembleBmeAction, EnsembleBmePanelState},
     idp_joint_panel::{
         joint_route_color, joint_route_short_code, CasDirection, CasSlotEntry, IdpJointAction,
@@ -242,6 +244,7 @@ use nmr_gui::{
         render_2d_vnmrj_rail, InstantAction2D, MouseMode2D, RailAction2D, VnmrJRail2DConfig,
         RAIL_WIDTH_PX,
     },
+    web_models::{render_centered_loading_overlay, WebModelKey, WebModelManager},
     workbench_mode::{
         draw_mode_switcher_with_rect, draw_sub_view_selector, DynamicsView, SmallMoleculeView,
         WorkbenchMode,
@@ -1992,6 +1995,7 @@ struct NmrWorkbenchApp {
     background_ingest: Option<BackgroundIngestJob>,
     #[cfg(target_arch = "wasm32")]
     pending_drop_outcome: Arc<std::sync::Mutex<Option<Result<IngestDropOutcome, String>>>>,
+    web_models: WebModelManager,
 }
 
 /// Determine whether the active `wgpu` backend/limits support ferric's WebGPU-only shaders
@@ -3825,6 +3829,7 @@ impl Default for NmrWorkbenchApp {
             background_ingest: None,
             #[cfg(target_arch = "wasm32")]
             pending_drop_outcome: Arc::new(std::sync::Mutex::new(None)),
+            web_models: WebModelManager::new(),
         }
     }
 }
@@ -19706,40 +19711,120 @@ impl NmrWorkbenchApp {
             } else {
                 String::new()
             };
-            egui::Panel::top("background_ingest_banner").show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spinner();
-                    ui.strong(format!("Loading '{}'", job.root_name));
-                    ui.label(format!(
-                        "file {}/{} — {}{}",
-                        job.current, job.total, job.current_label, size_text
-                    ));
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_width(150.0)
-                            .show_percentage(),
-                    );
-                    if job.cloud_storage {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(245, 196, 81),
-                            "Cloud drive detected — files may stream on demand",
+            let title = format!("Loading '{}'", job.root_name);
+            let detail = format!(
+                "file {}/{} — {}{}",
+                job.current, job.total, job.current_label, size_text
+            );
+            let note = if job.cloud_storage {
+                Some("Cloud drive detected — files may stream on demand")
+            } else {
+                None
+            };
+            let btn_lbl = if job.cancelling {
+                "Cancelling..."
+            } else {
+                "Cancel"
+            };
+            let resp = render_centered_loading_overlay(
+                ui.ctx(),
+                "background_ingest_overlay",
+                &title,
+                &detail,
+                note,
+                Some(frac),
+                Some(btn_lbl),
+                !job.cancelling,
+            );
+            if resp.cancelled {
+                job.cancelling = true;
+                job.cancel_flag.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn poll_web_models(&mut self, ctx: &egui::Context) {
+        let events = self.web_models.drain_completions();
+        if events.is_empty() {
+            return;
+        }
+        let mut need_small_mol_refresh = false;
+        let mut need_hetero_refresh = false;
+        for ev in events {
+            match ev.key {
+                WebModelKey::SmallMoleculeSuite => {
+                    if ev.ok {
+                        need_small_mol_refresh = true;
+                        self.status_msg = "Loaded GNN + HOSE small-molecule NMR models".to_string();
+                    } else if let Some(err) = ev.detail {
+                        self.status_msg =
+                            format!("Model download failed ({err}); using rule-based additivity");
+                    }
+                }
+                WebModelKey::HeteroF19
+                | WebModelKey::HeteroP31
+                | WebModelKey::HeteroB11
+                | WebModelKey::HeteroSi29 => {
+                    if ev.ok {
+                        need_hetero_refresh = true;
+                        self.status_msg = format!("Loaded {}", ev.key.display_label());
+                    } else if let Some(err) = ev.detail {
+                        self.status_msg = format!(
+                            "{} download failed ({err}); using rule-based estimates",
+                            ev.key.display_label()
                         );
                     }
-                    let btn_lbl = if job.cancelling {
-                        "Cancelling..."
-                    } else {
-                        "Cancel"
-                    };
-                    if ui
-                        .add_enabled(!job.cancelling, egui::Button::new(btn_lbl))
-                        .clicked()
-                    {
-                        job.cancelling = true;
-                        job.cancel_flag.store(true, Ordering::Relaxed);
-                    }
-                });
-            });
+                }
+            }
         }
+        if need_small_mol_refresh || need_hetero_refresh {
+            self.octet_app.recompute_live_analytics();
+        }
+        if need_small_mol_refresh {
+            self.refresh_live_sketch_1d_trace_if_active();
+            let mhz = self.octet_app.spectrometer_mhz.max(100.0);
+            let solv_owned = self.octet_app.prediction_solvent_opt().map(str::to_string);
+            if self.stack1d_panel.show_predicted_overlay {
+                if let Ok((pred_spec, pred_lbl)) = self
+                    .octet_app
+                    .predict_1d_from_current_scene_with_solvent(false, mhz, solv_owned.as_deref())
+                {
+                    self.stack1d_panel
+                        .set_predicted_overlay(pred_spec, pred_lbl);
+                }
+            }
+        }
+        if need_hetero_refresh {
+            self.elucidation_panel.run_hetero_prediction();
+        }
+        ctx.request_repaint();
+    }
+
+    fn draw_web_model_loading_overlay(&self, ctx: &egui::Context) {
+        let Some((key, step_label, loaded, total)) = self.web_models.active_download() else {
+            return;
+        };
+        let frac = total.and_then(|t| (t > 0).then(|| (loaded as f32 / t as f32).clamp(0.0, 1.0)));
+        let detail = format!(
+            "{step_label} — {}",
+            WebModelManager::format_download_detail(loaded, total)
+        );
+        let note = match key {
+            WebModelKey::SmallMoleculeSuite => {
+                Some("Predictions use rule-based additivity until download completes")
+            }
+            _ => Some("Using literature-rule estimates until download completes"),
+        };
+        let _ = render_centered_loading_overlay(
+            ctx,
+            "web_model_loading_overlay",
+            key.display_label(),
+            &detail,
+            note,
+            frac,
+            None,
+            false,
+        );
     }
 
     fn dispatch_workbench_action(&mut self, ctx: &egui::Context, action: WorkbenchAction) {
@@ -23645,7 +23730,9 @@ impl eframe::App for NmrWorkbenchApp {
         self.drain_1d_undo_into_journal();
         self.poll_background_ingest(&ctx);
         self.poll_background_joint_idp();
+        self.poll_web_models(&ctx);
         self.draw_background_ingest_banner(ui);
+        self.draw_web_model_loading_overlay(&ctx);
         self.mcp_bridge.set_repaint_context(ctx.clone());
         self.apply_pending_mcp_bridge_commands_with_ctx(Some(&ctx));
         self.sync_mcp_bridge_snapshot_and_viewport();
@@ -23670,6 +23757,9 @@ impl eframe::App for NmrWorkbenchApp {
         let mut shell = std::mem::take(&mut self.responsive_shell);
         let _ = render_responsive_workbench(ui, now_ms, &mut shell, self);
         self.responsive_shell = shell;
+        if self.stack1d_panel.pending_predict_1d_request.is_some() {
+            self.web_models.ensure_small_molecule_models(&ctx);
+        }
         self.handle_pending_predict_1d_request();
         self.process_pending_small_mol_dossier_exports(&ctx);
         self.drain_1d_undo_into_journal();
@@ -24537,6 +24627,9 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
         ui: &mut egui::Ui,
         is_tablet: bool,
     ) -> (egui::Rect, Option<egui::Rect>, Option<egui::Rect>) {
+        self.web_models.ensure_small_molecule_models(ui.ctx());
+        self.web_models
+            .ensure_hetero_models_for_scene(&self.octet_app.scene, ui.ctx());
         if is_tablet {
             self.octet_app.show_right_drawer = false;
         }
@@ -24723,6 +24816,11 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
     }
 
     fn draw_elucidation_view(&mut self, ui: &mut egui::Ui) {
+        self.web_models.ensure_small_molecule_models(ui.ctx());
+        if self.elucidation_panel.active_tab == ElucidationTab::Heteronuclei {
+            self.web_models
+                .ensure_hetero_models_for_smiles(&self.elucidation_panel.hetero_smiles, ui.ctx());
+        }
         for action in render_elucidation_panel(ui, &mut self.elucidation_panel) {
             match action {
                 ElucidationAction::PullSmilesFromCanvas => {
@@ -26653,6 +26751,9 @@ impl NmrWorkbenchApp {
         }
 
         // 5. 1D Suite `Predict 1H / 13C` quick request bridge (uses current Octet scene when SMILES blank; fail-closed otherwise)
+        if self.stack1d_panel.pending_predict_1d_request.is_some() {
+            self.web_models.ensure_small_molecule_models(ctx);
+        }
         self.handle_pending_predict_1d_request();
 
         // 6. Metabolomics -> Octet SMILES bridge

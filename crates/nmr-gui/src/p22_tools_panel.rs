@@ -2906,13 +2906,7 @@ fn show_deconv_tab(
             st.start_run_async(active_2d);
         }
         if busy {
-            ui.spinner();
-            ui.label(
-                egui::RichText::new("Computing...")
-                    .size(TYPE_CAPTION_PX)
-                    .strong()
-                    .color(theme.accent),
-            );
+            ui.add(egui::Spinner::new().size(14.0));
         }
         ui.separator();
         ui.radio_value(
@@ -2940,7 +2934,7 @@ fn show_deconv_tab(
 
     if busy {
         ui.add_space(4.0);
-        show_status_banner(
+        show_centered_busy_banner(
             ui,
             "Computing... (2D VarPro deconvolution running off the UI thread)",
             theme.guide_bg,
@@ -3531,13 +3525,7 @@ fn show_maxent_tab(ui: &mut egui::Ui, st: &mut MaxEntTabState, theme: &P22ToolsT
             st.start_run_async();
         }
         if busy {
-            ui.spinner();
-            ui.label(
-                egui::RichText::new("Computing...")
-                    .size(TYPE_CAPTION_PX)
-                    .strong()
-                    .color(theme.accent),
-            );
+            ui.add(egui::Spinner::new().size(14.0));
         }
         ui.separator();
         ui.radio_value(
@@ -3620,7 +3608,7 @@ fn show_maxent_tab(ui: &mut egui::Ui, st: &mut MaxEntTabState, theme: &P22ToolsT
     }
 
     if busy {
-        show_status_banner(
+        show_centered_busy_banner(
             ui,
             "Computing... (2D MaxEnt NUS running off the UI thread)",
             theme.guide_bg,
@@ -4994,6 +4982,27 @@ fn show_status_banner(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui
                     .strong()
                     .color(fg),
             );
+        });
+}
+
+fn show_centered_busy_banner(ui: &mut egui::Ui, text: &str, bg: egui::Color32, fg: egui::Color32) {
+    egui::Frame::NONE
+        .fill(bg)
+        .stroke(egui::Stroke::new(1.0, fg))
+        .corner_radius(4.0)
+        .inner_margin(egui::Margin::symmetric(12, 8))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.vertical_centered(|ui| {
+                ui.add(egui::Spinner::new().size(18.0));
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(text)
+                        .size(TYPE_BODY_PX)
+                        .strong()
+                        .color(fg),
+                );
+            });
         });
 }
 

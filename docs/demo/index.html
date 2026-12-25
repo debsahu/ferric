@@ -178,7 +178,7 @@
       outline: none;
     }
     #nmr_loading {
-      position: absolute;
+      position: fixed;
       inset: 0;
       display: flex;
       flex-direction: column;
@@ -191,6 +191,27 @@
       background: var(--bg);
       z-index: 10;
       text-align: center;
+    }
+    .progress-track {
+      width: min(320px, 78vw);
+      height: 6px;
+      border-radius: 999px;
+      background: rgba(95, 212, 255, 0.14);
+      overflow: hidden;
+      border: 1px solid rgba(95, 212, 255, 0.2);
+    }
+    .progress-fill {
+      width: 0%;
+      height: 100%;
+      border-radius: 999px;
+      background: linear-gradient(90deg, #38bdf8, #5fd4ff);
+      transition: width 120ms ease-out;
+    }
+    .progress-meta {
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      min-height: 16px;
     }
     #fallback {
       position: absolute;
@@ -308,6 +329,10 @@
       <div id="nmr_status_box" style="font-size: 14px; letter-spacing: 0.01em;">
         Initializing <strong>FERRIC</strong> WebAssembly + WebGPU Workbench&hellip;
       </div>
+      <div class="progress-track" aria-hidden="true">
+        <div id="nmr_progress_fill" class="progress-fill"></div>
+      </div>
+      <div id="nmr_progress_meta" class="progress-meta">Preparing WebAssembly module&hellip;</div>
     </div>
     <div id="fallback" role="alert" hidden></div>
     <canvas id="nmr_canvas"></canvas>
@@ -399,10 +424,80 @@
       }
 
       const bundlePath = "./ferric" + "_gui.js";
+      const wasmPath = "./ferric" + "_gui_bg.wasm";
+      const progressFillEl = document.getElementById("nmr_progress_fill");
+      const progressMetaEl = document.getElementById("nmr_progress_meta");
+
+      function updateWasmProgress(loadedBytes, totalBytes) {
+        const loadedMb = loadedBytes / (1024 * 1024);
+        if (totalBytes > 0) {
+          const pct = Math.min(100, Math.round((loadedBytes / totalBytes) * 100));
+          const totalMb = totalBytes / (1024 * 1024);
+          if (progressFillEl) progressFillEl.style.width = pct + "%";
+          if (progressMetaEl) {
+            progressMetaEl.textContent =
+              loadedMb.toFixed(1) + " / " + totalMb.toFixed(1) + " MB (" + pct + "%)";
+          }
+        } else {
+          if (progressFillEl) progressFillEl.style.width = "35%";
+          if (progressMetaEl) {
+            progressMetaEl.textContent = loadedMb.toFixed(1) + " MB downloaded";
+          }
+        }
+      }
+
+      async function fetchWasmWithProgress(url) {
+        const resp = await fetch(url);
+        if (!resp.ok) {
+          throw new Error("HTTP " + resp.status + " fetching " + url);
+        }
+        const totalHeader = resp.headers.get("content-length");
+        const totalBytes = totalHeader ? parseInt(totalHeader, 10) || 0 : 0;
+        if (!resp.body || typeof resp.body.getReader !== "function") {
+          const buf = await resp.arrayBuffer();
+          updateWasmProgress(buf.byteLength, totalBytes || buf.byteLength);
+          return new Uint8Array(buf);
+        }
+        const reader = resp.body.getReader();
+        const chunks = [];
+        let loadedBytes = 0;
+        updateWasmProgress(0, totalBytes);
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (value) {
+            chunks.push(value);
+            loadedBytes += value.byteLength;
+            updateWasmProgress(loadedBytes, totalBytes);
+          }
+        }
+        const merged = new Uint8Array(loadedBytes);
+        let offset = 0;
+        for (const chunk of chunks) {
+          merged.set(chunk, offset);
+          offset += chunk.byteLength;
+        }
+        updateWasmProgress(loadedBytes, totalBytes || loadedBytes);
+        return merged;
+      }
+
       try {
         const wasmModule = await import(bundlePath);
         if (typeof wasmModule.default === "function") {
-          await wasmModule.default();
+          let wasmBytes = null;
+          try {
+            wasmBytes = await fetchWasmWithProgress(wasmPath);
+          } catch (_) {
+            wasmBytes = null;
+          }
+          if (wasmBytes) {
+            if (progressMetaEl) {
+              progressMetaEl.textContent = "Starting WebGPU workbench\u2026";
+            }
+            await wasmModule.default({ module_or_path: wasmBytes });
+          } else {
+            await wasmModule.default();
+          }
         }
       } catch (err) {
         const msg = err && err.message ? String(err.message) : String(err);
