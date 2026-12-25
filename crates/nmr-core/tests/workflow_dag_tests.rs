@@ -1536,3 +1536,253 @@ fn test_t22_11_p2_6_payload_rehash_and_p2_7_full_dir_fingerprint_beyond_64_files
     );
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_t22_11_r2_b1_symlink_data_s1_limits_s2_oldest_first_and_m1_linear_prune() {
+    use nmr_core::workflow_dag::{
+        compute_real_input_fingerprint_checked, MAX_FINGERPRINT_DEPTH, MAX_FINGERPRINT_FILES,
+    };
+
+    // S2 + M1: oldest-first eviction, single oversized entry dropped before touching smaller
+    // valid entries, and fast O(n log n) pruning on 10,000 entries.
+    let mut cache = DagArtifactCache::new();
+    let make_art = |key: &str, payload_len: usize| CachedArtifact {
+        cache_key: key.to_string(),
+        node_sha256: format!("sha_{key}"),
+        kind: NodeKind::IngestBrukerVarian,
+        input_fingerprint: format!("fp_{key}"),
+        dry_run: true,
+        output_digest: format!("out_{key}"),
+        summary: format!("sum_{key}"),
+        payload_json: Some("x".repeat(payload_len)),
+    };
+    cache.insert(make_art("key_z", 100)); // oldest (seq 0)
+    cache.insert(make_art("key_a", 100)); // seq 1
+    cache.insert(make_art("key_m", 100)); // seq 2
+    cache.insert(make_art("key_huge", 5000)); // exceeds max_bytes=1200 on its own!
+
+    // Prune to 1200 bytes -> MUST drop key_huge FIRST and keep all 3 small entries!
+    let evicted1 = cache.prune_to_max_bytes(1200);
+    assert_eq!(evicted1, 1);
+    assert!(cache.get("key_huge").is_none());
+    assert!(cache.get("key_z").is_some());
+    assert!(cache.get("key_a").is_some());
+    assert!(cache.get("key_m").is_some());
+
+    // Prune to 2 entries -> MUST evict TRUE oldest ("key_z"), NOT alphabetical "key_a"!
+    let evicted2 = cache.prune_to_limits(2, usize::MAX, &std::collections::BTreeSet::new());
+    assert_eq!(evicted2, 1);
+    assert!(cache.get("key_z").is_none());
+    assert!(cache.get("key_a").is_some());
+    assert!(cache.get("key_m").is_some());
+
+    // M1: 10,000-entry prune runs in well under 1 s (no quadratic re-summing).
+    let mut big_cache = DagArtifactCache::new();
+    for i in 0..10_000usize {
+        big_cache.insert(make_art(&format!("k_{i:05}"), 128));
+    }
+    let t0 = std::time::Instant::now();
+    let evicted_big =
+        big_cache.prune_to_limits(100, usize::MAX, &std::collections::BTreeSet::new());
+    assert_eq!(evicted_big, 9_900);
+    assert_eq!(big_cache.len(), 100);
+    assert!(
+        t0.elapsed().as_secs_f64() < 2.0,
+        "prune_to_limits took too long: {:?}",
+        t0.elapsed()
+    );
+
+    // S1: directories exceeding MAX_FINGERPRINT_FILES or MAX_FINGERPRINT_DEPTH MUST be marked
+    // uncacheable (never return a partial cacheable hash).
+    let base = std::env::temp_dir().join(format!("ferric_dag_r2_s1_b1_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let many_dir = base.join("many");
+    std::fs::create_dir_all(&many_dir).expect("create many_dir");
+    for i in 0..=MAX_FINGERPRINT_FILES {
+        std::fs::write(many_dir.join(format!("f_{i:04}.dat")), b"x").expect("write file");
+    }
+    let mut many_dag = preset_backbone_assignment_dag();
+    many_dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("many"));
+    let many_manifest = compile_dag_manifest(&many_dag).expect("compile many_dag");
+    let (_, many_cacheable) = compute_real_input_fingerprint_checked(
+        &many_manifest,
+        &DagRunOptions {
+            data_root: Some(base.clone()),
+            ..DagRunOptions::default()
+        },
+    );
+    assert!(
+        !many_cacheable,
+        "S1: directory with > MAX_FINGERPRINT_FILES must be uncacheable"
+    );
+
+    let mut deep_dir = base.join("deep");
+    for d in 0..=(MAX_FINGERPRINT_DEPTH + 1) {
+        deep_dir = deep_dir.join(format!("lvl{d}"));
+    }
+    std::fs::create_dir_all(&deep_dir).expect("create deep_dir");
+    std::fs::write(deep_dir.join("leaf.dat"), b"data").expect("write leaf");
+    let mut deep_dag = preset_backbone_assignment_dag();
+    deep_dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("deep"));
+    let deep_manifest = compile_dag_manifest(&deep_dag).expect("compile deep_dag");
+    let (_, deep_cacheable) = compute_real_input_fingerprint_checked(
+        &deep_manifest,
+        &DagRunOptions {
+            data_root: Some(base.clone()),
+            ..DagRunOptions::default()
+        },
+    );
+    assert!(
+        !deep_cacheable,
+        "S1: directory nested deeper than MAX_FINGERPRINT_DEPTH must be uncacheable"
+    );
+
+    // B1: in-sandbox symlinked spectrum MUST hash actual target contents (so changing target
+    // changes fingerprint AND triggers cache miss / re-execution).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let raw_dir = base.join("raw");
+        let ds_dir = base.join("ds");
+        std::fs::create_dir_all(&raw_dir).expect("create raw");
+        std::fs::create_dir_all(&ds_dir).expect("create ds");
+
+        let mk_spec = |peaks: &[Peak]| {
+            render_hsqc_2d(
+                peaks,
+                &SpectrumRenderConfig {
+                    nx_h: 256,
+                    ny_n: 128,
+                    noise_level: 0.05,
+                    ..SpectrumRenderConfig::default()
+                },
+            )
+        };
+        let p2 = vec![
+            Peak {
+                exp: "HSQC".to_string(),
+                h: 8.0,
+                n: 118.0,
+                c: None,
+                sign: 1,
+                height: Some(100.0),
+                volume: None,
+                h2: None,
+            },
+            Peak {
+                exp: "HSQC".to_string(),
+                h: 8.6,
+                n: 122.0,
+                c: None,
+                sign: 1,
+                height: Some(100.0),
+                volume: None,
+                h2: None,
+            },
+        ];
+        let mut p3 = p2.clone();
+        p3.push(Peak {
+            exp: "HSQC".to_string(),
+            h: 7.6,
+            n: 125.0,
+            c: None,
+            sign: 1,
+            height: Some(100.0),
+            volume: None,
+            h2: None,
+        });
+
+        let spec2 = mk_spec(&p2);
+        let spec3 = mk_spec(&p3);
+        let pcfg = nmr_core::picker::PickerConfig {
+            snr_threshold: 5.0,
+            ..nmr_core::picker::PickerConfig::default()
+        };
+        let exp_p2 = nmr_core::picker::pick_hsqc_2d(&spec2, &pcfg).len();
+        let exp_p3 = nmr_core::picker::pick_hsqc_2d(&spec3, &pcfg).len();
+        assert_eq!(
+            exp_p2, 2,
+            "sanity check: 2-peak rendered HSQC picks 2 peaks"
+        );
+        assert_eq!(
+            exp_p3, 3,
+            "sanity check: 3-peak rendered HSQC picks 3 peaks"
+        );
+
+        let raw_ft2 = raw_dir.join("hsqc.ft2");
+        write_nmrpipe_2d(&raw_ft2, &spec2).expect("write 2-peak ft2");
+        symlink("../raw/hsqc.ft2", ds_dir.join("hsqc.ft2")).expect("symlink in-sandbox ft2");
+
+        let mut sym_dag = preset_backbone_assignment_dag();
+        sym_dag.nodes[0]
+            .params
+            .insert("dataset_path".to_string(), serde_json::json!("ds"));
+        let sym_manifest = compile_dag_manifest(&sym_dag).expect("compile sym_dag");
+        let sym_opts = DagRunOptions {
+            data_root: Some(base.clone()),
+            sequence: Some("AAA".to_string()),
+            max_runs: Some(2),
+            max_steps_per_system: Some(100),
+            ..DagRunOptions::default()
+        };
+
+        let (fp_before, cacheable_before) =
+            compute_real_input_fingerprint_checked(&sym_manifest, &sym_opts);
+        assert!(cacheable_before);
+
+        let mut sym_cache = DagArtifactCache::new();
+        let r1 =
+            execute_dag_manifest_real(&sym_manifest, &mut sym_cache, &sym_opts).expect("run 1");
+        assert_eq!(r1.trace.executed_count, 5);
+        assert_eq!(r1.trace.cache_hit_count, 0);
+        let pick_summary_1 = r1
+            .trace
+            .steps
+            .iter()
+            .find(|s| s.kind == NodeKind::PeakPick)
+            .expect("peak_pick step in r1")
+            .summary
+            .clone();
+        assert!(
+            pick_summary_1.contains("hsqc_picked=2"),
+            "expected hsqc_picked=2 on run 1, got: {pick_summary_1}"
+        );
+
+        // Mutate the symlink TARGET file in ../raw/hsqc.ft2 from 2 peaks -> 3 peaks.
+        write_nmrpipe_2d(&raw_ft2, &spec3).expect("write 3-peak ft2");
+        let (fp_after, cacheable_after) =
+            compute_real_input_fingerprint_checked(&sym_manifest, &sym_opts);
+        assert!(cacheable_after);
+        assert_ne!(
+            fp_before, fp_after,
+            "B1: changing in-sandbox symlink target contents must change fingerprint"
+        );
+
+        let r2 =
+            execute_dag_manifest_real(&sym_manifest, &mut sym_cache, &sym_opts).expect("run 2");
+        assert_eq!(
+            r2.trace.executed_count, 5,
+            "B1: symlink target change must invalidate cache and re-execute"
+        );
+        assert_eq!(r2.trace.cache_hit_count, 0);
+        let pick_summary_2 = r2
+            .trace
+            .steps
+            .iter()
+            .find(|s| s.kind == NodeKind::PeakPick)
+            .expect("peak_pick step in r2")
+            .summary
+            .clone();
+        assert!(
+            pick_summary_2.contains("hsqc_picked=3"),
+            "expected hsqc_picked=3 on run 2, got: {pick_summary_2} (r1 was: {pick_summary_1})"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

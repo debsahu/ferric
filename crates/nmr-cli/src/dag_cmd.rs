@@ -619,20 +619,49 @@ fn cmd_dag_clean(args: &[String]) -> Result<(), String> {
         );
     }
 
-    if let Ok(meta) = fs::symlink_metadata(&cp) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "refusing to clean DAG cache through symlink '{}'",
-                cp.display()
-            ));
+    match fs::symlink_metadata(&cp) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "refusing to clean DAG cache through symlink '{}'",
+                    cp.display()
+                ));
+            }
+            if !meta.is_file() {
+                return Err(format!(
+                    "refusing to clean non-regular DAG cache path '{}'",
+                    cp.display()
+                ));
+            }
         }
-    } else {
-        println!(
-            "DAG cache '{}' does not exist (nothing to clean).",
-            cp.display()
-        );
-        return Ok(());
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            println!(
+                "DAG cache '{}' does not exist (nothing to clean).",
+                cp.display()
+            );
+            return Ok(());
+        }
+        Err(e) => {
+            return Err(format!("failed to stat DAG cache '{}': {e}", cp.display()));
+        }
     }
+
+    // B2: validate DAG cache schema BEFORE deleting or modifying the file so `--all` can never
+    // remove an unrelated file such as `notes.txt` or an arbitrary JSON object like `{}`.
+    let cache_raw = read_bounded_utf8(&cp, MAX_CACHE_JSON_BYTES, "DAG cache JSON")?;
+    let val: serde_json::Value = serde_json::from_str(&cache_raw)
+        .map_err(|e| format!("refusing to clean non-cache file '{}': {e}", cp.display()))?;
+    let has_entries_obj = val
+        .as_object()
+        .is_some_and(|obj| matches!(obj.get("entries"), Some(serde_json::Value::Object(_))));
+    if !has_entries_obj {
+        return Err(format!(
+            "refusing to clean '{}': JSON does not match DagArtifactCache schema (missing object field \"entries\")",
+            cp.display()
+        ));
+    }
+    let mut cache = serde_json::from_str::<DagArtifactCache>(&cache_raw)
+        .map_err(|e| format!("invalid DAG cache JSON '{}': {e}", cp.display()))?;
 
     if clear_all {
         fs::remove_file(&cp)
@@ -640,10 +669,6 @@ fn cmd_dag_clean(args: &[String]) -> Result<(), String> {
         println!("Removed DAG cache '{}'.", cp.display());
         return Ok(());
     }
-
-    let cache_raw = read_bounded_utf8(&cp, MAX_CACHE_JSON_BYTES, "DAG cache JSON")?;
-    let mut cache = serde_json::from_str::<DagArtifactCache>(&cache_raw)
-        .map_err(|e| format!("invalid DAG cache JSON '{}': {e}", cp.display()))?;
     let before_entries = cache.len();
     let before_bytes = cache.approx_bytes();
     let evicted = cache.prune_to_limits(

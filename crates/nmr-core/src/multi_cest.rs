@@ -1492,7 +1492,8 @@ fn validate_fit_profiles_work_budget(
     }
     if aggregate_steps > MAX_TOTAL_PROPAGATOR_STEPS {
         return Err(format!(
-            "aggregate multi-CEST propagator steps ({aggregate_steps}) exceeds MAX_TOTAL_PROPAGATOR_STEPS ({MAX_TOTAL_PROPAGATOR_STEPS})"
+            "aggregate multi-CEST propagator steps across all {} profile(s) ({aggregate_steps}) exceeds MAX_TOTAL_PROPAGATOR_STEPS ({MAX_TOTAL_PROPAGATOR_STEPS})",
+            profiles.len()
         ));
     }
     Ok(())
@@ -1500,6 +1501,9 @@ fn validate_fit_profiles_work_budget(
 
 /// Fit `(p_B, k_ex, dw_ppm, R1, R2a, R2b)` globally across multi-`B1` `DANTE-CEST`, `cos-CEST`,
 /// or `CW-CEST` profiles via damped Levenberg–Marquardt optimization from an initial seed.
+///
+/// Enforces `MAX_TOTAL_PROPAGATOR_STEPS` (5,000,000) across the **aggregate** sum of all supplied
+/// profiles (`M2`).
 pub fn fit_multi_cest_lm(
     profiles: &[MultiCestProfile],
     initial: MultiCestFitParams,

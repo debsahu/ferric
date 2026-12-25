@@ -294,10 +294,11 @@ jobs:
             exit 1
           fi
           ./target/i686-unknown-linux-musl/release/ferric --version
-          # Smoke-test `--engine auto` CPU fallback on static 32-bit musl (no GPU libraries)
+          # Smoke-test CPU fallback on static 32-bit musl (no GPU libraries; `ferric benchmark`
+          # only accepts explicit `gpu` or `cpu`, and `Standard` fails if headless GPU is absent).
           ./target/i686-unknown-linux-musl/release/ferric benchmark \
             --star data/fixtures/synthetic_ubiquitin.str \
-            --seeds 1 --runs 2 --steps 100 --engine auto
+            --seeds 1 --runs 2 --steps 100 --engine cpu
           python3 scripts/package_release.py \
             --platform linux-i686-cli \
             --bin-dir target/i686-unknown-linux-musl/release \

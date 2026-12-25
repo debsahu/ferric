@@ -50,46 +50,81 @@ const MAX_SERVICE_DAG_CACHE_ENTRIES: usize = 256;
 const MAX_SERVICE_DAG_CACHE_BUCKET_BYTES: usize = 16 * 1024 * 1024; // 16 MiB per fingerprint bucket
 const MAX_SERVICE_DAG_CACHE_BYTES: usize = 64 * 1024 * 1024; // 64 MiB total across all buckets
 
-fn total_service_dag_cache_bytes(caches: &BTreeMap<String, DagArtifactCache>) -> usize {
-    caches
-        .values()
-        .fold(0usize, |acc, c| acc.saturating_add(c.approx_bytes()))
+/// Bounded HTTP DAG cache store tracking oldest-first insertion/access sequence (`S2`) and
+/// running total bytes (`M1`) under a single mutex.
+#[derive(Default)]
+struct ServiceDagCacheStore {
+    buckets: BTreeMap<String, DagArtifactCache>,
+    order: BTreeMap<String, u64>,
+    next_seq: u64,
+    total_bytes: usize,
 }
 
-fn insert_service_dag_cache_bounded(
-    caches: &mut BTreeMap<String, DagArtifactCache>,
-    fingerprint: String,
-    mut cache: DagArtifactCache,
-    max_buckets: usize,
-    max_entries_per_bucket: usize,
-    max_bucket_bytes: usize,
-    max_total_bytes: usize,
-) {
-    cache.prune_to_limits(max_entries_per_bucket, max_bucket_bytes, &BTreeSet::new());
-    if cache.is_empty() {
-        // Never insert an empty bucket after pruning oversized entries.
-        caches.remove(&fingerprint);
-        return;
+impl ServiceDagCacheStore {
+    fn get_cloned(&mut self, fingerprint: &str) -> Option<DagArtifactCache> {
+        let cloned = self.buckets.get(fingerprint).cloned()?;
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.order.insert(fingerprint.to_string(), seq);
+        Some(cloned)
     }
-    let new_bytes = cache.approx_bytes();
-    if new_bytes > max_bucket_bytes || new_bytes > max_total_bytes {
-        // Never allow a single oversized bucket to breach memory budgets.
-        caches.remove(&fingerprint);
-        return;
+
+    fn remove_bucket(&mut self, fingerprint: &str) {
+        if let Some(old) = self.buckets.remove(fingerprint) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.approx_bytes());
+        }
+        self.order.remove(fingerprint);
     }
-    caches.remove(&fingerprint);
-    while caches.len() >= max_buckets
-        || total_service_dag_cache_bytes(caches).saturating_add(new_bytes) > max_total_bytes
-    {
-        let Some(oldest) = caches.keys().next().cloned() else {
-            break;
-        };
-        caches.remove(&oldest);
-    }
-    if caches.len() < max_buckets
-        && total_service_dag_cache_bytes(caches).saturating_add(new_bytes) <= max_total_bytes
-    {
-        caches.insert(fingerprint, cache);
+
+    fn insert_bounded(
+        &mut self,
+        fingerprint: String,
+        mut cache: DagArtifactCache,
+        max_buckets: usize,
+        max_entries_per_bucket: usize,
+        max_bucket_bytes: usize,
+        max_total_bytes: usize,
+    ) {
+        cache.prune_to_limits(max_entries_per_bucket, max_bucket_bytes, &BTreeSet::new());
+        if cache.is_empty() {
+            // Never insert an empty bucket after pruning oversized entries.
+            self.remove_bucket(&fingerprint);
+            return;
+        }
+        let new_bytes = cache.approx_bytes();
+        if new_bytes > max_bucket_bytes || new_bytes > max_total_bytes {
+            // Never allow a single oversized bucket to evict valid smaller ones (`S2`).
+            self.remove_bucket(&fingerprint);
+            return;
+        }
+        self.remove_bucket(&fingerprint);
+        if self.buckets.len() >= max_buckets
+            || self.total_bytes.saturating_add(new_bytes) > max_total_bytes
+        {
+            let mut oldest_first: Vec<(u64, String)> = self
+                .buckets
+                .keys()
+                .map(|k| (self.order.get(k).copied().unwrap_or(0), k.clone()))
+                .collect();
+            oldest_first.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+            for (_, victim) in oldest_first {
+                if self.buckets.len() < max_buckets
+                    && self.total_bytes.saturating_add(new_bytes) <= max_total_bytes
+                {
+                    break;
+                }
+                self.remove_bucket(&victim);
+            }
+        }
+        if self.buckets.len() < max_buckets
+            && self.total_bytes.saturating_add(new_bytes) <= max_total_bytes
+        {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            self.order.insert(fingerprint.clone(), seq);
+            self.buckets.insert(fingerprint, cache);
+            self.total_bytes = self.total_bytes.saturating_add(new_bytes);
+        }
     }
 }
 
@@ -227,7 +262,7 @@ struct SharedState {
     jobs: Mutex<BTreeMap<String, JobRecord>>,
     job_order: Mutex<Vec<String>>,
     job_tx: Mutex<Option<mpsc::Sender<String>>>,
-    dag_caches: Mutex<BTreeMap<String, DagArtifactCache>>,
+    dag_caches: Mutex<ServiceDagCacheStore>,
     next_id: AtomicU64,
     shutdown: AtomicBool,
 }
@@ -378,7 +413,7 @@ impl ServiceServer {
             jobs: Mutex::new(existing_jobs),
             job_order: Mutex::new(existing_order),
             job_tx: Mutex::new(Some(tx)),
-            dag_caches: Mutex::new(BTreeMap::new()),
+            dag_caches: Mutex::new(ServiceDagCacheStore::default()),
             next_id: AtomicU64::new(max_num + 1),
             shutdown: AtomicBool::new(false),
         });
@@ -1248,7 +1283,7 @@ fn handle_dag_run(
         .dag_caches
         .lock()
         .ok()
-        .and_then(|map| map.get(&fingerprint).cloned())
+        .and_then(|mut store| store.get_cloned(&fingerprint))
         .unwrap_or_default();
 
     let resp_payload = if run_req.dry_run {
@@ -1288,10 +1323,9 @@ fn handle_dag_run(
         }
     };
 
-    // Persist byte- and entry-bounded content-addressed cache bucket for deterministic reuse (P2-5).
-    if let Ok(mut caches) = state.dag_caches.lock() {
-        insert_service_dag_cache_bounded(
-            &mut caches,
+    // Persist byte- and entry-bounded content-addressed cache bucket oldest-first (`P2-5`, `S2`, `M1`).
+    if let Ok(mut store) = state.dag_caches.lock() {
+        store.insert_bounded(
             fingerprint,
             cache,
             MAX_SERVICE_DAG_CACHE_BUCKETS,
@@ -2586,43 +2620,19 @@ mod dag_service_tests {
             c
         };
 
-        let mut caches = BTreeMap::new();
-        insert_service_dag_cache_bounded(
-            &mut caches,
-            "fp_a".to_string(),
-            make_bucket("a", 200),
-            16,
-            256,
-            512,
-            600,
-        );
-        insert_service_dag_cache_bounded(
-            &mut caches,
-            "fp_b".to_string(),
-            make_bucket("b", 200),
-            16,
-            256,
-            512,
-            600,
-        );
-        // Adding a 3rd 200-byte bucket exceeds total cap 600 -> evicts oldest (`fp_a`).
-        insert_service_dag_cache_bounded(
-            &mut caches,
-            "fp_c".to_string(),
-            make_bucket("c", 200),
-            16,
-            256,
-            512,
-            600,
-        );
-        assert!(total_service_dag_cache_bytes(&caches) <= 600);
-        assert!(!caches.contains_key("fp_a"));
-        assert!(caches.contains_key("fp_b"));
-        assert!(caches.contains_key("fp_c"));
+        let mut store = ServiceDagCacheStore::default();
+        // Insert keys out of alphabetical order ("fp_z" oldest, then "fp_a", then "fp_m").
+        store.insert_bounded("fp_z".to_string(), make_bucket("z", 200), 16, 256, 512, 600);
+        store.insert_bounded("fp_a".to_string(), make_bucket("a", 200), 16, 256, 512, 600);
+        // Adding a 3rd 200-byte bucket exceeds total cap 600 -> evicts TRUE oldest ("fp_z"), NOT "fp_a".
+        store.insert_bounded("fp_m".to_string(), make_bucket("m", 200), 16, 256, 512, 600);
+        assert!(store.total_bytes <= 600);
+        assert!(!store.buckets.contains_key("fp_z"));
+        assert!(store.buckets.contains_key("fp_a"));
+        assert!(store.buckets.contains_key("fp_m"));
 
         // Oversized single bucket (> max_bucket_bytes) is rejected without evicting existing ones.
-        insert_service_dag_cache_bounded(
-            &mut caches,
+        store.insert_bounded(
             "fp_huge".to_string(),
             make_bucket("huge", 4096),
             16,
@@ -2630,8 +2640,8 @@ mod dag_service_tests {
             512,
             600,
         );
-        assert!(!caches.contains_key("fp_huge"));
-        assert!(caches.contains_key("fp_b"));
-        assert!(caches.contains_key("fp_c"));
+        assert!(!store.buckets.contains_key("fp_huge"));
+        assert!(store.buckets.contains_key("fp_a"));
+        assert!(store.buckets.contains_key("fp_m"));
     }
 }

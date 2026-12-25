@@ -712,4 +712,100 @@ fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
         .expect("dag clean --all");
     assert!(clean_all.status.success());
     assert!(!cache_path.exists());
+
+    // B2: `ferric dag clean --cache notes.txt --all` MUST refuse non-cache files and NOT delete them.
+    let notes_path = tmp.path.join("notes.txt");
+    fs::write(&notes_path, "important user notes\n").expect("write notes.txt");
+    let clean_notes = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &notes_path.to_string_lossy(),
+            "--all",
+        ])
+        .output()
+        .expect("dag clean notes.txt --all");
+    assert!(
+        !clean_notes.status.success(),
+        "B2: clean --all must reject non-JSON notes.txt"
+    );
+    assert!(
+        notes_path.is_file(),
+        "B2: clean --all must NOT delete notes.txt"
+    );
+
+    let empty_json_path = tmp.path.join("empty.json");
+    fs::write(&empty_json_path, "{}").expect("write empty.json");
+    let clean_empty = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &empty_json_path.to_string_lossy(),
+            "--all",
+        ])
+        .output()
+        .expect("dag clean empty.json --all");
+    assert!(
+        !clean_empty.status.success(),
+        "B2: clean --all must reject arbitrary JSON object missing \"entries\""
+    );
+    assert!(
+        empty_json_path.is_file(),
+        "B2: clean --all must NOT delete empty.json"
+    );
+
+    // S2: oversized single entry is dropped BEFORE evicting smaller valid entries via CLI.
+    let mixed_cache_path = tmp.path.join("mixed_cache.json");
+    let mut mixed = nmr_core::workflow_dag::DagArtifactCache::new();
+    for i in 0..4usize {
+        mixed.insert(nmr_core::workflow_dag::CachedArtifact {
+            cache_key: format!("small_{i}"),
+            node_sha256: format!("sha_{i}"),
+            kind: NodeKind::IngestBrukerVarian,
+            input_fingerprint: format!("fp_{i}"),
+            dry_run: true,
+            output_digest: format!("out_{i}"),
+            summary: format!("sum_{i}"),
+            payload_json: Some("s".repeat(32)),
+        });
+    }
+    mixed.insert(nmr_core::workflow_dag::CachedArtifact {
+        cache_key: "huge_entry".to_string(),
+        node_sha256: "sha_huge".to_string(),
+        kind: NodeKind::MetabolomicsChemometrics,
+        input_fingerprint: "fp_huge".to_string(),
+        dry_run: false,
+        output_digest: "out_huge".to_string(),
+        summary: "huge".to_string(),
+        payload_json: Some("H".repeat(20_000)),
+    });
+    fs::write(
+        &mixed_cache_path,
+        serde_json::to_string_pretty(&mixed).expect("ser mixed"),
+    )
+    .expect("write mixed");
+    let clean_mixed = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &mixed_cache_path.to_string_lossy(),
+            "--max-bytes",
+            "4000",
+        ])
+        .output()
+        .expect("dag clean mixed --max-bytes 4000");
+    assert!(clean_mixed.status.success());
+    let loaded_mixed: Value =
+        serde_json::from_str(&fs::read_to_string(&mixed_cache_path).expect("read mixed"))
+            .expect("parse mixed");
+    let entries = loaded_mixed["entries"].as_object().expect("entries obj");
+    assert!(!entries.contains_key("huge_entry"));
+    assert_eq!(
+        entries.len(),
+        4,
+        "S2: dropping oversized entry must preserve all 4 small entries"
+    );
 }
