@@ -1,0 +1,23 @@
+[package]
+name = "nmr-py"
+version = "0.23.0"
+edition = "2021"
+license = "MIT"
+authors = ["Debashish Sahu <debashish.sahu@gmail.com>", "Antigravity <noreply@google.com>"]
+repository = "https://github.com/debsahu/ferric"
+description = "Pure-Rust PyO3/maturin Python bindings for FERRIC (nmr-core)"
+readme = "README.md"
+
+[lib]
+name = "ferric_nmr"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nmr-core = { path = "../nmr-core" }
+numpy = "0.22"
+pyo3 = { version = "0.22", features = ["extension-module", "abi3-py39"] }
+serde_json = { version = "1.0", features = ["float_roundtrip"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"

@@ -1,0 +1,51 @@
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "ferric-nmr"
+version = "0.23.0"
+description = "Pure-Rust Python bindings for FERRIC biomolecular and analytical NMR workflows"
+readme = "crates/nmr-py/README.md"
+license = { text = "MIT" }
+requires-python = ">=3.9"
+authors = [
+    { name = "Debashish Sahu", email = "debashish.sahu@gmail.com" },
+]
+keywords = ["nmr", "spectroscopy", "chemistry", "bioinformatics", "rust", "pyo3"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Bio-Informatics",
+    "Topic :: Scientific/Engineering :: Chemistry",
+    "Topic :: Scientific/Engineering :: Physics",
+]
+dependencies = [
+    "numpy>=1.22",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=7.0"]
+nmrglue = ["nmrglue>=0.10"]
+
+[project.urls]
+Homepage = "https://github.com/debsahu/ferric"
+Repository = "https://github.com/debsahu/ferric"
+Documentation = "https://debsahu.github.io/ferric/"
+Issues = "https://github.com/debsahu/ferric/issues"
+
+[tool.maturin]
+manifest-path = "crates/nmr-py/Cargo.toml"
+module-name = "ferric_nmr"
+bindings = "pyo3"
+features = ["pyo3/extension-module"]
+strip = true
