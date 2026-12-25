@@ -2076,23 +2076,23 @@ impl ChemDrawPanel {
     }
 
     pub fn predict_1d_from_current_scene(
-        &self,
+        &mut self,
         is_13c: bool,
         proton_mhz: f64,
     ) -> Result<(nmr1d::Spectrum1D, String), String> {
-        self.predict_1d_from_current_scene_with_solvent(
-            is_13c,
-            proton_mhz,
-            self.prediction_solvent_opt(),
-        )
+        let solvent = self.prediction_solvent_opt().map(str::to_string);
+        self.predict_1d_from_current_scene_with_solvent(is_13c, proton_mhz, solvent.as_deref())
     }
 
     pub fn predict_1d_from_current_scene_with_solvent(
-        &self,
+        &mut self,
         is_13c: bool,
         proton_mhz: f64,
         solvent: Option<&str>,
     ) -> Result<(nmr1d::Spectrum1D, String), String> {
+        if self.is_prediction_stale() {
+            self.recompute_live_analytics();
+        }
         let active = self.active_molecule_subgraph();
         let active_note = if self.total_molecules > 1 {
             " (active molecule only)"

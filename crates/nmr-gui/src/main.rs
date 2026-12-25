@@ -9368,10 +9368,11 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        // Check chemical structure formats first (`MOL`/`SDF`, `InChI`, `.smi`)
+        // Check chemical structure formats first (`MOL`/`SDF`, `InChI`, `.smi`/`.smiles`)
         if lower_label.ends_with(".mol")
             || lower_label.ends_with(".sdf")
             || lower_label.ends_with(".smi")
+            || lower_label.ends_with(".smiles")
             || trimmed.contains("V2000")
             || trimmed.contains("V3000")
             || trimmed.starts_with("InChI=")
@@ -9749,6 +9750,46 @@ impl NmrWorkbenchApp {
         if was_demo_seq || seq_changed {
             self.session.state.assignments.clear();
         }
+        let seq_mismatch_warning = if self.reference_origin == DataOrigin::User {
+            self.reference
+                .as_ref()
+                .filter(|r| !r.shifts.is_empty())
+                .and_then(|r| {
+                    let ref_by_id: BTreeMap<i32, &str> = r
+                        .seq_ids
+                        .iter()
+                        .zip(r.sequence.iter())
+                        .map(|(&sid, aa)| (sid, aa.as_str()))
+                        .collect();
+                    let new_by_id: BTreeMap<i32, &str> = ids
+                        .iter()
+                        .zip(seq.iter())
+                        .map(|(&sid, aa)| (sid, aa.as_str()))
+                        .collect();
+                    let overlap_conflicts = new_by_id
+                        .iter()
+                        .filter(|(&sid, &new_aa)| {
+                            ref_by_id.get(&sid).is_some_and(|&old_aa| {
+                                !old_aa.eq_ignore_ascii_case("UNK")
+                                    && !old_aa.eq_ignore_ascii_case(new_aa)
+                            })
+                        })
+                        .count();
+                    let missing_ref_ids = ref_by_id
+                        .keys()
+                        .filter(|sid| !new_by_id.contains_key(sid))
+                        .count();
+                    if overlap_conflicts > 0 || missing_ref_ids > 0 {
+                        Some(format!(
+                            " (Warning: sequence differs from loaded user chemical shifts — {missing_ref_ids} shifted residue(s) absent, {overlap_conflicts} residue name mismatch(es); old shifts retained)"
+                        ))
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
         self.sequence = seq;
         self.seq_ids = ids;
         self.set_sequence_origin(DataOrigin::User);
@@ -9784,7 +9825,10 @@ impl NmrWorkbenchApp {
         self.octet_app
             .set_loaded_protein_sequence(self.sequence.clone());
         self.rebuild_systems_and_matrices();
-        self.status_msg = status_msg;
+        self.status_msg = match seq_mismatch_warning {
+            Some(warn) => format!("{status_msg}{warn}"),
+            None => status_msg,
+        };
     }
 
     #[cfg(not(target_arch = "wasm32"))]
@@ -10378,10 +10422,18 @@ impl NmrWorkbenchApp {
                             let n_con = ds.con_roots.len();
                             let n_strip = ds.strip_peaks.len();
                             self.install_user_c13_dataset(ds);
-                            self.status_msg = format!(
-                                "Loaded 13C-IDP TSV from {} ({n_con} CON roots, {n_strip} 3D peaks)",
-                                p.display()
-                            );
+                            if !self.sequence.is_empty() && self.sequence_origin != DataOrigin::Demo
+                            {
+                                self.status_msg = format!(
+                                    "Loaded 13C-IDP TSV from {} ({n_con} CON roots, {n_strip} 3D peaks)",
+                                    p.display()
+                                );
+                            } else {
+                                self.status_msg = format!(
+                                    "Loaded 13C-IDP TSV from {} ({n_con} CON roots, {n_strip} 3D peaks) — load sequence/.str to assign",
+                                    p.display()
+                                );
+                            }
                             return;
                         }
                     }
@@ -10460,7 +10512,7 @@ impl NmrWorkbenchApp {
                 }
                 Err(e) => self.status_msg = format!("NMRPipe 3D load error: {e}"),
             },
-            "mol" | "sdf" | "smi" | "jdx" | "dx" => match std::fs::read_to_string(p) {
+            "mol" | "sdf" | "smi" | "smiles" | "jdx" | "dx" => match std::fs::read_to_string(p) {
                 Ok(txt) => {
                     let fmt = match ext.as_str() {
                         "mol" => IoFormat::MolV2000,
@@ -12205,6 +12257,25 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn can_export_xeasy(&self) -> bool {
+        let has_user_shifts = (self.pred_ref_origin == DataOrigin::User
+            && self.pred_ref.as_ref().is_some_and(|p| !p.shifts.is_empty()))
+            || (self.reference_origin == DataOrigin::User
+                && self
+                    .reference
+                    .as_ref()
+                    .is_some_and(|r| !r.shifts.is_empty()));
+        let has_exportable_peaks =
+            self.peaks_origin == DataOrigin::User && self.truth.is_none() && !self.peaks.is_empty();
+        has_user_shifts || has_exportable_peaks
+    }
+
+    fn needs_user_sequence_for_c13(&self) -> bool {
+        self.c13_picked_origin == DataOrigin::User
+            && self.c13_picked_dataset.is_some()
+            && (self.sequence.is_empty() || self.sequence_origin == DataOrigin::Demo)
+    }
+
     fn export_xeasy_action(&mut self, ctx: &egui::Context) {
         // Do NOT export simulated or demo peaks as measured experimental data (R1 B6, R8 B2).
         let is_simulated = self.peaks_origin == DataOrigin::Simulated
@@ -13309,10 +13380,12 @@ impl NmrWorkbenchApp {
                                 let ctx = ui.ctx().clone();
                                 self.export_assigned_sparky_action(&ctx);
                             }
-                            if ui.small_button("Export XEASY/CARA (.prot/.peaks)").clicked() {
-                                let ctx = ui.ctx().clone();
-                                self.export_xeasy_action(&ctx);
-                            }
+                        }
+                        if self.can_export_xeasy()
+                            && ui.small_button("Export XEASY/CARA (.prot/.peaks)").clicked()
+                        {
+                            let ctx = ui.ctx().clone();
+                            self.export_xeasy_action(&ctx);
                         }
                     });
                     if !self.export_text_buf.is_empty() {
@@ -13581,7 +13654,7 @@ impl NmrWorkbenchApp {
                         }
                         if ui
                             .add_enabled(
-                                self.pred_ref.is_some() || self.reference.is_some(),
+                                self.can_export_xeasy(),
                                 egui::Button::new("Export XEASY/CARA (.prot/.peaks)"),
                             )
                             .clicked()
@@ -13853,9 +13926,7 @@ impl NmrWorkbenchApp {
                     self.export_assigned_sparky_action(&ctx);
                 }
             }
-            if (self.pred_ref.is_some() || self.reference.is_some())
-                && ui.button("Export XEASY/CARA (.prot/.peaks)").clicked()
-            {
+            if self.can_export_xeasy() && ui.button("Export XEASY/CARA (.prot/.peaks)").clicked() {
                 let ctx = ui.ctx().clone();
                 self.export_xeasy_action(&ctx);
             }
@@ -24341,6 +24412,33 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                     });
                 });
         }
+        if self.needs_user_sequence_for_c13() {
+            ui.add_space(3.0);
+            egui::Frame::new()
+                .fill(egui::Color32::from_rgb(72, 46, 8))
+                .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(234, 179, 8)))
+                .corner_radius(4.0)
+                .inner_margin(egui::Margin::symmetric(8, 4))
+                .show(ui, |ui| {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            egui::RichText::new("Sequence Required:")
+                                .strong()
+                                .color(egui::Color32::from_rgb(254, 240, 138)),
+                        );
+                        ui.label(
+                            egui::RichText::new(
+                                "User 13C-detected TSV is loaded without a user protein sequence. Load a FASTA, .seq, or NMR-STAR file to assign.",
+                            )
+                            .small()
+                            .color(egui::Color32::from_rgb(254, 249, 195)),
+                        );
+                        if ui.small_button("Load Sequence...").clicked() {
+                            self.show_text_io_modal = true;
+                        }
+                    });
+                });
+        }
         if !self.axis_rescue_notices.is_empty() {
             ui.add_space(3.0);
             egui::Frame::new()
@@ -26380,6 +26478,7 @@ impl NmrWorkbenchApp {
                 solver_running: false,
                 triage,
                 last_status: self.status_msg.clone(),
+                demo_peaks_loaded: self.peaks_origin == DataOrigin::Demo && !self.peaks.is_empty(),
             };
             let drawer_actions = self.assign_setup_drawer.show_window(ctx, &input);
             for act in drawer_actions {
@@ -37712,5 +37811,213 @@ CBCACON\t174.60\t121.40\t63.70\t1\t500.0
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_loose_ends_s1_s2_s3_r7_and_r11_status() {
+        use eframe::egui;
+        use nmr_gui::assign_setup_drawer::{AssignSetupDrawerState, AssignSetupInput};
+
+        let ctx = egui::Context::default();
+
+        // S1: AssignSetupDrawer shows "demo data" badge when demo peaks remain loaded
+        let mut drawer = AssignSetupDrawerState::new();
+        drawer.open = true;
+        let input_demo = AssignSetupInput {
+            sequence_len: 5,
+            sequence_preview: "M-Q-I-F-V".to_string(),
+            demo_peaks_loaded: true,
+            ..Default::default()
+        };
+        let mut saw_demo_badge = false;
+        for _ in 0..2 {
+            let mut out_demo = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |_| {
+                    let _ = drawer.show_window(&ctx, &input_demo);
+                },
+            );
+            out_demo.textures_delta.clear();
+            saw_demo_badge |= out_demo.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Text(t) => t.galley.text().contains("demo data"),
+                _ => false,
+            });
+        }
+        assert!(
+            saw_demo_badge,
+            "S1: AssignSetupDrawer must display 'demo data' badge when demo_peaks_loaded is true"
+        );
+
+        // S2: can_export_xeasy() is true for user measured peaks even without assignments,
+        // and false for empty or demo-only state.
+        let app_empty = super::NmrWorkbenchApp::default();
+        assert!(!app_empty.can_export_xeasy());
+
+        let mut app_demo = super::NmrWorkbenchApp::default();
+        app_demo.load_builtin_demo_suite();
+        assert!(!app_demo.can_export_xeasy());
+
+        let mut app_peaks_only = super::NmrWorkbenchApp::default();
+        let pk_tsv = "experiment\tH\tN\tC\tsign\nHSQC\t8.1200\t120.400\t.\t1\n";
+        app_peaks_only.load_text_in_memory(pk_tsv, "measured.tsv");
+        assert!(app_peaks_only.pred_ref.is_none());
+        assert!(app_peaks_only.reference.is_none());
+        assert!(
+            app_peaks_only.can_export_xeasy(),
+            "S2: XEASY/CARA export must be enabled when exportable user peaks exist without assignments (peaks={}, origin={:?}, status={})",
+            app_peaks_only.peaks.len(),
+            app_peaks_only.peaks_origin,
+            app_peaks_only.status_msg
+        );
+
+        // S3: needs_user_sequence_for_c13() flags 13C-detected TSV loaded over demo without user sequence
+        let c13_tsv = "\
+# exp\tdim1\tdim2\tdim3\tsign\theight
+CON\t177.20\t114.50\t.\t1\t1200.0
+CON\t174.10\t109.20\t.\t1\t1150.0
+CACO\t177.20\t52.40\t.\t1\t950.0
+CANCO\t177.20\t114.50\t52.40\t1\t650.0
+";
+        let mut app_c13 = super::NmrWorkbenchApp::default();
+        app_c13.load_builtin_demo_suite();
+        app_c13.load_text_in_memory(c13_tsv, "idp_c13.tsv");
+        assert!(
+            app_c13.needs_user_sequence_for_c13(),
+            "S3: must prompt to load a sequence when 13C TSV is loaded over demo without user sequence"
+        );
+        app_c13.load_text_in_memory(">idp\nATG\n", "idp.fasta");
+        assert!(
+            !app_c13.needs_user_sequence_for_c13(),
+            "S3: prompt must clear once a user sequence is loaded"
+        );
+
+        // R7: applying an unrelated sequence over user STAR shifts warns clearly
+        let mut app_r7 = super::NmrWorkbenchApp::default();
+        let star_txt = "\
+data_user_star\n\
+loop_\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 MET N N 120.0\n\
+1 MET H H 8.20\n\
+2 ALA N N 123.5\n\
+2 ALA H H 8.40\n\
+3 GLY N N 109.2\n\
+3 GLY H H 8.10\n";
+        app_r7.load_text_in_memory(star_txt, "user.str");
+        assert_eq!(app_r7.reference_origin, super::DataOrigin::User);
+        app_r7.load_text_in_memory(">other\nDDDDD\n", "unrelated.fasta");
+        assert!(
+            app_r7
+                .status_msg
+                .contains("Warning: sequence differs from loaded user chemical shifts"),
+            "R7: expected mismatch warning in status_msg, got: {}",
+            app_r7.status_msg
+        );
+
+        // R11 #5: render_and_sync_stack1d_panel clears stale "Viewing Ibuprofen" when switching to Sample C
+        let mut app_r11 = super::NmrWorkbenchApp::default();
+        let make_1h = |label: &str, peak_ppm: f64| {
+            let n = 256usize;
+            let axis = nmr_core::spectrum::AxisPpm::from_bounds("1H", n, 10.0, 0.0, 500.0);
+            let real: Vec<f64> = (0..n)
+                .map(|i| {
+                    let p = axis.index_to_ppm(i as f64);
+                    let dx = (p - peak_ppm) / 0.08;
+                    1.0 / (1.0 + dx * dx)
+                })
+                .collect();
+            nmr_core::nmr1d::Spectrum1D::new(
+                label.to_string(),
+                nmr_core::nmr1d::Experiment1DKind::Proton1D,
+                axis,
+                real,
+                None,
+            )
+        };
+        app_r11
+            .stack1d_panel
+            .load_user_spectra(vec![make_1h("Sample C", 2.2), make_1h("Ibuprofen", 7.2)]);
+        app_r11.stack1d_panel.activate_trace_page(0);
+        let c_id = app_r11
+            .stack1d_panel
+            .active_trace_id()
+            .expect("Sample C id")
+            .to_string();
+        app_r11.stack1d_panel.fitted_signals_trace_id = Some(c_id);
+        app_r11
+            .stack1d_panel
+            .fitted_signals
+            .push(nmr_gui::stack1d_panel::FittedSignalRecord {
+                signal_id: "sig_c".to_string(),
+                center_ppm: 2.2,
+                ..Default::default()
+            });
+        app_r11.stack1d_panel.show_1d_analysis_drawer = true;
+        app_r11.stack1d_panel.selected_inspector_tab =
+            nmr_gui::stack1d_panel::InspectorTab1d::Signals;
+        app_r11.stack1d_panel.activate_trace_page(1);
+        app_r11.status_msg = "Viewing Ibuprofen".to_string();
+        let raw_r11 = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1280.0, 820.0),
+            )),
+            ..Default::default()
+        };
+        let mut out_r11 = ctx.run_ui(raw_r11, |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                app_r11.render_and_sync_stack1d_panel(ui);
+            });
+        });
+        out_r11.textures_delta.clear();
+        let go_btn_pos = out_r11.shapes.iter().find_map(|c| match &c.shape {
+            egui::Shape::Text(t) if t.galley.text() == "Go to Sample C" => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        });
+        let btn_center = go_btn_pos.expect("expected 'Go to Sample C' button in banner");
+        let mut out_click = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 820.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(btn_center),
+                    egui::Event::PointerButton {
+                        pos: btn_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: btn_center,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    app_r11.render_and_sync_stack1d_panel(ui);
+                });
+            },
+        );
+        out_click.textures_delta.clear();
+        assert_eq!(app_r11.stack1d_panel.ref_trace_idx, 0);
+        assert_eq!(app_r11.status_msg, "Viewing Sample C");
     }
 }

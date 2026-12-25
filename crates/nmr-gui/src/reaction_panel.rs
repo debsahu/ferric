@@ -236,18 +236,54 @@ fn format_display_ci95_lo(name: &str, unit: &str, ci95_lo: f64) -> f64 {
     }
 }
 
+/// Compute "nice" rounded numeric axis ticks using `1, 2, 5 × 10^k` step sizing.
+pub fn compute_nice_ticks(lo: f64, hi: f64, target_ticks: usize) -> Vec<f64> {
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return vec![0.0];
+    }
+    let span = hi - lo;
+    let rough = span / target_ticks.max(2) as f64;
+    let pow = 10.0_f64.powf(rough.log10().floor());
+    let frac = rough / pow;
+    let nice_frac = if frac <= 1.0 {
+        1.0
+    } else if frac <= 2.0 {
+        2.0
+    } else if frac <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    let step = (nice_frac * pow).max(1e-12);
+    let first = (lo / step).ceil() as i64;
+    let last = (hi / step).floor() as i64;
+    let mut ticks = Vec::new();
+    for k in first..=last {
+        let mut v = (k as f64) * step;
+        if v.abs() <= step * 1e-9 {
+            v = 0.0;
+        }
+        ticks.push(v);
+    }
+    if ticks.is_empty() {
+        ticks.push(lo);
+        ticks.push(hi);
+    }
+    ticks
+}
+
 fn format_axis_tick(val: f64) -> String {
     let av = val.abs();
     if av == 0.0 {
         "0".to_string()
     } else if !(1e-2..1e4).contains(&av) {
         format!("{val:.1e}")
-    } else if av < 10.0 {
+    } else if (val - val.round()).abs() <= 1e-6 * av.max(1.0) {
+        format!("{:.0}", val.round())
+    } else if av < 1.0 {
         format!("{val:.2}")
-    } else if av < 100.0 {
-        format!("{val:.1}")
     } else {
-        format!("{val:.0}")
+        format!("{val:.1}")
     }
 }
 
@@ -2443,15 +2479,19 @@ impl ReactionPanelState {
             egui::Color32::from_rgb(203, 213, 225),
         );
 
-        // Plot gridlines and numeric ticks (5 ticks on both axes)
-        for k in 0..=4 {
-            let frac = k as f32 / 4.0;
+        let y_ticks = compute_nice_ticks(0.0, y_max, 5);
+        let t_disp_min = t_min * t_scale;
+        let t_disp_max = t_max * t_scale;
+        let x_ticks = compute_nice_ticks(t_disp_min, t_disp_max, 5);
+
+        // Plot gridlines and "nice" rounded numeric ticks (1, 2, 5 × 10^k)
+        for &y_val in &y_ticks {
+            let frac = (y_val / y_max).clamp(0.0, 1.0) as f32;
             let y = plot.bottom() - frac * plot.height();
             painter.line_segment(
                 [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
                 grid_stroke,
             );
-            let y_val = y_max * (k as f64 / 4.0);
             painter.text(
                 egui::pos2(plot.left() - 6.0, y),
                 egui::Align2::RIGHT_CENTER,
@@ -2459,13 +2499,15 @@ impl ReactionPanelState {
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
-
+        }
+        for &t_val in &x_ticks {
+            let frac = ((t_val - t_disp_min) / (t_disp_max - t_disp_min).max(1e-12)).clamp(0.0, 1.0)
+                as f32;
             let x = plot.left() + frac * plot.width();
             painter.line_segment(
                 [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
                 grid_stroke,
             );
-            let t_val = (t_min + (t_max - t_min) * (k as f64 / 4.0)) * t_scale;
             painter.text(
                 egui::pos2(x, plot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,
@@ -2540,15 +2582,15 @@ impl ReactionPanelState {
             egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 116, 139)),
         );
 
-        // X-axis ticks and label on residual plot
-        for k in 0..=4 {
-            let frac = k as f32 / 4.0;
+        // X-axis ticks and label on residual plot (matching "nice" rounded time ticks)
+        for &t_val in &x_ticks {
+            let frac = ((t_val - t_disp_min) / (t_disp_max - t_disp_min).max(1e-12)).clamp(0.0, 1.0)
+                as f32;
             let x = rplot.left() + frac * rplot.width();
             rp.line_segment(
                 [egui::pos2(x, rplot.top()), egui::pos2(x, rplot.bottom())],
                 grid_stroke,
             );
-            let t_val = (t_min + (t_max - t_min) * (k as f64 / 4.0)) * t_scale;
             rp.text(
                 egui::pos2(x, rplot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,

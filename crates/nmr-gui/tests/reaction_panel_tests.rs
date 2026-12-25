@@ -623,3 +623,31 @@ fn test_i4_axes_legend_residual_header_tilted_waterfall_and_q_turn() {
         assert_eq!(t.concentration_unit, "a.u.");
     }
 }
+
+#[test]
+fn test_compute_nice_ticks_uses_1_2_5_steps() {
+    use nmr_gui::reaction_panel::compute_nice_ticks;
+
+    let check_nice_step = |ticks: &[f64]| {
+        assert!(ticks.len() >= 2, "expected >= 2 ticks, got {ticks:?}");
+        for w in ticks.windows(2) {
+            let step = w[1] - w[0];
+            assert!(step > 0.0, "ticks must strictly increase: {ticks:?}");
+            let pow = 10.0_f64.powf(step.log10().floor());
+            let mantissa = step / pow;
+            let ok = [1.0, 2.0, 5.0, 10.0]
+                .iter()
+                .any(|&m| (mantissa - m).abs() < 1e-6);
+            assert!(
+                ok,
+                "step {step} (mantissa {mantissa}) is not 1/2/5 × 10^k in {ticks:?}"
+            );
+        }
+    };
+
+    check_nice_step(&compute_nice_ticks(0.0, 1.1, 5));
+    check_nice_step(&compute_nice_ticks(0.0, 36.7, 5));
+    check_nice_step(&compute_nice_ticks(12.3, 47.9, 5));
+    check_nice_step(&compute_nice_ticks(0.0, 0.0083, 5));
+    assert_eq!(compute_nice_ticks(0.0, 0.0, 5), vec![0.0]);
+}

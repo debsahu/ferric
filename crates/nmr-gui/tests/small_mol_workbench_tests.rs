@@ -5468,3 +5468,77 @@ fn test_foreign_signal_owner_banner_text_on_13c_and_workbench() {
         "13C banner must not tell users to open Workbench to sync, got: {msg_13c}"
     );
 }
+
+#[test]
+fn r11_workbench_open_preserves_sample_c_refined_fits() {
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, WorkbenchCaptureOptions,
+    };
+    use nmr_gui::stack1d_panel::render_small_molecule_3zone_workbench;
+
+    let session = WorkbenchSessionState::default();
+    let mut octet = ChemDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Ibuprofen",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let ibu_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Sample C",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    let c_id = stack.active_trace_id().expect("Sample C id").to_string();
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert!(stack.refine_all_signals_with_qm() > 0);
+    let refined_before = stack.fitted_signals.clone();
+    assert!(refined_before.iter().any(|s| s.qm_refined));
+
+    // Switch to Ibuprofen (Process) and save `.ferric`.
+    stack.activate_trace_page(ibu_idx);
+    stack.small_mol_3zone_mode = false;
+    let project = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project in Process on Ibuprofen");
+    let bytes = save_project_bytes(&project).expect("save bytes");
+    let reloaded = load_project_bytes(&bytes).expect("reload bytes");
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = ChemDrawPanel::new();
+    apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("reopen project");
+
+    // Open 3-Zone Workbench passively while Ibuprofen is still active.
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let _ = run_ui_clean(&ctx, raw, |ui| {
+        render_small_molecule_3zone_workbench(ui, &mut stack2, &mut octet2);
+    });
+
+    assert_eq!(
+        stack2.fitted_signals_trace_id.as_deref(),
+        Some(c_id.as_str()),
+        "opening Workbench on Ibuprofen must keep Sample C as owner"
+    );
+    assert_eq!(stack2.fitted_signals.len(), refined_before.len());
+    assert!(
+        stack2.fitted_signals.iter().any(|s| s.qm_refined),
+        "opening Workbench on Ibuprofen must preserve Sample C's refined 1D fits"
+    );
+}

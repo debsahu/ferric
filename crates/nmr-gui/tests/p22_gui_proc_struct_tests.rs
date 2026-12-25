@@ -621,7 +621,7 @@ fn test_p1_1_maxent_user_data_tsv_and_honest_synthetic_demo_badge() {
         );
     }
 
-    // 3. Real user-supplied 3-column TSV (t1_idx, re, im) on t2_idx = 0
+    // 3. Reject 3-column 1D-slice TSV (t1_idx, re, im) in 2D MaxEnt NUS and clear stale result
     let mut tsv3 = String::from("t1_idx\tre\tim\n");
     for k1 in 0..8usize {
         let ph1 = 2.0 * PI * 0.25 * (k1 as f64);
@@ -633,18 +633,56 @@ fn test_p1_1_maxent_user_data_tsv_and_honest_synthetic_demo_badge() {
         ));
     }
     panel.maxent.user_data_tsv = tsv3;
+    let err3 = panel
+        .maxent
+        .run_sync()
+        .expect_err("3-column 1D-slice TSV must be rejected for 2D MaxEnt NUS");
+    assert!(
+        err3.contains("3-column") && err3.contains("4 cols") && err3.contains("6 cols"),
+        "unexpected 3-column rejection message: {err3}"
+    );
+    assert!(
+        panel.maxent.result.is_none(),
+        "stale MaxEnt result must be cleared on 3-column TSV rejection"
+    );
+
+    // 4. Duplicate (t1, t2) TSV rows emit a warning in status_message (last row wins)
+    let mut tsv_dup = String::from("t1_idx\tt2_idx\tre\tim\n");
+    for k2 in 0..4usize {
+        for k1 in 0..4usize {
+            let ph = 2.0 * PI * (0.25 * (k1 as f64) + 0.15 * (k2 as f64));
+            let env = (-0.08 * (k1 as f64 + k2 as f64)).exp();
+            tsv_dup.push_str(&format!(
+                "{k1}\t{k2}\t{:.6}\t{:.6}\n",
+                env * ph.cos(),
+                env * ph.sin()
+            ));
+        }
+    }
+    tsv_dup.push_str("1\t2\t0.500000\t-0.250000\n");
+    panel.maxent.user_data_tsv = tsv_dup;
+    let parsed_dup = panel
+        .maxent
+        .parse_user_data_tsv()
+        .expect("4-column TSV with duplicate row should parse with warning");
+    assert_eq!(parsed_dup.duplicate_count, 1);
+    assert_eq!(parsed_dup.warnings.len(), 1);
+    assert!(parsed_dup.warnings[0].contains("t1=1, t2=2"));
     panel
         .maxent
         .run_sync()
-        .expect("MaxEnt 2D reconstruction on 3-column user TSV");
-    assert_eq!(
-        panel.maxent.last_run_source,
-        Some(MaxEntDataSource::UserDataTsv)
+        .expect("MaxEnt 2D reconstruction on 4-column TSV with duplicate row");
+    assert!(
+        panel
+            .maxent
+            .status_message
+            .contains("WARNING: 1 duplicate TSV row"),
+        "expected duplicate warning in status_message, got: {}",
+        panel.maxent.status_message
     );
-    assert!(panel.maxent.result.is_some());
 
-    // 4. Malformed user TSV fails closed and clears stale result
-    panel.maxent.user_data_tsv = "t1_idx\tre\tim\n0\tNaN\t0.0\n".to_string();
+    // 5. Malformed user TSV fails closed and clears stale result
+    panel.maxent.user_data_tsv = "t1_idx\tt2_idx\tre\tim\n0\t0\tNaN\t0.0\n".to_string();
     assert!(panel.maxent.run_sync().is_err());
     assert!(
         panel.maxent.result.is_none(),

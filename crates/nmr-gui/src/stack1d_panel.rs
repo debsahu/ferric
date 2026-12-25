@@ -12998,9 +12998,15 @@ fn refine_disabled_reason(state: &Stack1dState) -> Option<String> {
         let owner_lbl = state
             .signal_owner_trace_label()
             .unwrap_or("another 1H trace");
-        Some(format!(
-            "Current signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
-        ))
+        if state.small_mol_3zone_mode {
+            Some(format!(
+                "Current signals belong to '{owner_lbl}' — switch to that page or click 2. Predict to sync this spectrum."
+            ))
+        } else {
+            Some(format!(
+                "Current signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
+            ))
+        }
     } else {
         None
     }
@@ -13978,8 +13984,8 @@ fn draw_2d_hsqc_mini_panel(
     for k in (h_first..=h_last).rev() {
         let h_val = clean_zero((k as f64) * h_step, 1e-6);
         let t = ((f2_hi - h_val) / h_span).clamp(0.0, 1.0);
-        let sx = plot.left() + (t as f32) * plot.width();
-        if sx < plot.left() + 4.0 || sx > plot.right() - 4.0 {
+        let sx = inner_plot.left() + (t as f32) * inner_plot.width();
+        if sx < inner_plot.left() + 1.0 || sx > inner_plot.right() - 1.0 {
             continue;
         }
         painter.line_segment(
@@ -14018,8 +14024,8 @@ fn draw_2d_hsqc_mini_panel(
     for k in c_first..=c_last {
         let c_val = clean_zero((k as f64) * c_step, 1e-6);
         let t = ((c_val - f1_lo) / c_span).clamp(0.0, 1.0);
-        let sy = plot.top() + (t as f32) * plot.height();
-        if sy < plot.top() + 3.0 || sy > plot.bottom() - 3.0 {
+        let sy = inner_plot.top() + (t as f32) * inner_plot.height();
+        if sy < inner_plot.top() + 1.0 || sy > inner_plot.bottom() - 1.0 {
             continue;
         }
         painter.line_segment(
@@ -14866,7 +14872,13 @@ pub fn render_small_molecule_3zone_workbench(
     ) {
         state.selected_inspector_tab = InspectorTab1d::Signals;
     }
-    state.sync_from_octet_workbench(octet, &[]);
+    // Preserve another 1H trace's QM-refined fitted_signals when opening Workbench passively on
+    // a non-owner 1H trace (R11 #1); explicit `2. Predict` still syncs the active trace on demand.
+    if !(state.active_trace_does_not_own_signals()
+        && state.fitted_signals.iter().any(|s| s.qm_refined))
+    {
+        state.sync_from_octet_workbench(octet, &[]);
+    }
     let wb_anchor = ui.available_rect_before_wrap();
     let paper_white = resolve_paper_white(state, ui.ctx());
     let now_s = ui.input(|i| i.time);
