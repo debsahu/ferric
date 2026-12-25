@@ -677,3 +677,56 @@ fn r3_s1_s2_s5_unresolved_text_warning_tag_spacing_and_chain_prefix() {
         "unresolved text assignment N.A9 must emit warning: {warnings:?}"
     );
 }
+
+#[test]
+fn r4_b2_multichain_prot_rejected_single_chain_preserved_and_comment_spacing() {
+    // B2: Two-chain .prot (`A1` + `B1`) must return a clear multi-chain error (never drop/merge)
+    let multi = "\
+   1   8.210   0.020   HN   A1
+   2 120.400   0.200   N    A1
+   3   7.500   0.020   HN   B1
+   4 110.000   0.200   N    B1
+";
+    let multi_prot = parse_prot_str(multi).expect("parse multi-chain .prot");
+    let err_ref = multi_prot.to_reference_with_warnings(None).unwrap_err();
+    assert!(
+        err_ref.contains("multi-chain") && err_ref.contains("A") && err_ref.contains("B"),
+        "expected clear multi-chain error, got: {err_ref}"
+    );
+    let err_nef = to_nef_document_with_warnings("mc", &multi_prot, &[], None).unwrap_err();
+    assert!(
+        err_nef.contains("multi-chain"),
+        "expected clear multi-chain NEF error, got: {err_nef}"
+    );
+
+    // Single-chain `A1` prefix survives .prot -> NEF -> .prot
+    let single = "   1   8.210   0.020   HN   A1\n   2 120.400   0.200   N    A1\n";
+    let single_prot = parse_prot_str(single).unwrap();
+    let (doc, _) = to_nef_document_with_warnings("sc", &single_prot, &[], None).unwrap();
+    let reparsed_doc = read_nef_str(&write_nef_str(&doc)).unwrap();
+    let (back_prot, _, _) = from_nef_document_with_warnings(&reparsed_doc).unwrap();
+    assert_eq!(back_prot.entries[0].chain_code.as_deref(), Some("A"));
+    assert!(format_prot(&back_prot).contains("A1"));
+
+    // S2: `# HSQC noise` keeps its space while `#VC 0.479` stays tight (no guessing!)
+    let pks = parse_peaks_str(
+        "\
+# Number of dimensions 2
+#INAME 1 H
+#INAME 2 N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.000e+05  0.000e+00 e   0   1   2  # HSQC noise
+                                                          1   2  #VC 0.479
+",
+    )
+    .unwrap();
+    let out = format_peaks(&pks);
+    assert!(
+        out.contains("# HSQC noise"),
+        "ordinary comment with space must keep space:\n{out}"
+    );
+    assert!(
+        out.contains("#VC 0.479"),
+        "tag comment without space must stay tight:\n{out}"
+    );
+}

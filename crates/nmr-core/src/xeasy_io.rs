@@ -168,6 +168,8 @@ pub struct ProtEntry {
     pub one_letter: Option<String>,
     /// Optional trailing inline comment (without leading `#`).
     pub comment: Option<String>,
+    /// Whether the original inline `#` comment had leading whitespace (`# text` vs `#MAP 403`).
+    pub comment_space: bool,
 }
 
 /// Parsed XEASY/CARA `.prot` chemical-shift list.
@@ -289,6 +291,7 @@ impl ProtList {
                 res_name: None,
                 one_letter: None,
                 comment: None,
+                comment_space: true,
             });
         }
 
@@ -311,6 +314,37 @@ impl ProtList {
             .map(|(r, _)| r)
     }
 
+    /// Return distinct chain codes present in this `.prot` list (defaulting unprefixed rows to
+    /// `"A"` when at least one row carries an explicit chain prefix).
+    pub fn distinct_chains(&self) -> Vec<String> {
+        let has_explicit = self.entries.iter().any(|e| e.chain_code.is_some());
+        let mut chains = BTreeSet::new();
+        for e in &self.entries {
+            if let Some(ch) = &e.chain_code {
+                let up = ch.trim().to_ascii_uppercase();
+                if !up.is_empty() {
+                    chains.insert(up);
+                }
+            } else if has_explicit {
+                chains.insert("A".to_string());
+            }
+        }
+        chains.into_iter().collect()
+    }
+
+    /// Ensure this `.prot` list contains at most one chain; return an explicit error on
+    /// multi-chain input rather than silently dropping or merging chains.
+    pub fn ensure_single_chain(&self) -> Result<Option<String>, String> {
+        let chains = self.distinct_chains();
+        if chains.len() > 1 {
+            return Err(format!(
+                "multi-chain .prot is not supported (found chains [{}]); split into one .prot per chain before importing",
+                chains.join(", ")
+            ));
+        }
+        Ok(chains.into_iter().next())
+    }
+
     /// Convert this `.prot` list to an [`nmrstar::Reference`](Reference) and return explicit
     /// warnings for any unresolved `"UNK"` residues or duplicate `(res_seq, atom)` shifts.
     ///
@@ -321,6 +355,7 @@ impl ProtList {
         &self,
         seq_override: Option<&BTreeMap<i32, String>>,
     ) -> Result<(Reference, Vec<String>), String> {
+        self.ensure_single_chain()?;
         let mut seq_map = self.embedded_sequence_map();
         for e in &self.entries {
             if let Some(rn) = &e.res_name {
@@ -421,6 +456,143 @@ impl ProtList {
     pub fn by_atom_id(&self) -> BTreeMap<u32, &ProtEntry> {
         self.entries.iter().map(|e| (e.atom_id, e)).collect()
     }
+
+    /// Carry over original `.prot` metadata (atom IDs, chain prefix, residue names, uncertainties,
+    /// comments, and matching unassigned `999.000` rows) onto a `ProtList` built from current
+    /// project shifts (`pred_ref` or `reference`), never replacing current shifts or sequence.
+    pub fn merge_metadata_from(&mut self, loaded: &ProtList) {
+        let mut by_key: BTreeMap<(i32, String), &ProtEntry> = BTreeMap::new();
+        for e in &loaded.entries {
+            by_key
+                .entry((e.res_seq, canonical_atom_name(&e.atom_name)))
+                .or_insert(e);
+        }
+        let mut used_ids: BTreeSet<u32> = BTreeSet::new();
+        let mut assigned_keys: BTreeSet<(i32, String)> = BTreeSet::new();
+        let mut res_set: BTreeSet<i32> = BTreeSet::new();
+        let mut matched_flags = vec![false; self.entries.len()];
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            let key = (e.res_seq, canonical_atom_name(&e.atom_name));
+            assigned_keys.insert(key.clone());
+            res_set.insert(e.res_seq);
+            if let Some(orig) = by_key.get(&key) {
+                if orig.atom_id >= 1 && !used_ids.contains(&orig.atom_id) {
+                    e.atom_id = orig.atom_id;
+                    used_ids.insert(orig.atom_id);
+                    matched_flags[i] = true;
+                }
+                if e.chain_code.is_none() {
+                    e.chain_code = orig.chain_code.clone();
+                }
+                if e.res_name.is_none() {
+                    e.res_name = orig.res_name.clone();
+                }
+                if e.one_letter.is_none() {
+                    e.one_letter = orig.one_letter.clone();
+                }
+                e.shift_err = orig.shift_err;
+                if e.comment.is_none() {
+                    e.comment = orig.comment.clone();
+                }
+            }
+        }
+        let mut next_id = self
+            .entries
+            .iter()
+            .map(|e| e.atom_id)
+            .chain(used_ids.iter().copied())
+            .max()
+            .unwrap_or(0)
+            + 1;
+        for (i, e) in self.entries.iter_mut().enumerate() {
+            if matched_flags[i] {
+                continue;
+            }
+            if e.atom_id == 0 || used_ids.contains(&e.atom_id) {
+                while used_ids.contains(&next_id) {
+                    next_id += 1;
+                }
+                e.atom_id = next_id;
+                next_id += 1;
+            }
+            used_ids.insert(e.atom_id);
+        }
+        // Carry over unassigned 999.000 rows belonging to residues in the current protein.
+        for orig in &loaded.entries {
+            if orig.shift_ppm.is_some() || !res_set.contains(&orig.res_seq) {
+                continue;
+            }
+            let key = (orig.res_seq, canonical_atom_name(&orig.atom_name));
+            if assigned_keys.contains(&key) {
+                continue;
+            }
+            let atom_id = if orig.atom_id >= 1 && !used_ids.contains(&orig.atom_id) {
+                orig.atom_id
+            } else {
+                while used_ids.contains(&next_id) {
+                    next_id += 1;
+                }
+                let id = next_id;
+                next_id += 1;
+                id
+            };
+            used_ids.insert(atom_id);
+            assigned_keys.insert(key);
+            let mut row = orig.clone();
+            row.atom_id = atom_id;
+            self.entries.push(row);
+        }
+        self.entries.sort_by_key(|e| (e.res_seq, e.atom_id));
+    }
+}
+
+/// Carry over original `.peaks` metadata (assignments, continuations, unused integer, integration
+/// method, spectrum code, volume uncertainty, trailing int, and inline comments) onto peak lists
+/// generated from the current `peaks` slice. Added peaks keep fresh rows; deleted peaks stay omitted.
+pub fn merge_peak_list_metadata(current: &mut [XeasyPeakList], loaded: &[XeasyPeakList]) {
+    let round_ppm = |v: f64| -> i64 { (v * 1000.0).round() as i64 };
+    type PeakKey = (String, i64, i64, Option<i64>, Option<i64>);
+    let mut by_key: BTreeMap<PeakKey, &XeasyPeak> = BTreeMap::new();
+    for list in loaded {
+        if let Ok(conv) = list.to_peaks(None) {
+            for (pk, orig) in conv.iter().zip(&list.peaks) {
+                let key = (
+                    normalize_experiment_name(&pk.exp),
+                    round_ppm(pk.h),
+                    round_ppm(pk.n),
+                    pk.c.map(round_ppm),
+                    pk.h2.map(round_ppm),
+                );
+                by_key.entry(key).or_insert(orig);
+            }
+        }
+    }
+    for list in current.iter_mut() {
+        let Ok(conv) = list.to_peaks(None) else {
+            continue;
+        };
+        for (pk, target) in conv.iter().zip(list.peaks.iter_mut()) {
+            let key = (
+                normalize_experiment_name(&pk.exp),
+                round_ppm(pk.h),
+                round_ppm(pk.n),
+                pk.c.map(round_ppm),
+                pk.h2.map(round_ppm),
+            );
+            if let Some(orig) = by_key.get(&key) {
+                target.assignments = orig.assignments.clone();
+                target.text_assignments = orig.text_assignments.clone();
+                target.alt_assignments = orig.alt_assignments.clone();
+                target.unused_int = orig.unused_int;
+                target.int_method = orig.int_method.clone();
+                target.spec_code = orig.spec_code.clone();
+                target.vol_err = orig.vol_err;
+                target.trailing_int = orig.trailing_int;
+                target.comment = orig.comment.clone();
+                target.comment_space = orig.comment_space;
+            }
+        }
+    }
 }
 
 /// Alternative (ambiguous) assignment tuple parsed from a continuation line following a peak row.
@@ -430,6 +602,8 @@ pub struct XeasyAltAssignment {
     pub assignments: Vec<Option<u32>>,
     /// Optional inline comment/tags on the continuation line (e.g. `VC 0 #QU 0.85 #SUP 0.90`).
     pub comment: Option<String>,
+    /// Whether the original inline `#` comment had leading whitespace (`# text` vs `#VC 0.479`).
+    pub comment_space: bool,
 }
 
 /// Single peak row in an XEASY/CARA 2D/3D/4D `.peaks` list.
@@ -458,6 +632,8 @@ pub struct XeasyPeak {
     pub alt_assignments: Vec<XeasyAltAssignment>,
     /// Optional trailing inline comment (without leading `#`).
     pub comment: Option<String>,
+    /// Whether the original inline `#` comment had leading whitespace (`# text` vs `#MAP 403`).
+    pub comment_space: bool,
 }
 
 /// Parsed XEASY/CARA 2D/3D/4D `.peaks` list.
@@ -553,6 +729,7 @@ impl XeasyPeakList {
                 trailing_int: None,
                 alt_assignments: Vec::new(),
                 comment,
+                comment_space: true,
             });
         }
 
@@ -1246,15 +1423,21 @@ fn parse_peak_comment_meta(comment: Option<&str>) -> PeakCommentMeta {
     meta
 }
 
-fn split_inline_comment(line: &str) -> (&str, Option<String>) {
+fn split_inline_comment_with_space(line: &str) -> (&str, Option<String>, bool) {
     match line.split_once('#') {
         Some((data, cmt)) => {
+            let has_space = cmt.chars().next().is_none_or(char::is_whitespace);
             let trimmed = cmt.trim();
             let opt = (!trimmed.is_empty()).then(|| trimmed.to_string());
-            (data, opt)
+            (data, opt, has_space)
         }
-        None => (line, None),
+        None => (line, None, true),
     }
+}
+
+fn split_inline_comment(line: &str) -> (&str, Option<String>) {
+    let (data, opt, _) = split_inline_comment_with_space(line);
+    (data, opt)
 }
 
 /// Generate unique deterministic filenames for one or more exported `.peaks` lists so
@@ -1364,7 +1547,7 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
             ));
         }
 
-        let (data_part, comment) = split_inline_comment(raw_line);
+        let (data_part, comment, comment_space) = split_inline_comment_with_space(raw_line);
         let cols: Vec<&str> = data_part.split_whitespace().collect();
         if !(5..=7).contains(&cols.len()) {
             return Err(format!(
@@ -1441,6 +1624,7 @@ pub fn parse_prot_str(text: &str) -> Result<ProtList, String> {
             res_name,
             one_letter,
             comment,
+            comment_space,
         });
     }
 
@@ -1493,8 +1677,7 @@ pub fn format_prot(prot: &ProtList) -> String {
         }
         if let Some(cmt) = &e.comment {
             if !cmt.is_empty() {
-                out.push_str("  # ");
-                out.push_str(cmt);
+                push_inline_comment(&mut out, cmt, e.comment_space);
             }
         }
         out.push('\n');
@@ -1648,7 +1831,7 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
             format!("line {line_no}: peak row encountered before '# Number of dimensions N' header")
         })?;
 
-        let (data_part, comment) = split_inline_comment(raw_line);
+        let (data_part, comment, comment_space) = split_inline_comment_with_space(raw_line);
         let cols: Vec<&str> = data_part.split_whitespace().collect();
 
         // Ambiguous-assignment continuation line: exactly `n` atom-ID tokens (+ optional `#VC/#QU/#SUP` comment).
@@ -1672,6 +1855,7 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
             last_peak.alt_assignments.push(XeasyAltAssignment {
                 assignments: alt,
                 comment,
+                comment_space,
             });
             continue;
         }
@@ -1796,6 +1980,7 @@ pub fn parse_peaks_str(text: &str) -> Result<XeasyPeakList, String> {
             trailing_int,
             alt_assignments: Vec::new(),
             comment,
+            comment_space,
         });
     }
 
@@ -1915,7 +2100,7 @@ pub fn format_peaks(list: &XeasyPeakList) -> String {
         }
         if let Some(cmt) = &pk.comment {
             if !cmt.is_empty() {
-                push_inline_comment(&mut out, cmt);
+                push_inline_comment(&mut out, cmt, pk.comment_space);
             }
         }
         out.push('\n');
@@ -1930,7 +2115,7 @@ pub fn format_peaks(list: &XeasyPeakList) -> String {
             }
             if let Some(cmt) = &alt.comment {
                 if !cmt.is_empty() {
-                    push_inline_comment(&mut out, cmt);
+                    push_inline_comment(&mut out, cmt, alt.comment_space);
                 }
             }
             out.push('\n');
@@ -2020,6 +2205,9 @@ pub fn to_nef_document_with_warnings(
     peak_lists: &[XeasyPeakList],
     exp_override: Option<&str>,
 ) -> Result<(NefDocument, Vec<String>), String> {
+    let single_chain = prot
+        .ensure_single_chain()?
+        .unwrap_or_else(|| "A".to_string());
     let (ref_data, mut warnings) = prot.to_reference_with_warnings(None)?;
     let atom_map = prot.by_atom_id();
     let seq_map: BTreeMap<i32, String> = ref_data
@@ -2030,7 +2218,7 @@ pub fn to_nef_document_with_warnings(
         .collect();
 
     let mut doc = NefDocument::new(project_name);
-    doc.molecular_system = NefMolecularSystem::from_reference(&ref_data, "A");
+    doc.molecular_system = NefMolecularSystem::from_reference(&ref_data, &single_chain);
 
     let mut nef_shifts = Vec::with_capacity(prot.assigned_count());
     let mut meta_rows = Vec::with_capacity(prot.entries.len());
@@ -2038,6 +2226,7 @@ pub fn to_nef_document_with_warnings(
         meta_rows.push(NefXeasyProtMetaRow {
             atom_id: e.atom_id,
             res_seq: e.res_seq,
+            chain_code: e.chain_code.clone(),
             atom_name: e.atom_name.clone(),
             shift_ppm: e.shift_ppm,
             shift_err: e.shift_err,
@@ -2055,7 +2244,7 @@ pub fn to_nef_document_with_warnings(
             .unwrap_or_else(|| "UNK".to_string());
         let (element, isotope_number) = infer_element_and_isotope(&atom);
         nef_shifts.push(NefAssignedShift {
-            chain_code: "A".to_string(),
+            chain_code: single_chain.clone(),
             sequence_code: Some(e.res_seq),
             residue_name: res_name,
             atom_name: atom,
@@ -2199,7 +2388,7 @@ pub fn to_nef_document_with_warnings(
             for d in 0..pl.ndim {
                 if let Some(Some(aid)) = pk.assignments.get(d) {
                     if let Some(entry) = atom_map.get(aid) {
-                        np.chain_codes[d] = Some("A".to_string());
+                        np.chain_codes[d] = Some(single_chain.clone());
                         np.sequence_codes[d] = Some(entry.res_seq);
                         np.residue_names[d] = Some(
                             seq_map
@@ -2258,7 +2447,7 @@ pub fn to_nef_document_with_warnings(
                 for (d, aid_opt) in alt.assignments.iter().enumerate().take(pl.ndim) {
                     if let Some(aid) = aid_opt {
                         if let Some(entry) = atom_map.get(aid) {
-                            alt_np.chain_codes[d] = Some("A".to_string());
+                            alt_np.chain_codes[d] = Some(single_chain.clone());
                             alt_np.sequence_codes[d] = Some(entry.res_seq);
                             alt_np.residue_names[d] = Some(
                                 seq_map
@@ -2336,10 +2525,11 @@ pub fn from_nef_document_with_warnings(
                 shift_err: r.shift_err,
                 atom_name: r.atom_name.clone(),
                 res_seq: r.res_seq,
-                chain_code: None,
+                chain_code: r.chain_code.clone(),
                 res_name: r.res_name.clone(),
                 one_letter: r.one_letter.clone(),
                 comment: r.comment.clone(),
+                comment_space: true,
             })
             .collect();
         ProtList {
@@ -2422,6 +2612,7 @@ pub fn from_nef_document_with_warnings(
                     res_name: Some(sh.residue_name.to_ascii_uppercase()),
                     one_letter: None,
                     comment,
+                    comment_space: true,
                 });
             }
         }
@@ -2552,6 +2743,7 @@ pub fn from_nef_document_with_warnings(
                         .push(XeasyAltAssignment {
                             assignments,
                             comment: np.details.clone(),
+                            comment_space: true,
                         });
                     continue;
                 }
@@ -2606,6 +2798,7 @@ pub fn from_nef_document_with_warnings(
                 trailing_int: None,
                 alt_assignments: Vec::new(),
                 comment,
+                comment_space: true,
             });
         }
 
@@ -2676,19 +2869,12 @@ fn parse_prot_res_seq(tok: &str) -> Result<(Option<String>, i32), String> {
     ))
 }
 
-/// Write an inline `#` comment preserving tag spacing verbatim (`#VC 0.479` stays `#VC 0.479`).
-fn push_inline_comment(out: &mut String, cmt: &str) {
-    let is_tag = cmt.split_whitespace().next().is_some_and(|first| {
-        first.len() >= 2
-            && first.len() <= 6
-            && first
-                .bytes()
-                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
-    });
-    if is_tag {
-        out.push_str("  #");
-    } else {
+/// Write an inline `#` comment preserving exact spacing after `#` (`# text` vs `#VC 0.479`).
+fn push_inline_comment(out: &mut String, cmt: &str, with_space: bool) {
+    if with_space {
         out.push_str("  # ");
+    } else {
+        out.push_str("  #");
     }
     out.push_str(cmt);
 }

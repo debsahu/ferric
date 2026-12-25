@@ -1017,6 +1017,8 @@ pub struct NefWorkbenchSaveframe {
 pub struct NefXeasyProtMetaRow {
     pub atom_id: u32,
     pub res_seq: i32,
+    #[serde(default)]
+    pub chain_code: Option<String>,
     pub atom_name: String,
     pub shift_ppm: Option<f64>,
     pub shift_err: f64,
@@ -2563,6 +2565,7 @@ fn parse_xeasy_prot_meta_saveframe(sf: &Saveframe) -> Result<NefXeasyProtMeta, S
                 .ok_or_else(|| "missing _ferric_xeasy_prot_atom.res_seq".to_string())?;
             let c_atom = col_idx(ltags, "atom_name")
                 .ok_or_else(|| "missing _ferric_xeasy_prot_atom.atom_name".to_string())?;
+            let c_chain = col_idx(ltags, "chain_code");
             let c_val = col_idx(ltags, "shift_ppm");
             let c_err = col_idx(ltags, "shift_err");
             let c_rname = col_idx(ltags, "res_name");
@@ -2578,6 +2581,10 @@ fn parse_xeasy_prot_meta_saveframe(sf: &Saveframe) -> Result<NefXeasyProtMeta, S
                     .parse::<i32>()
                     .map_err(|e| format!("invalid _ferric_xeasy_prot_atom.res_seq: {e}"))?;
                 let atom_name = decode_lossless_star_token(&r[c_atom])?;
+                let chain_code = c_chain
+                    .filter(|&c| r[c] != "." && r[c] != "?")
+                    .map(|c| decode_lossless_star_token(&r[c]))
+                    .transpose()?;
                 let shift_ppm = match c_val.and_then(|c| opt_str(&r[c])) {
                     Some(s) => Some(parse_strict_finite_f64(
                         &s,
@@ -2604,6 +2611,7 @@ fn parse_xeasy_prot_meta_saveframe(sf: &Saveframe) -> Result<NefXeasyProtMeta, S
                 rows.push(NefXeasyProtMetaRow {
                     atom_id,
                     res_seq,
+                    chain_code,
                     atom_name,
                     shift_ppm,
                     shift_err,
@@ -3650,6 +3658,7 @@ pub fn write_nef_str(doc: &NefDocument) -> String {
                 out.push_str("   loop_\n");
                 out.push_str("      _ferric_xeasy_prot_atom.atom_id\n");
                 out.push_str("      _ferric_xeasy_prot_atom.res_seq\n");
+                out.push_str("      _ferric_xeasy_prot_atom.chain_code\n");
                 out.push_str("      _ferric_xeasy_prot_atom.atom_name\n");
                 out.push_str("      _ferric_xeasy_prot_atom.shift_ppm\n");
                 out.push_str("      _ferric_xeasy_prot_atom.shift_err\n");
@@ -3676,10 +3685,16 @@ pub fn write_nef_str(doc: &NefDocument) -> String {
                         .as_deref()
                         .map(encode_lossless_star_token)
                         .unwrap_or_else(|| ".".to_string());
+                    let ch = row
+                        .chain_code
+                        .as_deref()
+                        .map(encode_lossless_star_token)
+                        .unwrap_or_else(|| ".".to_string());
                     out.push_str(&format!(
-                        "      {} {} {} {} {:.6} {} {} {}\n",
+                        "      {} {} {} {} {} {:.6} {} {} {}\n",
                         row.atom_id,
                         row.res_seq,
+                        ch,
                         encode_lossless_star_token(&row.atom_name),
                         sh,
                         row.shift_err,
