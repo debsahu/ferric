@@ -9495,7 +9495,33 @@ impl NmrWorkbenchApp {
         self.sequence = seq;
         self.seq_ids = ids;
         self.is_demo_sequence = false;
-        self.loaded_xeasy_prot = None;
+        // Keep loaded XEASY metadata when pasted sequence covers the same residue numbering
+        // (so pasted residue names fill UNK while preserving 999.000 rows, atom IDs, and peak
+        // assignments); otherwise clear both fields to prevent stale cross-protein references.
+        let matching_xeasy_numbering = self.loaded_xeasy_prot.as_ref().is_some_and(|prot| {
+            let id_set: std::collections::BTreeSet<i32> = self.seq_ids.iter().copied().collect();
+            !prot.entries.is_empty() && prot.entries.iter().all(|e| id_set.contains(&e.res_seq))
+        });
+        if matching_xeasy_numbering {
+            if let Some(ref mut r) = self.reference {
+                let name_map: BTreeMap<i32, String> = self
+                    .seq_ids
+                    .iter()
+                    .zip(self.sequence.iter())
+                    .map(|(&sid, aa)| (sid, aa.to_ascii_uppercase()))
+                    .collect();
+                for (i, sid) in r.seq_ids.iter().enumerate() {
+                    if let Some(new_name) = name_map.get(sid) {
+                        if let Some(slot) = r.sequence.get_mut(i) {
+                            *slot = new_name.clone();
+                        }
+                    }
+                }
+            }
+        } else {
+            self.loaded_xeasy_prot = None;
+            self.loaded_xeasy_peak_lists.clear();
+        }
         self.session.state.sequence = self.sequence.clone();
         self.session.state.seq_ids = self.seq_ids.clone();
         self.octet_app
@@ -11860,9 +11886,20 @@ impl NmrWorkbenchApp {
     }
 
     fn export_xeasy_action(&mut self, ctx: &egui::Context) {
-        // Always export the CURRENT project state (`pred_ref` if assigned, else `reference`;
-        // current `self.peaks`), carrying over original XEASY metadata only for matching rows (B1).
-        let Some(ref_data) = self.pred_ref.as_ref().or(self.reference.as_ref()) else {
+        // Always export the CURRENT project state (`pred_ref` if non-empty, else `reference`;
+        // current `self.peaks`), carrying over original XEASY metadata only for matching rows
+        // and remapping every peak atom ID against the final exported `.prot` (R4 B1).
+        let used_fallback_ref = self.pred_ref.as_ref().is_some_and(|p| p.shifts.is_empty())
+            && self
+                .reference
+                .as_ref()
+                .is_some_and(|r| !r.shifts.is_empty());
+        let ref_opt = if used_fallback_ref {
+            self.reference.as_ref()
+        } else {
+            self.pred_ref.as_ref().or(self.reference.as_ref())
+        };
+        let Some(ref_data) = ref_opt else {
             self.status_msg = "No chemical shifts available to export as XEASY/CARA .prot".into();
             return;
         };
@@ -11886,11 +11923,19 @@ impl NmrWorkbenchApp {
                 }
             }
         };
+        let mut dropped_assign_count = 0usize;
         if !self.loaded_xeasy_peak_lists.is_empty() && !peak_lists.is_empty() {
             nmr_core::xeasy_io::merge_peak_list_metadata(
                 &mut peak_lists,
                 &self.loaded_xeasy_peak_lists,
             );
+            if let Some(ref orig_prot) = self.loaded_xeasy_prot {
+                dropped_assign_count = nmr_core::xeasy_io::remap_peak_assignments_against_prot(
+                    &mut peak_lists,
+                    orig_prot,
+                    &prot,
+                );
+            }
         }
 
         #[cfg(not(target_arch = "wasm32"))]
@@ -11943,6 +11988,16 @@ impl NmrWorkbenchApp {
         } else {
             String::new()
         };
+        let fallback_note = if used_fallback_ref {
+            " (assignment produced 0 shifts; exported loaded reference shifts)"
+        } else {
+            ""
+        };
+        let dropped_note = if dropped_assign_count > 0 {
+            format!(" (dropped {dropped_assign_count} peak assignment(s) not in exported .prot)")
+        } else {
+            String::new()
+        };
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -11964,7 +12019,7 @@ impl NmrWorkbenchApp {
                 n_written_peaks += pl.peaks.len();
             }
             self.status_msg = format!(
-                "Exported XEASY/CARA {} ({} shifts) + {} peak list(s) ({n_written_peaks} peaks){sim_note}",
+                "Exported XEASY/CARA {} ({} shifts) + {} peak list(s) ({n_written_peaks} peaks){sim_note}{fallback_note}{dropped_note}",
                 prot_out.display(),
                 prot.assigned_count(),
                 peak_lists.len()
@@ -11980,7 +12035,7 @@ impl NmrWorkbenchApp {
             ctx.copy_text(preview);
             self.show_text_io_modal = true;
             self.status_msg = format!(
-                "Exported XEASY/CARA shifts.prot + {} peak list(s) in memory{sim_note} (copied to clipboard)",
+                "Exported XEASY/CARA shifts.prot + {} peak list(s) in memory{sim_note}{fallback_note}{dropped_note} (copied to clipboard)",
                 peak_files.len()
             );
         }
@@ -36036,7 +36091,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         let hn_entry = pred_prot
             .entries
             .iter()
-            .find(|e| e.res_seq == 1 && e.atom_name == "H")
+            .find(|e| e.res_seq == 1 && e.atom_name == "HN")
             .unwrap();
         assert!((hn_entry.shift_ppm.unwrap() - 8.333).abs() < 1e-3);
         assert_eq!(hn_entry.atom_id, 101, "matching atom_id carried over");
@@ -36094,5 +36149,200 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert_eq!(app3.sequence, vec!["SER".to_string(), "THR".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Shared R5 verifier: reads back exported `.prot` and `.peaks` and asserts every non-zero
+    /// atom number exists in `.prot`, matches the original `(res_seq, canonical_atom_name)`, and
+    /// has a chemical shift within tolerance of the peak coordinate.
+    fn assert_exported_xeasy_refs_valid(
+        prot_path: &std::path::Path,
+        peaks_path: &std::path::Path,
+        orig_prot: &nmr_core::xeasy_io::ProtList,
+    ) -> (
+        nmr_core::xeasy_io::ProtList,
+        nmr_core::xeasy_io::XeasyPeakList,
+    ) {
+        let canon = |a: &str| match a.trim().to_ascii_uppercase().as_str() {
+            "HN" => "H".to_string(),
+            "CO" => "C".to_string(),
+            other => other.to_string(),
+        };
+        let exp_prot = nmr_core::xeasy_io::read_prot(prot_path).expect("read exported .prot");
+        let exp_peaks =
+            nmr_core::xeasy_io::read_xeasy_peaks(peaks_path).expect("read exported .peaks");
+        let exp_by_id = exp_prot.by_atom_id();
+        let orig_keys: std::collections::BTreeSet<(i32, String)> = orig_prot
+            .entries
+            .iter()
+            .map(|e| (e.res_seq, canon(&e.atom_name)))
+            .collect();
+
+        let check_row = |aid_opt: Option<u32>, coord: f64, dim: usize, pk_id: u32| {
+            let Some(aid) = aid_opt else { return };
+            let entry = exp_by_id.get(&aid).unwrap_or_else(|| {
+                panic!(
+                    "peak {pk_id} dim {dim} references atom_id {aid} missing from exported .prot"
+                )
+            });
+            let key = (entry.res_seq, canon(&entry.atom_name));
+            assert!(
+                orig_keys.contains(&key),
+                "peak {pk_id} dim {dim} atom_id {aid} maps to unexpected {key:?}"
+            );
+            if let Some(sh) = entry.shift_ppm {
+                let tol = if key.1 == "H" || key.1.starts_with('H') {
+                    0.15
+                } else {
+                    1.0
+                };
+                assert!(
+                    (sh - coord).abs() <= tol,
+                    "peak {pk_id} dim {dim} atom_id {aid} ({key:?}) shift {sh} far from peak coord {coord}"
+                );
+            }
+        };
+
+        for pk in &exp_peaks.peaks {
+            for (d, &aid_opt) in pk.assignments.iter().enumerate() {
+                check_row(aid_opt, pk.coords[d], d + 1, pk.id);
+            }
+            for alt in &pk.alt_assignments {
+                for (d, &aid_opt) in alt.assignments.iter().enumerate() {
+                    check_row(aid_opt, pk.coords[d], d + 1, pk.id);
+                }
+            }
+        }
+        (exp_prot, exp_peaks)
+    }
+
+    #[test]
+    fn test_t36_1_r5_atom_id_integrity_all_five_scenarios_both_numberings() {
+        let ctx = eframe::egui::Context::default();
+        for base_id in [1u32, 101u32] {
+            let a1 = base_id;
+            let a2 = base_id + 1;
+            let a3 = base_id + 2;
+            let a4 = base_id + 3;
+            let a5 = base_id + 4;
+            let a6 = base_id + 5;
+            let a7 = base_id + 6;
+            let prot_txt = format!(
+                "\
+{a1:>4}   8.210   0.020   HN      1
+{a2:>4} 120.400   0.200   N       1
+{a3:>4}  52.100   0.150   CA      1
+{a4:>4} 999.000   0.000   CB      1
+{a5:>4}   8.450   0.020   HN      2
+{a6:>4} 109.200   0.200   N       2
+{a7:>4}  45.100   0.150   CA      2
+"
+            );
+            let peaks_txt = format!(
+                "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.234567e+06  5.000e+02 r   0 {a1} {a2}
+   2   8.450 109.200 1 U  9.800000e+05  2.000e+02 r   0 {a5} {a6}
+"
+            );
+            let orig_prot = nmr_core::xeasy_io::parse_prot_str(&prot_txt).unwrap();
+            let dir = std::env::temp_dir()
+                .join(format!("ferric_gui_r5_b{base_id}_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let prefix = dir.join("p").display().to_string();
+            let prot_out = dir.join("p.prot");
+            let peaks_out = dir.join("p_HSQC.peaks");
+
+            // Scenario 1: load both, export (also verifies S2: HN kept!)
+            let mut app1 = super::NmrWorkbenchApp {
+                export_prefix: prefix.clone(),
+                ..Default::default()
+            };
+            app1.load_builtin_demo_suite();
+            app1.load_text_in_memory(&prot_txt, "s1.prot");
+            app1.load_text_in_memory(&peaks_txt, "s1.peaks");
+            app1.export_xeasy_action(&ctx);
+            let (ep1, _) = assert_exported_xeasy_refs_valid(&prot_out, &peaks_out, &orig_prot);
+            assert!(
+                ep1.entries.iter().any(|e| e.atom_name == "HN"),
+                "S2: GUI export must preserve HN atom name"
+            );
+
+            // Scenario 2: load both, paste matching sequence, export -> names appear & 999.000 kept
+            app1.apply_parsed_sequence(
+                vec!["ALA".to_string(), "GLY".to_string()],
+                vec![1, 2],
+                "matched".to_string(),
+            );
+            app1.export_xeasy_action(&ctx);
+            let (ep2, _) = assert_exported_xeasy_refs_valid(&prot_out, &peaks_out, &orig_prot);
+            let ep2_raw = std::fs::read_to_string(&prot_out).unwrap();
+            assert!(
+                ep2_raw.contains("1:ALA") && ep2_raw.contains("2:GLY"),
+                "pasted residue names must appear: {ep2_raw}"
+            );
+            assert!(
+                ep2.entries.iter().any(|e| e.shift_ppm.is_none()),
+                "999.000 row must survive matching sequence paste"
+            );
+
+            // Scenario 3: load both, paste sequence with different numbering, export -> cleared
+            app1.apply_parsed_sequence(
+                vec!["LYS".to_string(), "TRP".to_string()],
+                vec![50, 51],
+                "mismatched".to_string(),
+            );
+            assert!(app1.loaded_xeasy_prot.is_none());
+            assert!(app1.loaded_xeasy_peak_lists.is_empty());
+            app1.export_xeasy_action(&ctx);
+            assert_exported_xeasy_refs_valid(&prot_out, &peaks_out, &orig_prot);
+
+            // Scenario 4: load both, Run Assignment with full pred_ref subset (omit res 2 H/N)
+            let mut app4 = super::NmrWorkbenchApp {
+                export_prefix: prefix.clone(),
+                ..Default::default()
+            };
+            app4.load_text_in_memory(&prot_txt, "s4.prot");
+            app4.load_text_in_memory(&peaks_txt, "s4.peaks");
+            let mut partial_pred = nmr_core::nmrstar::Reference::new(
+                vec!["ALA".to_string(), "GLY".to_string()],
+                vec![1, 2],
+            );
+            partial_pred.shifts.insert((0, "H".to_string()), 8.21);
+            partial_pred.shifts.insert((0, "N".to_string()), 120.4);
+            partial_pred.shifts.insert((0, "CA".to_string()), 52.1);
+            partial_pred.shifts.insert((1, "CA".to_string()), 45.1);
+            app4.pred_ref = Some(partial_pred);
+            app4.export_xeasy_action(&ctx);
+            let (_, epeaks4) = assert_exported_xeasy_refs_valid(&prot_out, &peaks_out, &orig_prot);
+            assert_eq!(epeaks4.peaks[1].assignments, vec![None, None]);
+            assert!(
+                app4.status_msg.contains("dropped"),
+                "expected dropped-assignment count in status: {}",
+                app4.status_msg
+            );
+
+            // Scenario 5: load both with HSQC only, Run Assignment (0 shifts) -> fallback to loaded ref
+            let mut app5 = super::NmrWorkbenchApp {
+                export_prefix: prefix.clone(),
+                ..Default::default()
+            };
+            app5.load_builtin_demo_suite();
+            app5.load_text_in_memory(&prot_txt, "s5.prot");
+            app5.load_text_in_memory(&peaks_txt, "s5.peaks");
+            app5.run_assignment();
+            app5.export_xeasy_action(&ctx);
+            let (ep5, _) = assert_exported_xeasy_refs_valid(&prot_out, &peaks_out, &orig_prot);
+            assert!(
+                ep5.assigned_count() >= 4,
+                "HSQC-only assignment with 0 shifts must fall back to loaded shifts, got {}",
+                ep5.assigned_count()
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

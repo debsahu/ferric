@@ -729,4 +729,18 @@ fn r4_b2_multichain_prot_rejected_single_chain_preserved_and_comment_spacing() {
         out.contains("#VC 0.479"),
         "tag comment without space must stay tight:\n{out}"
     );
+
+    // S1: `#VC 0.479` stays tight and `# HSQC noise` keeps space through .peaks -> NEF -> .peaks!
+    let (doc, _) = to_nef_document_with_warnings("s1_vc", &single_prot, &[pks], None).unwrap();
+    let reparsed_nef = read_nef_str(&write_nef_str(&doc)).unwrap();
+    let (_, back_lists, _) = from_nef_document_with_warnings(&reparsed_nef).unwrap();
+    let back_out = format_peaks(&back_lists[0]);
+    assert!(
+        back_out.contains("#VC 0.479"),
+        "#VC 0.479 must stay tight through NEF round-trip:\n{back_out}"
+    );
+    assert!(
+        back_out.contains("# HSQC noise"),
+        "# HSQC noise must keep space through NEF round-trip:\n{back_out}"
+    );
 }

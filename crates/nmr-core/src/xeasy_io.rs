@@ -481,6 +481,9 @@ impl ProtList {
                     used_ids.insert(orig.atom_id);
                     matched_flags[i] = true;
                 }
+                if e.atom_name != orig.atom_name {
+                    e.atom_name = orig.atom_name.clone();
+                }
                 if e.chain_code.is_none() {
                     e.chain_code = orig.chain_code.clone();
                 }
@@ -493,14 +496,19 @@ impl ProtList {
                 e.shift_err = orig.shift_err;
                 if e.comment.is_none() {
                     e.comment = orig.comment.clone();
+                    e.comment_space = orig.comment_space;
                 }
             }
         }
+        // Reserve every atom_id that appeared anywhere in `loaded` so newly added atoms can
+        // never steal the ID of an old dropped atom (R4 B1).
+        let reserved_orig_ids: BTreeSet<u32> = loaded.entries.iter().map(|e| e.atom_id).collect();
         let mut next_id = self
             .entries
             .iter()
             .map(|e| e.atom_id)
             .chain(used_ids.iter().copied())
+            .chain(reserved_orig_ids.iter().copied())
             .max()
             .unwrap_or(0)
             + 1;
@@ -508,8 +516,11 @@ impl ProtList {
             if matched_flags[i] {
                 continue;
             }
-            if e.atom_id == 0 || used_ids.contains(&e.atom_id) {
-                while used_ids.contains(&next_id) {
+            if e.atom_id == 0
+                || used_ids.contains(&e.atom_id)
+                || reserved_orig_ids.contains(&e.atom_id)
+            {
+                while used_ids.contains(&next_id) || reserved_orig_ids.contains(&next_id) {
                     next_id += 1;
                 }
                 e.atom_id = next_id;
@@ -728,8 +739,8 @@ impl XeasyPeakList {
                 text_assignments: vec![None; ndim],
                 trailing_int: None,
                 alt_assignments: Vec::new(),
+                comment_space: nef_comment_has_space(comment.as_deref()),
                 comment,
-                comment_space: true,
             });
         }
 
@@ -2742,8 +2753,8 @@ pub fn from_nef_document_with_warnings(
                         .alt_assignments
                         .push(XeasyAltAssignment {
                             assignments,
+                            comment_space: nef_comment_has_space(np.details.as_deref()),
                             comment: np.details.clone(),
-                            comment_space: true,
                         });
                     continue;
                 }
@@ -2797,8 +2808,8 @@ pub fn from_nef_document_with_warnings(
                 text_assignments: vec![None; ndim],
                 trailing_int: None,
                 alt_assignments: Vec::new(),
+                comment_space: nef_comment_has_space(comment.as_deref()),
                 comment,
-                comment_space: true,
             });
         }
 
@@ -2867,6 +2878,66 @@ fn parse_prot_res_seq(tok: &str) -> Result<(Option<String>, i32), String> {
     Err(format!(
         "expected integer or single-letter chain-prefixed residue number (e.g. '1' or 'A1'), got {tok:?}"
     ))
+}
+
+/// Single-source-of-truth atom-ID remapper for exported `.peaks` lists.
+///
+/// For every non-zero atom number in every peak row and continuation (`alt_assignments`) row:
+/// 1. Looks up `(res_seq, canonical_atom_name)` in `orig_prot`.
+/// 2. Finds that same `(res_seq, canonical_atom_name)` in `exported_prot` and writes its `atom_id`.
+/// 3. If absent from either list, clears the assignment to `None` (`0`) and increments the dropped count.
+pub fn remap_peak_assignments_against_prot(
+    lists: &mut [XeasyPeakList],
+    orig_prot: &ProtList,
+    exported_prot: &ProtList,
+) -> usize {
+    let orig_by_id: BTreeMap<u32, (i32, String)> = orig_prot
+        .entries
+        .iter()
+        .map(|e| (e.atom_id, (e.res_seq, canonical_atom_name(&e.atom_name))))
+        .collect();
+    let exp_by_key: BTreeMap<(i32, String), u32> = exported_prot
+        .entries
+        .iter()
+        .map(|e| ((e.res_seq, canonical_atom_name(&e.atom_name)), e.atom_id))
+        .collect();
+
+    let mut dropped = 0usize;
+    let remap_slot = |slot: &mut Option<u32>, dropped_cnt: &mut usize| {
+        if let Some(old_id) = *slot {
+            match orig_by_id.get(&old_id).and_then(|k| exp_by_key.get(k)) {
+                Some(&new_id) => *slot = Some(new_id),
+                None => {
+                    *slot = None;
+                    *dropped_cnt += 1;
+                }
+            }
+        }
+    };
+
+    for list in lists.iter_mut() {
+        for pk in &mut list.peaks {
+            for slot in &mut pk.assignments {
+                remap_slot(slot, &mut dropped);
+            }
+            for alt in &mut pk.alt_assignments {
+                for slot in &mut alt.assignments {
+                    remap_slot(slot, &mut dropped);
+                }
+            }
+        }
+    }
+    dropped
+}
+
+fn nef_comment_has_space(comment: Option<&str>) -> bool {
+    let Some(cmt) = comment else {
+        return true;
+    };
+    let Some(first) = cmt.split_whitespace().next() else {
+        return true;
+    };
+    !matches!(first, "VC" | "QU" | "SUP" | "MAP" | "ERR" | "NOE")
 }
 
 /// Write an inline `#` comment preserving exact spacing after `#` (`# text` vs `#VC 0.479`).
