@@ -4,6 +4,29 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.22.1]: 2026-12-25
+
+### Embedded `NMRexp` `19F` / `31P` / `11B` / `29Si` GNN Ensembles & Fail-Closed Guard Hardening
+
+- **Embedded 4-Member int8 `FNMRGN01` V2 Heteronucleus GNN Ensembles (`nmr-core::chem_analyt::heteronuclei_nmrexp`, `crates/nmr-core/data/nmr_gnn_{19f,31p,11b,29si}_v1.bin`):**
+  - Ships four trained 4-member heteroscedastic GINE ensembles derived from **`NMRexp`** (Wang & Zhu 2025, Zenodo `10.5281/zenodo.17296666`, **`CC-BY-4.0`**) totaling **`4,304,086` bytes (`4.10 MiB`)**, strictly firewalled by `InChIKey-14` (`0` overlap across train/val/test/holdouts) and verified for bit-exact PyTorch↔Rust parity (`max |Δ| < 1e-4 ppm`).
+  - **Accuracy (scaffold `val`, single-env; early stopping + `sigma_scale` calibrated on `val`):** `29Si` MAE `9.07 → 2.18 ppm` (`med 0.65`), `11B` `6.29 → 0.98 ppm` (`med 0.33`), `31P` `14.14 → 2.38 ppm` (`med 0.62`, with `PF6-` guard), `19F` `9.75 → 2.42 ppm` (`2.62 ppm` on 3,000-row reviewer sample; true `BF4-` `0.70`, `R-BF3-` `1.81`, `R2BF2-` `6.13`).
+  - **Human-checked `*_50` sets (`test_single`, same `NMRexp` corpus, `151/192` shared scaffolds, `0` `InChIKey-14` overlap):** `29Si` `9.43 → 1.07 ppm` (`med 0.56`), `11B` `5.94 → 0.73 ppm` (`med 0.33`), `31P` `16.75 → 0.85 ppm` (`med 0.37`), `19F` `16.79 → 10.60 ppm` (`4.11 ppm` excluding single sign-flip row `-115.22 vs +115.95`; remaining large outliers `53.8`, `44.9`, `21.8 ppm`; `med 0.42`).
+  - **Multi-environment disclosure (`2,927` held-out multi-env molecules, uncalibrated):** `29Si` `7.70 ppm` (`39/60/70%` 1/2/3σ), `11B` `3.06 ppm` (`42/69/78%`), `31P` `4.47 ppm` (`35/61/78%`), `19F` `7.14 ppm` (`54/75/85%`).
+- **Fail-Closed External Bundles, Inorganic Guard & Calibration-Scope Honesty (`nmr_gnn.rs`, `heteronuclei_cmd.rs`, `mcp.rs`, `elucidation_panel.rs`, `chem_canvas.rs`):**
+  - Added optional `target_nucleus`, `license`, `holdout_firewall_verified`, `calibrated`, and `calibration_scope` fields to `GnnBundleMetadata` (100% backwards-compatible with `nmr_gnn_v2.bin`). External `FNMRGN01` V2 bundles must declare matching `target_nucleus` and `CC-BY-4.0` license metadata; legacy `NMREXP-V1` JSON linear calibration applies strictly on top of `literature-rule-v1`.
+  - Extracted shared `apply_gnn_overlay` helper so both embedded and external `FNMRGN01` V2 paths keep exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `CFCl3`, `PH3`) on `literature-rule-v1` (`BF4-` stays on GNN, avoiding mis-pinning `R-BF3-`/BODIPY; tightened `BF4-`/`R-BF3-`/`R2BF2-` and `PH3` rule checks).
+  - Added `--predictor gnn|rule` (CLI) and `predictor` (MCP), fail-closed `--solvent` validation (including `MeCN`, `acetonitrile-d3`, and `pyridine-d5` aliases) with static accepted-solvent MCP error text (zero untrusted echo), and GUI solvent selectors in Elucidation Studio Tab 2 and 2D Canvas.
+  - Restricted `uncertainty_calibrated: true` via `assess_hetero_calibration` strictly to single-environment GNN outputs (multi-env, rule/inorganic fallback, and empty-target molecules report `false`; out-of-domain chemistries such as `CH3F`, Selectfluor `N-F`, and `DAST` `S-F` are **not** auto-detected and are explicitly disclosed).
+  - Stored calibration flag and note with computed predictions in Elucidation Studio and 2D Canvas (`active_scene`), fixed stick-plot sub-ppm ticks, renamed `HETERO_GNN_NOTE`, raised Tab 1 MI recommendation threshold (`1e-12 → 5e-4`), added `scripts/train_nmrexp_hetero_gnn.py`, and updated Manual Ch 6 & Ch 14, `THIRD_PARTY.md`, and `REFERENCES.md`.
+- **Review & Verified Pre-Release Gates:**
+  - `v0221_hetero_gnn` R3 (`730da3b`): **`commit=GO, release=GO`**.
+  - Release `--workspace`: `164 suites, 1,789 passed, 0 failed, 9 ignored`; `fmt`, workspace & `wasm32` `clippy -D warnings`, `build_docs_manual.py --check`, `check_docs_cli_flags.py --check`, `Cargo.lock` internal crates only, and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2% (243/346)`, `HC_prec=95.8% (181/189)`, `hc_rec=52.3%`, `8.336 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed: `standard=53.33%`, `evo-graph=55.43%`, `rec=38.04%`, `HC_prec=100.00%`.
+
+---
+
 ## [0.22.0]: 2026-12-24
 
 ### Phase 35: 3D Conformer-Aware Shifts, Closed-Loop CASE Elucidation, Exotic-Nucleus 2D Sketching & `NMRexp` Foundations (`T35.1` - `T35.5`, `Spec 29`)
