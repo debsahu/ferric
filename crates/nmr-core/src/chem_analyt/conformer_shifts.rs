@@ -1738,8 +1738,8 @@ pub fn predict_conformer_ensemble_shifts(
             var += w * diff * diff;
         }
         let std_dev = var.max(0.0).sqrt();
-        let base_sigma = config.base_sigma_overrides_ppm.as_deref().map_or_else(
-            || match nucleus {
+        let base_sigma = config.base_sigma_overrides_ppm.as_deref().map_or(
+            match nucleus {
                 Some(NmrNucleus::H1) => config.base_sigma_h1_ppm,
                 Some(NmrNucleus::C13) => config.base_sigma_c13_ppm,
                 None => config.base_sigma_other_ppm,
