@@ -249,10 +249,12 @@ def test_pick_peaks_2d_neural_respects_snr_and_amide_window():
 
 
 def test_validation_and_pathlike_support(tmp_path: Path):
-    # S1: axes rounded to 4 decimals pass the 5%-step tolerance
+    # S1 / M1: axes rounded to 4 decimals and 1,024-pt 3-decimal axes both pass
     rounded_h = np.round(np.linspace(11.0, 6.0, 86), 4)
     rounded_n = np.round(np.linspace(132.0, 108.0, 64), 4)
     ferric_nmr.pick_peaks_2d(np.zeros((64, 86), dtype=np.float32), rounded_h, rounded_n)
+    rounded_1k_h = np.round(np.linspace(11.0, 6.0, 1024), 3)
+    ferric_nmr.pick_peaks_2d(np.zeros((64, 1024), dtype=np.float32), rounded_1k_h, rounded_n)
 
     # S2: complex arrays are rejected explicitly (no silent real-part truncation)
     with pytest.raises(ValueError):
@@ -372,9 +374,76 @@ def test_validation_and_pathlike_support(tmp_path: Path):
             "ALA", [{"exp": "HSQC", "h": 8.2, "n": 120.0}], seeds=0
         )
 
-    # M2: 15N-HSQC and TROSY aliases accepted
+    # M2 (STAR-reserved/quote/comment names) and M3 (duplicate (res_index, atom))
+    for bad_res in ("#ALA", "'ALA", '"ALA', ";ALA", "loop_", "stop_", "save_", "data_", "global_"):
+        with pytest.raises(ValueError):
+            ferric_nmr.write_nmrstar(
+                tmp_path / "reserved_res.str",
+                {"sequence": [bad_res], "seq_ids": [1], "shifts": []},
+            )
+    for bad_atom in ("#CA", "'CA", '"CA', ";CA", "loop_", "stop_"):
+        with pytest.raises(ValueError):
+            ferric_nmr.write_nmrstar(
+                tmp_path / "reserved_atom.str",
+                {
+                    "sequence": ["ALA"],
+                    "seq_ids": [1],
+                    "shifts": [{"res_index": 0, "atom": bad_atom, "shift_ppm": 52.5}],
+                },
+            )
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(
+            tmp_path / "dup_shift.str",
+            {
+                "sequence": ["ALA"],
+                "seq_ids": [1],
+                "shifts": [
+                    {"res_index": 0, "atom": "CA", "shift_ppm": 52.5},
+                    {"res_index": 0, "atom": "CA", "shift_ppm": 53.0},
+                ],
+            },
+        )
+
+    # M4: unknown peak dict key (e.g. 'intensity' instead of 'sign') raises ValueError
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone(
+            "ALA",
+            [{"exp": "HSQC", "h": 8.2, "n": 120.0, "intensity": 100.0}],
+            seeds=1,
+        )
+
+    # S1: passing HSQC + 15N-HSQC + TROSY selects ONLY ONE winning root list (no doubling!)
+    hsqc_only = [
+        {"exp": "HSQC", "h": 8.25, "n": 124.2, "height": 100.0},
+        {"exp": "HNCA", "h": 8.25, "n": 124.2, "c": 52.5, "height": 80.0},
+        {"exp": "HSQC", "h": 8.18, "n": 122.4, "height": 100.0},
+        {"exp": "HNCA", "h": 8.18, "n": 122.4, "c": 55.1, "height": 80.0},
+        {"exp": "HNCA", "h": 8.18, "n": 122.4, "c": 52.5, "height": 40.0},
+        {"exp": "HSQC", "h": 8.33, "n": 109.7, "height": 100.0},
+        {"exp": "HNCA", "h": 8.33, "n": 109.7, "c": 45.1, "height": 80.0},
+    ]
+    mixed_roots = hsqc_only + [
+        {"exp": "15N-HSQC", "h": 8.25, "n": 124.2, "height": 100.0},
+        {"exp": "15N-HSQC", "h": 8.18, "n": 122.4, "height": 100.0},
+        {"exp": "15N-HSQC", "h": 8.33, "n": 109.7, "height": 100.0},
+        {"exp": "TROSY", "h": 8.30, "n": 124.8, "height": 100.0},
+    ]
+    res_single = ferric_nmr.assign_backbone("ALAG", hsqc_only, solver="evo-graph", seeds=1)
+    res_mixed = ferric_nmr.assign_backbone("ALAG", mixed_roots, solver="evo-graph", seeds=1)
+    assert len(res_single["assignments"]) == 3
+    assert len(res_mixed["assignments"]) == 3
+    assert res_mixed["position"] == res_single["position"]
+    assert res_mixed["confidence"] == res_single["confidence"]
+
+    res_std_single = ferric_nmr.assign_backbone("ALAG", hsqc_only, solver="standard", seeds=1)
+    res_std_mixed = ferric_nmr.assign_backbone("ALAG", mixed_roots, solver="standard", seeds=1)
+    assert len(res_std_mixed["assignments"]) == 3
+    assert res_std_mixed["position"] == res_std_single["position"]
+    assert res_std_mixed["confidence"] == res_std_single["confidence"]
+
+    # Alias-only root list still works and chooses the highest-priority label (15N-HSQC over TROSY)
     res_alias = ferric_nmr.assign_backbone(
-        "ALA",
+        "ALAG",
         [
             {"exp": "15N-HSQC", "h": 8.25, "n": 124.2},
             {"exp": "TROSY", "h": 8.18, "n": 122.4},
@@ -382,7 +451,8 @@ def test_validation_and_pathlike_support(tmp_path: Path):
         solver="evo-graph",
         seeds=1,
     )
-    assert len(res_alias["assignments"]) >= 1
+    assert len(res_alias["assignments"]) == 1
+    assert abs(res_alias["assignments"][0]["h"] - 8.25) < 1e-6
 
     # M3: both standard and evo-graph reject HNCA-only inputs missing HSQC roots
     for slv in ("evo-graph", "standard"):

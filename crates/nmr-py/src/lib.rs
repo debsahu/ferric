@@ -243,7 +243,7 @@ fn build_axis_from_coords(label: &str, coords: &[f64], obs_mhz: f64) -> PyResult
             "axis '{label}' must have a non-zero span"
         )));
     }
-    let tol = 0.05 * step.abs();
+    let tol = (0.05 * step.abs()).max(0.001);
     for (i, &val) in coords.iter().enumerate() {
         if i > 0 && (val - coords[i - 1]) * step <= 0.0 {
             return Err(PyValueError::new_err(format!(
@@ -357,12 +357,18 @@ fn peak_to_pydict(py: Python<'_>, p: &Peak) -> PyResult<PyObject> {
     Ok(d.into_any().unbind())
 }
 
+fn root_label_priority(exp: &str) -> Option<u8> {
+    match exp {
+        "HSQC" => Some(0),
+        "15NHSQC" | "N15HSQC" => Some(1),
+        "TROSY" | "15NTROSY" | "N15TROSY" | "HSQCTROSY" => Some(2),
+        _ => None,
+    }
+}
+
 fn normalize_and_validate_experiment(raw: &str) -> PyResult<String> {
     let norm = raw.trim().to_ascii_uppercase().replace(['(', ')', '-'], "");
     let exp = match norm.as_str() {
-        "15NHSQC" | "N15HSQC" | "TROSY" | "15NTROSY" | "N15TROSY" | "HSQCTROSY" => {
-            "HSQC".to_string()
-        }
         "HN_CA_HA" | "HNCA_HA" => "HNCAHA".to_string(),
         "HBHACONNH" | "HBHACOCANH" | "HBHA_CO_NH" | "HBHA_CONH" => "HBHACONH".to_string(),
         "AROMC13HSQC" => "AROM_C13HSQC".to_string(),
@@ -374,13 +380,63 @@ fn normalize_and_validate_experiment(raw: &str) -> PyResult<String> {
         "HBCBGCDHD" => "HBCBCGCDHD".to_string(),
         _ => norm,
     };
-    if !peaks::is_known_experiment(&exp) {
+    if root_label_priority(&exp).is_none() && !peaks::is_known_experiment(&exp) {
         return Err(PyValueError::new_err(format!(
-            "unknown experiment '{raw}'; expected one of {:?}",
+            "unknown experiment '{raw}'; expected one of {:?} (or 15N-HSQC/TROSY root alias)",
             peaks::ALL_EXPERIMENT_NAMES
         )));
     }
     Ok(exp)
+}
+
+fn select_single_hsqc_root_list(mut all_peaks: Vec<Peak>) -> PyResult<Vec<Peak>> {
+    let mut best: Option<(u8, String)> = None;
+    for p in &all_peaks {
+        if let Some(prio) = root_label_priority(&p.exp) {
+            if best.as_ref().is_none_or(|(bp, _)| prio < *bp) {
+                best = Some((prio, p.exp.clone()));
+            }
+        }
+    }
+    let Some((_, winner)) = best else {
+        return Err(PyValueError::new_err("an HSQC peak list is required"));
+    };
+    all_peaks.retain_mut(|p| {
+        if root_label_priority(&p.exp).is_some() {
+            if p.exp == winner {
+                p.exp = "HSQC".to_string();
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        }
+    });
+    Ok(all_peaks)
+}
+
+fn validate_star_token(token: &str, label: &str) -> PyResult<()> {
+    if token.is_empty() || token.chars().any(char::is_whitespace) {
+        return Err(PyValueError::new_err(format!(
+            "{label} must be non-empty and contain no whitespace, got {token:?}"
+        )));
+    }
+    if token.starts_with(['#', '\'', '"', ';']) {
+        return Err(PyValueError::new_err(format!(
+            "{label} must not start with STAR quote or comment character, got {token:?}"
+        )));
+    }
+    let low = token.to_ascii_lowercase();
+    if matches!(
+        low.as_str(),
+        "loop_" | "stop_" | "save_" | "data_" | "global_"
+    ) {
+        return Err(PyValueError::new_err(format!(
+            "{label} must not be a reserved NMR-STAR keyword, got {token:?}"
+        )));
+    }
+    Ok(())
 }
 
 fn require_finite(val: f64, label: &str) -> PyResult<f64> {
@@ -392,10 +448,29 @@ fn require_finite(val: f64, label: &str) -> PyResult<f64> {
     Ok(val)
 }
 
+const ALLOWED_PEAK_KEYS: &[&str] = &["exp", "h", "n", "c", "h2", "sign", "height", "volume"];
+
 fn pydict_to_peak(obj: &Bound<'_, PyAny>) -> PyResult<Peak> {
     let d = obj
         .downcast::<PyDict>()
         .map_err(|_| PyTypeError::new_err("each peak must be a dict"))?;
+    let mut unknown = Vec::new();
+    for k_obj in d.keys().iter() {
+        let k: String = k_obj
+            .extract()
+            .map_err(|_| PyTypeError::new_err("peak dict keys must be strings"))?;
+        if !ALLOWED_PEAK_KEYS.contains(&k.as_str()) {
+            unknown.push(k);
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        return Err(PyValueError::new_err(format!(
+            "unknown peak dict key(s): {}; allowed keys are {:?}",
+            unknown.join(", "),
+            ALLOWED_PEAK_KEYS
+        )));
+    }
     let raw_exp: String = d
         .get_item("exp")?
         .ok_or_else(|| PyValueError::new_err("peak dict missing required key 'exp'"))?
@@ -843,9 +918,7 @@ fn assign_backbone(
     if parsed_peaks.is_empty() {
         return Err(PyValueError::new_err("peaks list must not be empty"));
     }
-    if !parsed_peaks.iter().any(|p| p.exp == "HSQC") {
-        return Err(PyValueError::new_err("an HSQC peak list is required"));
-    }
+    let parsed_peaks = select_single_hsqc_root_list(parsed_peaks)?;
     if seeds == 0 {
         return Err(PyValueError::new_err("seeds must be >= 1"));
     }
@@ -1185,11 +1258,7 @@ fn write_nmrstar(
         ));
     }
     for (idx, res) in seq.iter().enumerate() {
-        if res.is_empty() || res.chars().any(char::is_whitespace) {
-            return Err(PyValueError::new_err(format!(
-                "residue name at index {idx} must be non-empty and contain no whitespace, got {res:?}"
-            )));
-        }
+        validate_star_token(res, &format!("residue name at index {idx}"))?;
     }
     let mut seen_ids = HashSet::with_capacity(seq_ids.len());
     for &sid in &seq_ids {
@@ -1223,18 +1292,20 @@ fn write_nmrstar(
                 .get_item("atom")?
                 .ok_or_else(|| PyValueError::new_err("shift dict missing 'atom'"))?
                 .extract()?;
-            if atom.is_empty() || atom.chars().any(char::is_whitespace) {
-                return Err(PyValueError::new_err(format!(
-                    "shift 'atom' must be non-empty and contain no whitespace, got {atom:?}"
-                )));
-            }
+            validate_star_token(&atom, "shift 'atom'")?;
             let val = require_finite(
                 row.get_item("shift_ppm")?
                     .ok_or_else(|| PyValueError::new_err("shift dict missing 'shift_ppm'"))?
                     .extract()?,
                 "shift_ppm",
             )?;
-            reference.shifts.insert((res_index, atom.clone()), val);
+            let key = (res_index, atom.clone());
+            if reference.shifts.contains_key(&key) {
+                return Err(PyValueError::new_err(format!(
+                    "duplicate shift entry for res_index={res_index}, atom={atom:?}"
+                )));
+            }
+            reference.shifts.insert(key, val);
             if let Some(amb_obj) = row.get_item("ambiguity_code")? {
                 if !amb_obj.is_none() {
                     let amb: u8 = amb_obj.extract()?;
