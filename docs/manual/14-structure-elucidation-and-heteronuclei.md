@@ -239,7 +239,7 @@ Phase 35 adds **3 new read-only sandboxed MCP tools** to `nmr-core::mcp`, bringi
 | Tool Name | Surface | Mode | Description |
 | :--- | :---: | :---: | :--- |
 | `elucidate_structure_loop` | `stdio` | `ReadOnly` | Run closed-loop `validate -> simulate -> score -> suggest-2D-experiment` CASE elucidation with pentavalent nitro normalization, rejected-candidate reporting, and Shannon mutual-information 2D recommendations |
-| `predict_heteronucleus_shifts` | `stdio` | `ReadOnly` | Predict `19F`, `31P`, `11B`, or `29Si` chemical shifts, uncalibrated `literature-estimate ±σ`, and characteristic *J*-couplings (inline rule-based predictions only; optional fail-closed SHA-256-verified `NMREXP-V1` bundle loading is CLI-only via `ferric heteronuclei`) |
+| `predict_heteronucleus_shifts` | `stdio` | `ReadOnly` | Predict `19F`, `31P`, `11B`, or `29Si` chemical shifts, characteristic *J*-couplings, and Student-t5 calibrated `±σ` uncertainties via embedded `NMRexp` GNN v1 ensembles (with optional `solvent` and honest `literature-rule-v1` fallback; external bundle loading is CLI-only via `ferric heteronuclei`) |
 | `conformer_dp4_score` | `stdio` | `ReadOnly` | Compute Boltzmann-averaged 3D conformer shifts (ring currents with self-bonded H exclusion, McConnell anisotropy, smooth $C^1$ Grant–Cheney taper) and `DP4` / `DP4+` stereoisomer posterior probabilities |
 
 See [Chapter 6: MCP Integration, CLI & Keyboard Reference](06-mcp-and-cli-reference.md) for full `stdio` and loopback HTTP bridge configuration.

@@ -36,8 +36,8 @@ const BOND_SNAP_DEG: f64 = 30.0;
 const ARROW_SNAP_DEG: f64 = 15.0;
 const DEFAULT_PIXELS_PER_BOND: f32 = 38.0;
 
-/// Honest provenance disclosure rendered with rule-based heteronuclear shift predictions.
-pub const HETERO_UNCALIBRATED_NOTE: &str = "literature-estimate ±σ (uncalibrated pre-training)";
+/// Provenance disclosure rendered with heteronuclear shift predictions (retains constant name for callers).
+pub const HETERO_UNCALIBRATED_NOTE: &str = "Student-t5 calibrated ±σ (NMRexp GNN v1)";
 
 /// Exotic NMR nuclei exposed in the 1-click `"Nuc"` tool rail.
 pub const EXOTIC_NUCLEUS_STAMPS: &[&str] = &["F", "P", "B", "Si"];
@@ -3863,8 +3863,17 @@ impl ChemDrawPanel {
         }
         let max_lines = 4usize;
         let mut lines = Vec::with_capacity(max_lines + 2);
+        let all_gnn = self
+            .cached_hetero_shifts
+            .iter()
+            .all(|p| p.source == nmr_core::chem_analyt::heteronuclei_nmrexp::NMREXP_GNN_SOURCE_TAG);
+        let note = if all_gnn {
+            HETERO_UNCALIBRATED_NOTE
+        } else {
+            "literature-estimate ±σ (rule fallback)"
+        };
         lines.push(format!(
-            "Heteronuclear Shifts ({}) — {HETERO_UNCALIBRATED_NOTE}",
+            "Heteronuclear Shifts ({}) — {note}",
             self.cached_hetero_shifts.len()
         ));
         for pred in self.cached_hetero_shifts.iter().take(max_lines) {

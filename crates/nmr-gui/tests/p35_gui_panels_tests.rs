@@ -399,8 +399,8 @@ fn elucidation_tab2_heteronuclei_presets_stick_plot_nmrexp_and_stale_clear() {
         );
         let texts = collect_texts(&out.shapes);
         assert!(texts.iter().any(|t| t.contains(HETERO_UNCALIBRATED_NOTE)));
-        assert!(texts.iter().any(|t| t.contains("0 bytes bundled")));
-        assert!(texts.iter().any(|t| t.contains("fail-closed")));
+        assert!(texts.iter().any(|t| t.contains("Embedded NMRexp GNN v1")));
+        assert!(texts.iter().any(|t| t.contains("SHA-256 verified")));
     }
 
     // Invalid SMILES clears stale predictions and shows banner.

@@ -25,9 +25,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::sync::OnceLock;
 
 use serde::{Deserialize, Serialize};
 
+use crate::chem_analyt::nmr_gnn::{try_extract_nmr_graph_features_t25_1, NmrGnnBundle};
 use crate::chem_analyt::nmr_predict::{NmrNucleus, NmrSignal};
 use crate::chem_analyt::AnalytMol;
 use crate::csp::hungarian_min_cost_assignment;
@@ -56,6 +58,47 @@ pub const MAX_NMREXP_LAYER_PARAMS: usize = 131_072;
 
 /// Literature provenance tag emitted by rule-based heteronucleus shift predictions.
 pub const NMREXP_RULE_SOURCE_TAG: &str = "literature-rule-v1";
+
+/// Provenance tag emitted by the embedded 4-member `NMRexp` heteronucleus GNN ensembles.
+pub const NMREXP_GNN_SOURCE_TAG: &str = "nmrexp-gnn-v1";
+
+/// Honest calibrated uncertainty label emitted when `nmrexp-gnn-v1` predictions are active.
+pub const NMREXP_CALIBRATED_UNCERTAINTY_LABEL: &str =
+    "Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)";
+
+const EMBEDDED_F19_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_19f_v1.bin");
+const EMBEDDED_P31_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_31p_v1.bin");
+const EMBEDDED_B11_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_11b_v1.bin");
+const EMBEDDED_SI29_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_29si_v1.bin");
+
+static HETERO_GNN_F19: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
+static HETERO_GNN_P31: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
+static HETERO_GNN_B11: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
+static HETERO_GNN_SI29: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
+
+/// Total serialized byte size of all four embedded `NMRexp` heteronucleus GNN ensembles.
+pub fn embedded_hetero_gnn_total_bytes() -> usize {
+    EMBEDDED_F19_GNN_V1.len()
+        + EMBEDDED_P31_GNN_V1.len()
+        + EMBEDDED_B11_GNN_V1.len()
+        + EMBEDDED_SI29_GNN_V1.len()
+}
+
+/// Lazily decode and SHA-256-verify the embedded `FNMRGN01` V2 ensemble for `nucleus`.
+pub fn embedded_hetero_gnn_bundle(
+    nucleus: HeteroNucleus,
+) -> Result<&'static NmrGnnBundle, HeteroNucleusError> {
+    let (cell, bytes, label) = match nucleus {
+        HeteroNucleus::F19 => (&HETERO_GNN_F19, EMBEDDED_F19_GNN_V1, "19F"),
+        HeteroNucleus::P31 => (&HETERO_GNN_P31, EMBEDDED_P31_GNN_V1, "31P"),
+        HeteroNucleus::B11 => (&HETERO_GNN_B11, EMBEDDED_B11_GNN_V1, "11B"),
+        HeteroNucleus::Si29 => (&HETERO_GNN_SI29, EMBEDDED_SI29_GNN_V1, "29Si"),
+    };
+    let res = cell.get_or_init(|| NmrGnnBundle::from_bytes(bytes).map_err(|e| e.to_string()));
+    res.as_ref().map_err(|e| {
+        HeteroNucleusError::BundleFormat(format!("embedded {label} GNN bundle failed: {e}"))
+    })
+}
 
 /// Supported heteronuclei for `T35.5` rule-based shift prediction and `NMREXP-V1` heads.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -216,9 +259,96 @@ pub struct HeteroShiftPrediction {
 // 1. Multi-Nucleus Literature Shift & J-Coupling Predictors
 // ============================================================================
 
-/// Predict chemical shifts, literature-estimate `±σ` uncertainties (uncalibrated pre-training),
-/// and characteristic *J*-couplings for all atoms of `nucleus` (`19F`, `31P`, `11B`, `29Si`) in `mol`.
+/// Predict chemical shifts using the embedded `NMRexp` `FNMRGN01` V2 GNN ensembles
+/// (`CDCl3` default solvent), preserving rule-based `environment_label`, `h_count`,
+/// `multiplicity`, and characteristic *J*-couplings, and falling back cleanly to
+/// `literature-rule-v1` if graph extraction exceeds safety bounds.
 pub fn predict_heteronucleus_shifts(
+    mol: &AnalytMol,
+    nucleus: HeteroNucleus,
+) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
+    predict_heteronucleus_shifts_in_solvent(mol, nucleus, Some("CDCl3"))
+}
+
+/// Predict chemical shifts in a specified `solvent` (e.g. `Some("CDCl3")`, `Some("DMSO-d6")`)
+/// using the embedded `NMRexp` `FNMRGN01` V2 GNN ensemble for `nucleus`, falling back to
+/// `literature-rule-v1` if graph extraction exceeds `MAX_ATOMS` / `MAX_BONDS`.
+pub fn predict_heteronucleus_shifts_in_solvent(
+    mol: &AnalytMol,
+    nucleus: HeteroNucleus,
+    solvent: Option<&str>,
+) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
+    let mut preds = predict_heteronucleus_shifts_rule_based(mol, nucleus)?;
+    if preds.is_empty() {
+        return Ok(preds);
+    }
+    let Ok(bundle) = embedded_hetero_gnn_bundle(nucleus) else {
+        return Ok(preds);
+    };
+    let Ok(features) = try_extract_nmr_graph_features_t25_1(mol, solvent) else {
+        return Ok(preds);
+    };
+    let Ok(atom_preds) = bundle.forward_all_heavy_atoms(&features, true, false) else {
+        return Ok(preds);
+    };
+    let mut by_mol_idx: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    for ap in atom_preds {
+        by_mol_idx.insert(ap.mol_atom_idx, (ap.mu_ppm, ap.sd_ppm));
+    }
+    for p in &mut preds {
+        if let Some(&atom_idx) = p.atom_indices.first() {
+            if let Some(&(mu, sd)) = by_mol_idx.get(&atom_idx) {
+                if mu.is_finite() && sd.is_finite() && sd > 0.0 {
+                    p.shift_ppm = mu;
+                    p.sigma_ppm = sd;
+                    p.source = NMREXP_GNN_SOURCE_TAG.to_string();
+                }
+            }
+        }
+    }
+    Ok(preds)
+}
+
+/// Predict heteronuclear chemical shifts using a caller-supplied verified `FNMRGN01` V2
+/// `NmrGnnBundle`, preserving rule-based `environment_label`, `h_count`, `multiplicity`,
+/// and characteristic *J*-couplings.
+pub fn predict_heteronucleus_shifts_with_gnn_bundle(
+    mol: &AnalytMol,
+    nucleus: HeteroNucleus,
+    solvent: Option<&str>,
+    bundle: &NmrGnnBundle,
+    source_tag: &str,
+) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
+    let mut preds = predict_heteronucleus_shifts_rule_based(mol, nucleus)?;
+    if preds.is_empty() {
+        return Ok(preds);
+    }
+    let features = try_extract_nmr_graph_features_t25_1(mol, solvent)
+        .map_err(|e| HeteroNucleusError::InvalidMolecule(e.to_string()))?;
+    let atom_preds = bundle
+        .forward_all_heavy_atoms(&features, true, false)
+        .map_err(|e| HeteroNucleusError::BundleFormat(e.to_string()))?;
+    let mut by_mol_idx: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    for ap in atom_preds {
+        by_mol_idx.insert(ap.mol_atom_idx, (ap.mu_ppm, ap.sd_ppm));
+    }
+    for p in &mut preds {
+        if let Some(&atom_idx) = p.atom_indices.first() {
+            if let Some(&(mu, sd)) = by_mol_idx.get(&atom_idx) {
+                if mu.is_finite() && sd.is_finite() && sd > 0.0 {
+                    p.shift_ppm = mu;
+                    p.sigma_ppm = sd;
+                    p.source = source_tag.to_string();
+                }
+            }
+        }
+    }
+    Ok(preds)
+}
+
+/// Predict chemical shifts, literature-estimate `±σ` uncertainties (uncalibrated pre-training),
+/// and characteristic *J*-couplings strictly from peer-reviewed rule tables (`literature-rule-v1`).
+pub fn predict_heteronucleus_shifts_rule_based(
     mol: &AnalytMol,
     nucleus: HeteroNucleus,
 ) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
@@ -263,10 +393,18 @@ pub fn predict_heteronucleus_shifts_from_smiles(
 pub fn predict_all_heteronucleus_shifts(
     mol: &AnalytMol,
 ) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
+    predict_all_heteronucleus_shifts_in_solvent(mol, Some("CDCl3"))
+}
+
+/// Predict shifts across all four supported heteronuclei in a specified `solvent`.
+pub fn predict_all_heteronucleus_shifts_in_solvent(
+    mol: &AnalytMol,
+    solvent: Option<&str>,
+) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
     validate_molecule(mol)?;
     let mut out = Vec::new();
     for nuc in HeteroNucleus::ALL {
-        out.extend(predict_heteronucleus_shifts(mol, nuc)?);
+        out.extend(predict_heteronucleus_shifts_in_solvent(mol, nuc, solvent)?);
     }
     Ok(out)
 }

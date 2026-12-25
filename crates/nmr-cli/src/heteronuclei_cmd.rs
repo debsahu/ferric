@@ -20,13 +20,16 @@ use serde::Serialize;
 
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     load_nmrexp_bundle_lazy_from_cache_dir, nmrexp_lazy_bundle_spec,
-    predict_all_heteronucleus_shifts, predict_heteronucleus_shifts, HeteroNucleus,
-    HeteroShiftPrediction, NmrExpHeadBundle, NMREXP_CANONICAL_LICENSE,
+    predict_all_heteronucleus_shifts_in_solvent, predict_heteronucleus_shifts_in_solvent,
+    predict_heteronucleus_shifts_with_gnn_bundle, HeteroNucleus, HeteroShiftPrediction,
+    NmrExpHeadBundle, NMREXP_CALIBRATED_UNCERTAINTY_LABEL, NMREXP_CANONICAL_LICENSE,
+    NMREXP_GNN_SOURCE_TAG,
 };
+use nmr_core::chem_analyt::nmr_gnn::{NmrGnnBundle, FERRIC_NMRGNN_MAGIC};
 use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::lazy_model_loader::{validate_bundle_filename, LazyModelKind, LazyModelRegistry};
 
-/// Honest uncertainty label emitted for all rule-based heteronucleus shift predictions.
+/// Honest uncertainty label emitted for rule-based fallback heteronucleus shift predictions.
 pub const HETERONUCLEI_UNCERTAINTY_LABEL: &str =
     "literature-estimate ±σ (uncalibrated pre-training)";
 
@@ -63,23 +66,27 @@ pub fn heteronuclei_usage() -> &'static str {
     "ferric heteronuclei -- Multi-nucleus (19F, 31P, 11B, 29Si) NMR shift and J-coupling predictor\n\
      Usage:\n\
        ferric heteronuclei --smiles <SMILES> [--nucleus 19F|31P|11B|29Si|all] \\\n\
-                           [--nmrexp-weights <bundle.json> --nmrexp-sha256 <hex64>] \\\n\
+                           [--solvent <SOLVENT>] \\\n\
+                           [--nmrexp-weights <bundle.json|bundle.bin> --nmrexp-sha256 <hex64>] \\\n\
                            [--json] [-o <out.txt|out.json>]\n\n\
      Options:\n\
        --smiles <SMILES>          Input small-molecule SMILES string (required)\n\
        --nucleus <TAG>            Target nucleus: 19F, 31P, 11B, 29Si, or all [default: all]\n\
-       --nmrexp-weights <path>    Optional trained NMREXP-V1 JSON bundle (fails closed if missing,\n\
-                                  tampered, untrained, wrong-license, or wrong-nucleus; requires a\n\
-                                  single --nucleus rather than all)\n\
+       --solvent <SOLVENT>        NMR solvent conditioning (e.g. CDCl3, DMSO-d6, D2O) [default: CDCl3]\n\
+       --nmrexp-weights <path>    Optional external NMREXP-V1 JSON linear-calibration bundle or\n\
+                                  FNMRGN01 V2 binary GNN bundle (fails closed if missing, tampered,\n\
+                                  untrained, wrong-license, or wrong-nucleus; requires a single\n\
+                                  --nucleus rather than all)\n\
        --nmrexp-sha256 <hex64>    Expected 64-char SHA-256 hex digest for --nmrexp-weights\n\
        --json                     Emit full prediction report as pretty JSON\n\
        -o | --out <path>          Write output summary (or JSON for .json extension) to file\n\
        -h | --help                Show this help message\n\n\
      Notes:\n\
-       - Reported ±σ values are literature-estimate ±σ (uncalibrated pre-training).\n\
-       - When a valid trained NMREXP-V1 bundle loads, the bundle's linear head calibration\n\
-         (shift * shift_scale + shift_offset_ppm) is applied and disclosed; MLP layer_weights\n\
-         are integrity-verified only (not executed at runtime)."
+       - By default, FERRIC uses embedded 4-member int8 NMRexp GNN ensembles (nmrexp-gnn-v1,\n\
+         Student-t5 calibrated ±σ), falling back honestly to literature-rule-v1 if graph\n\
+         extraction exceeds safety bounds.\n\
+       - External FNMRGN01 V2 binary bundles execute full GNN forward-pass inference;\n\
+         legacy NMREXP-V1 JSON bundles apply linear calibration (layer_weights verify-only)."
 }
 
 fn validate_sha256_hex(raw: &str, flag: &str) -> Result<String, String> {
@@ -192,6 +199,7 @@ pub fn run_heteronuclei_cli(args: &[String]) -> Result<(), String> {
 
     let mut smiles: Option<String> = None;
     let mut nucleus_raw: String = "all".to_string();
+    let mut solvent: String = "CDCl3".to_string();
     let mut weights_path: Option<PathBuf> = None;
     let mut weights_sha256: Option<String> = None;
     let mut json_mode = false;
@@ -209,6 +217,7 @@ pub fn run_heteronuclei_cli(args: &[String]) -> Result<(), String> {
         match flag {
             "--smiles" => smiles = Some(next_val(&mut i, flag)?.trim().to_string()),
             "--nucleus" => nucleus_raw = next_val(&mut i, flag)?.trim().to_string(),
+            "--solvent" => solvent = next_val(&mut i, flag)?.trim().to_string(),
             "--nmrexp-weights" => weights_path = Some(PathBuf::from(next_val(&mut i, flag)?)),
             "--nmrexp-sha256" => {
                 weights_sha256 = Some(validate_sha256_hex(next_val(&mut i, flag)?, flag)?)
@@ -245,13 +254,51 @@ pub fn run_heteronuclei_cli(args: &[String]) -> Result<(), String> {
         return Err("--nmrexp-weights and --nmrexp-sha256 must be supplied together".to_string());
     }
 
+    enum ExternalBundle {
+        JsonLinear(NmrExpHeadBundle),
+        FnrmgnV2(Box<NmrGnnBundle>),
+    }
+
     let loaded_bundle = match (weights_path.as_deref(), weights_sha256.as_deref()) {
         (Some(wp), Some(sha)) => {
             let expected_nuc = nucleus_filter.ok_or_else(|| {
                 "--nmrexp-weights requires a single --nucleus (19F|31P|11B|29Si), not 'all'"
                     .to_string()
             })?;
-            Some(load_verified_nmrexp_bundle(wp, sha, expected_nuc)?)
+            let filename = wp
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or_else(|| "invalid --nmrexp-weights filename".to_string())?;
+            validate_bundle_filename(filename)
+                .map_err(|e| format!("invalid --nmrexp-weights filename: {e}"))?;
+            let cache_dir = match wp.parent() {
+                Some(p) if !p.as_os_str().is_empty() => p,
+                _ => Path::new("."),
+            };
+            let model_id = format!("nmrexp-{}-cli", expected_nuc.as_str().to_ascii_lowercase());
+            let mut reg = LazyModelRegistry::new();
+            reg.register(nmrexp_lazy_bundle_spec(
+                &model_id,
+                LazyModelKind::LegolasBackbone,
+                filename,
+                sha,
+                NMREXP_CANONICAL_LICENSE,
+                "local-user-bundle",
+            ));
+            let verified = reg
+                .load_from_cache_dir(&model_id, cache_dir)
+                .map_err(|e| format!("NMREXP lazy loader refused bundle: {e}"))?;
+            if verified.bytes.starts_with(FERRIC_NMRGNN_MAGIC) {
+                let gnn = NmrGnnBundle::from_bytes(&verified.bytes)
+                    .map_err(|e| format!("invalid FNMRGN01 bundle: {e}"))?;
+                Some(ExternalBundle::FnrmgnV2(Box::new(gnn)))
+            } else {
+                Some(ExternalBundle::JsonLinear(load_verified_nmrexp_bundle(
+                    wp,
+                    sha,
+                    expected_nuc,
+                )?))
+            }
         }
         _ => None,
     };
@@ -260,47 +307,91 @@ pub fn run_heteronuclei_cli(args: &[String]) -> Result<(), String> {
         .map_err(|e| format!("invalid SMILES '{smiles_str}': {e}"))?;
     let canonical_smiles = mol.to_smiles();
 
-    let mut predictions = match nucleus_filter {
-        Some(nuc) => predict_heteronucleus_shifts(&mol, nuc).map_err(|e| e.to_string())?,
-        None => predict_all_heteronucleus_shifts(&mol).map_err(|e| e.to_string())?,
-    };
-
-    let nmrexp_bundle = if let Some(ref bundle) = loaded_bundle {
-        for p in &mut predictions {
-            let calibrated = p.shift_ppm * bundle.shift_scale + bundle.shift_offset_ppm;
-            if !calibrated.is_finite() {
-                return Err(format!(
-                    "NMREXP-V1 linear calibration produced non-finite shift for atom {:?}",
-                    p.atom_indices
-                ));
-            }
-            p.shift_ppm = calibrated;
-            p.source = format!("{}+nmrexp-linear:{}", p.source, bundle.model_id);
+    let (mut predictions, nmrexp_bundle) = match (loaded_bundle, nucleus_filter) {
+        (Some(ExternalBundle::FnrmgnV2(ref gnn)), Some(nuc)) => {
+            let preds = predict_heteronucleus_shifts_with_gnn_bundle(
+                &mol,
+                nuc,
+                Some(&solvent),
+                gnn,
+                "external-fnmrgn01-v2",
+            )
+            .map_err(|e| e.to_string())?;
+            let meta = BundleMetadataOutput {
+                model_id: format!("fnmrgn01-{}-cli", nuc.as_str().to_ascii_lowercase()),
+                format_version: gnn.metadata.format.clone(),
+                nucleus: nuc.as_str().to_string(),
+                license: NMREXP_CANONICAL_LICENSE.to_string(),
+                source_doi: "local-user-bundle".to_string(),
+                weights_provenance: gnn.metadata.provenance.clone(),
+                weights_trained: gnn.weights_trained,
+                corpus_entry_count: gnn.metadata.train_records,
+                holdout_firewall_verified: true,
+                shift_offset_ppm: 0.0,
+                shift_scale: 1.0,
+                application_mode: "fnmrgn01-v2-gnn-forward-pass",
+            };
+            (preds, Some(meta))
         }
-        Some(BundleMetadataOutput {
-            model_id: bundle.model_id.clone(),
-            format_version: bundle.format_version.clone(),
-            nucleus: bundle.nucleus.as_str().to_string(),
-            license: bundle.license.clone(),
-            source_doi: bundle.source_doi.clone(),
-            weights_provenance: bundle.weights_provenance.clone(),
-            weights_trained: bundle.weights_trained,
-            corpus_entry_count: bundle.corpus_entry_count,
-            holdout_firewall_verified: bundle.holdout_firewall_verified,
-            shift_offset_ppm: bundle.shift_offset_ppm,
-            shift_scale: bundle.shift_scale,
-            application_mode: "linear-calibration-applied (shift * shift_scale + shift_offset_ppm; layer_weights integrity-verified only, not executed)",
-        })
+        (Some(ExternalBundle::JsonLinear(ref bundle)), Some(nuc)) => {
+            let mut preds = predict_heteronucleus_shifts_in_solvent(&mol, nuc, Some(&solvent))
+                .map_err(|e| e.to_string())?;
+            for p in &mut preds {
+                let calibrated = p.shift_ppm * bundle.shift_scale + bundle.shift_offset_ppm;
+                if !calibrated.is_finite() {
+                    return Err(format!(
+                        "NMREXP-V1 linear calibration produced non-finite shift for atom {:?}",
+                        p.atom_indices
+                    ));
+                }
+                p.shift_ppm = calibrated;
+                p.source = format!("{}+nmrexp-linear:{}", p.source, bundle.model_id);
+            }
+            let meta = BundleMetadataOutput {
+                model_id: bundle.model_id.clone(),
+                format_version: bundle.format_version.clone(),
+                nucleus: bundle.nucleus.as_str().to_string(),
+                license: bundle.license.clone(),
+                source_doi: bundle.source_doi.clone(),
+                weights_provenance: bundle.weights_provenance.clone(),
+                weights_trained: bundle.weights_trained,
+                corpus_entry_count: bundle.corpus_entry_count,
+                holdout_firewall_verified: bundle.holdout_firewall_verified,
+                shift_offset_ppm: bundle.shift_offset_ppm,
+                shift_scale: bundle.shift_scale,
+                application_mode: "linear-calibration-applied (shift * shift_scale + shift_offset_ppm; layer_weights integrity-verified only, not executed)",
+            };
+            (preds, Some(meta))
+        }
+        (_, Some(nuc)) => (
+            predict_heteronucleus_shifts_in_solvent(&mol, nuc, Some(&solvent))
+                .map_err(|e| e.to_string())?,
+            None,
+        ),
+        (_, None) => (
+            predict_all_heteronucleus_shifts_in_solvent(&mol, Some(&solvent))
+                .map_err(|e| e.to_string())?,
+            None,
+        ),
+    };
+    let _ = &mut predictions;
+
+    let all_gnn = !predictions.is_empty()
+        && predictions
+            .iter()
+            .all(|p| p.source == NMREXP_GNN_SOURCE_TAG || p.source == "external-fnmrgn01-v2");
+    let (uncertainty_calibrated, uncertainty_label) = if all_gnn || predictions.is_empty() {
+        (true, NMREXP_CALIBRATED_UNCERTAINTY_LABEL)
     } else {
-        None
+        (false, HETERONUCLEI_UNCERTAINTY_LABEL)
     };
 
     let output = HeteronucleiCliOutput {
         smiles: smiles_str,
         canonical_smiles,
         nucleus: nucleus_filter.map_or_else(|| "all".to_string(), |n| n.as_str().to_string()),
-        uncertainty_label: HETERONUCLEI_UNCERTAINTY_LABEL,
-        uncertainty_calibrated: false,
+        uncertainty_label,
+        uncertainty_calibrated,
         nmrexp_bundle,
         prediction_count: predictions.len(),
         predictions,

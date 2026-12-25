@@ -36,13 +36,13 @@ use nmr_core::chem_analyt::elucidation::{
     ScoringConfig, SuggestionConfig,
 };
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
-    nmrexp_lazy_bundle_spec, predict_all_heteronucleus_shifts, HeteroNucleus,
-    HeteroShiftPrediction, NMREXP_BUNDLE_FORMAT_V1, NMREXP_CANONICAL_LICENSE,
-    NMREXP_RULE_SOURCE_TAG, NMREXP_SOURCE_DOI,
+    embedded_hetero_gnn_total_bytes, predict_all_heteronucleus_shifts, HeteroNucleus,
+    HeteroShiftPrediction, NMREXP_CANONICAL_LICENSE, NMREXP_GNN_SOURCE_TAG, NMREXP_RULE_SOURCE_TAG,
+    NMREXP_SOURCE_DOI,
 };
 use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::evidence_graph::EvidenceGraph;
-use nmr_core::lazy_model_loader::{LazyModelKind, LazyModelState};
+use nmr_core::lazy_model_loader::LazyModelState;
 
 use crate::chem_canvas::HETERO_UNCALIBRATED_NOTE;
 use crate::workbench_mode::{TYPE_BODY_PX, TYPE_CAPTION_PX, TYPE_HEADER_PX};
@@ -338,7 +338,16 @@ impl ElucidationPanelState {
                 self.status_message = if count == 0 {
                     "No F, P, B, or Si atoms found in SMILES.".to_string()
                 } else {
-                    format!("Predicted {count} heteronuclear site(s) ({NMREXP_RULE_SOURCE_TAG}).")
+                    let src = if self
+                        .hetero_predictions
+                        .iter()
+                        .all(|p| p.source == NMREXP_GNN_SOURCE_TAG)
+                    {
+                        NMREXP_GNN_SOURCE_TAG
+                    } else {
+                        NMREXP_RULE_SOURCE_TAG
+                    };
+                    format!("Predicted {count} heteronuclear site(s) ({src}).")
                 };
             }
             Err(e) => {
@@ -865,44 +874,27 @@ fn render_hetero_tab(
     });
 
     ui.add_space(4.0);
-    render_amber_banner(
-        ui,
-        HETERO_UNCALIBRATED_NOTE,
-        "Rule-based chemical-shift estimates from literature tables; not yet calibrated against trained NMREXP-V1 weights.",
-    );
-    ui.add_space(6.0);
-
-    // Lazy NMREXP-V1 status card (honest, 0 bytes bundled, fail-closed).
-    let spec = nmrexp_lazy_bundle_spec(
-        "nmrexp-v1-hetero",
-        LazyModelKind::LegolasBackbone,
-        "nmrexp_v1_bundle.json",
-        "UNPUBLISHED_PLACEHOLDER",
-        NMREXP_CANONICAL_LICENSE,
-        format!("https://doi.org/{NMREXP_SOURCE_DOI}"),
-    );
+    let total_mb = embedded_hetero_gnn_total_bytes() as f64 / (1024.0 * 1024.0);
     egui::Frame::NONE
         .fill(egui::Color32::from_rgb(241, 245, 249))
-        .stroke(egui::Stroke::new(1.0, egui::Color32::from_gray(175)))
+        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(15, 118, 110)))
         .corner_radius(egui::CornerRadius::same(4))
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
                 egui::RichText::new(format!(
-                    "NMREXP-V1 Lazy Weights Status: {:?} — 0 bytes bundled (fail-closed)",
-                    state.nmrexp_state
+                    "Embedded NMRexp GNN v1 (4-member int8 ensembles) — {total_mb:.2} MB bundled, SHA-256 verified"
                 ))
                 .strong()
                 .size(TYPE_BODY_PX)
-                .color(egui::Color32::from_rgb(30, 41, 59)),
+                .color(egui::Color32::from_rgb(15, 23, 42)),
             );
             ui.label(
                 egui::RichText::new(format!(
-                    "Format: {NMREXP_BUNDLE_FORMAT_V1} | License: {} | DOI: {NMREXP_SOURCE_DOI} | Active fallback: {NMREXP_RULE_SOURCE_TAG}",
-                    spec.license
+                    "{HETERO_UNCALIBRATED_NOTE} | License: {NMREXP_CANONICAL_LICENSE} | DOI: {NMREXP_SOURCE_DOI} | Fallback: {NMREXP_RULE_SOURCE_TAG}"
                 ))
                 .size(TYPE_CAPTION_PX)
-                .color(egui::Color32::from_gray(80)),
+                .color(egui::Color32::from_gray(70)),
             );
         });
     ui.add_space(6.0);

@@ -6,15 +6,23 @@
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     count_predictions_by_nucleus, load_nmrexp_bundle_lazy, load_nmrexp_bundle_lazy_from_cache_dir,
     match_unassigned_peaks_hungarian, nmrexp_lazy_bundle_spec, predict_all_heteronucleus_shifts,
-    predict_heteronucleus_shifts, predict_heteronucleus_shifts_from_smiles, HeteroNucleus,
-    HeteroNucleusError, HeteroShiftPrediction, HungarianMatchConfig, NmrExpHeadBundle,
-    PeakSitePrediction, UnassignedPeak, NMREXP_BUNDLE_FORMAT_V1, NMREXP_CANONICAL_LICENSE,
-    NMREXP_SOURCE_DOI,
+    predict_heteronucleus_shifts, predict_heteronucleus_shifts_from_smiles,
+    predict_heteronucleus_shifts_rule_based, HeteroNucleus, HeteroNucleusError,
+    HeteroShiftPrediction, HungarianMatchConfig, NmrExpHeadBundle, PeakSitePrediction,
+    UnassignedPeak, NMREXP_BUNDLE_FORMAT_V1, NMREXP_CANONICAL_LICENSE, NMREXP_SOURCE_DOI,
 };
 use nmr_core::chem_analyt::nmr_predict::{predict_nmr, NmrNucleus};
 use nmr_core::chem_analyt::{AnalytAtom, AnalytBond, AnalytMol};
 use nmr_core::lazy_model_loader::{LazyModelKind, LazyModelRegistry};
 use nmr_core::torsion_db::sha256_hex;
+
+fn predict_rule_from_smiles(
+    smiles: &str,
+    nucleus: HeteroNucleus,
+) -> Result<Vec<HeteroShiftPrediction>, HeteroNucleusError> {
+    let mol = AnalytMol::from_smiles(smiles).map_err(HeteroNucleusError::InvalidMolecule)?;
+    predict_heteronucleus_shifts_rule_based(&mol, nucleus)
+}
 
 fn find_coupling<'a>(pred: &'a HeteroShiftPrediction, label: &str) -> &'a f64 {
     &pred
@@ -55,8 +63,7 @@ fn make_valid_trained_bundle(nucleus: HeteroNucleus) -> NmrExpHeadBundle {
 #[test]
 fn f19_shift_ranges_and_couplings() {
     // CF3 alkyl: ~-60..-80 ppm, 1J(C,F) in 160..=280 Hz, 3J(H,F) present.
-    let cf3_alkyl = predict_heteronucleus_shifts_from_smiles("CC(F)(F)F", HeteroNucleus::F19)
-        .expect("CF3 alkyl");
+    let cf3_alkyl = predict_rule_from_smiles("CC(F)(F)F", HeteroNucleus::F19).expect("CF3 alkyl");
     assert_eq!(cf3_alkyl.len(), 3);
     for p in &cf3_alkyl {
         assert!(
@@ -71,8 +78,7 @@ fn f19_shift_ranges_and_couplings() {
     }
 
     // Ar-CF3: ~-62 ppm.
-    let ar_cf3 = predict_heteronucleus_shifts_from_smiles("FC(F)(F)c1ccccc1", HeteroNucleus::F19)
-        .expect("Ar-CF3");
+    let ar_cf3 = predict_rule_from_smiles("FC(F)(F)c1ccccc1", HeteroNucleus::F19).expect("Ar-CF3");
     assert_eq!(ar_cf3.len(), 3);
     assert!((-66.0..=-58.0).contains(&ar_cf3[0].shift_ppm));
     assert_eq!(ar_cf3[0].environment_label, "Ar-CF3");
@@ -80,7 +86,7 @@ fn f19_shift_ranges_and_couplings() {
 
     // Ar-F (both lowercase aromatic and Kekule benzene representations).
     for smi in ["Fc1ccccc1", "FC1=CC=CC=C1"] {
-        let ar_f = predict_heteronucleus_shifts_from_smiles(smi, HeteroNucleus::F19).expect("Ar-F");
+        let ar_f = predict_rule_from_smiles(smi, HeteroNucleus::F19).expect("Ar-F");
         assert_eq!(ar_f.len(), 1);
         assert!(
             (-125.0..=-105.0).contains(&ar_f[0].shift_ppm),
@@ -93,20 +99,19 @@ fn f19_shift_ranges_and_couplings() {
     }
 
     // Acyl and sulfonyl fluorides: ~+15..+65 ppm.
-    let acyl_f =
-        predict_heteronucleus_shifts_from_smiles("CC(=O)F", HeteroNucleus::F19).expect("acyl-F");
+    let acyl_f = predict_rule_from_smiles("CC(=O)F", HeteroNucleus::F19).expect("acyl-F");
     assert_eq!(acyl_f.len(), 1);
     assert!((15.0..=65.0).contains(&acyl_f[0].shift_ppm));
     assert!((160.0..=280.0).contains(find_coupling(&acyl_f[0], "1J(C,F)")));
 
-    let sulfonyl_f = predict_heteronucleus_shifts_from_smiles("CS(=O)(=O)F", HeteroNucleus::F19)
-        .expect("sulfonyl-F");
+    let sulfonyl_f =
+        predict_rule_from_smiles("CS(=O)(=O)F", HeteroNucleus::F19).expect("sulfonyl-F");
     assert_eq!(sulfonyl_f.len(), 1);
     assert!((15.0..=65.0).contains(&sulfonyl_f[0].shift_ppm));
 
     // Aliphatic CH2F / CHF / CF2: ~-110..-230 ppm with 2J(H,F) / 3J(H,F).
     for (smi, expect_label) in [("CCF", "CH2F"), ("CC(F)C", "CHF"), ("CC(F)(F)C", "CF2")] {
-        let preds = predict_heteronucleus_shifts_from_smiles(smi, HeteroNucleus::F19).expect(smi);
+        let preds = predict_rule_from_smiles(smi, HeteroNucleus::F19).expect(smi);
         assert!(!preds.is_empty());
         assert_eq!(preds[0].environment_label, expect_label);
         assert!(
@@ -122,8 +127,8 @@ fn f19_shift_ranges_and_couplings() {
     }
 
     // PF6- fluorine doublet with 1J(P,F) ≈ 710 Hz.
-    let pf6_f = predict_heteronucleus_shifts_from_smiles("F[P-](F)(F)(F)(F)F", HeteroNucleus::F19)
-        .expect("PF6- 19F");
+    let pf6_f =
+        predict_rule_from_smiles("F[P-](F)(F)(F)(F)F", HeteroNucleus::F19).expect("PF6- 19F");
     assert_eq!(pf6_f.len(), 6);
     assert!((*find_coupling(&pf6_f[0], "1J(P,F)") - 710.0).abs() < 1e-6);
     assert_eq!(pf6_f[0].multiplicity, "d");
@@ -132,135 +137,112 @@ fn f19_shift_ranges_and_couplings() {
 #[test]
 fn p31_shift_ranges_and_couplings() {
     // Phosphine PR3 / PPh3: ~-60..+10 ppm.
-    let pph3 = predict_heteronucleus_shifts_from_smiles(
-        "c1ccc(P(c2ccccc2)c2ccccc2)cc1",
-        HeteroNucleus::P31,
-    )
-    .expect("PPh3");
+    let pph3 = predict_rule_from_smiles("c1ccc(P(c2ccccc2)c2ccccc2)cc1", HeteroNucleus::P31)
+        .expect("PPh3");
     assert_eq!(pph3.len(), 1);
     assert!((-60.0..=10.0).contains(&pph3[0].shift_ppm));
     assert_eq!(pph3[0].environment_label, "PPh3");
 
-    let pme3 =
-        predict_heteronucleus_shifts_from_smiles("CP(C)C", HeteroNucleus::P31).expect("PMe3");
+    let pme3 = predict_rule_from_smiles("CP(C)C", HeteroNucleus::P31).expect("PMe3");
     assert!((-60.0..=10.0).contains(&pme3[0].shift_ppm));
 
     // Phosphine oxide R3P=O: ~+25..+55 ppm.
-    let p_ox =
-        predict_heteronucleus_shifts_from_smiles("O=P(C)(C)C", HeteroNucleus::P31).expect("Me3P=O");
+    let p_ox = predict_rule_from_smiles("O=P(C)(C)C", HeteroNucleus::P31).expect("Me3P=O");
     assert!((25.0..=55.0).contains(&p_ox[0].shift_ppm));
     assert_eq!(p_ox[0].environment_label, "R3P=O");
 
-    let ph3po = predict_heteronucleus_shifts_from_smiles(
-        "O=P(c1ccccc1)(c1ccccc1)c1ccccc1",
-        HeteroNucleus::P31,
-    )
-    .expect("Ph3P=O");
+    let ph3po = predict_rule_from_smiles("O=P(c1ccccc1)(c1ccccc1)c1ccccc1", HeteroNucleus::P31)
+        .expect("Ph3P=O");
     assert!((25.0..=55.0).contains(&ph3po[0].shift_ppm));
 
     // Phosphate ester PO4R3: ~-5..+5 ppm.
-    let po4 = predict_heteronucleus_shifts_from_smiles("COP(=O)(OC)OC", HeteroNucleus::P31)
-        .expect("PO4Me3");
+    let po4 = predict_rule_from_smiles("COP(=O)(OC)OC", HeteroNucleus::P31).expect("PO4Me3");
     assert!((-5.0..=5.0).contains(&po4[0].shift_ppm));
     assert_eq!(po4[0].environment_label, "PO4R3");
 
     // Phosphonate: ~+15..+35 ppm.
-    let phos = predict_heteronucleus_shifts_from_smiles("CP(=O)(OC)OC", HeteroNucleus::P31)
-        .expect("phosphonate");
+    let phos = predict_rule_from_smiles("CP(=O)(OC)OC", HeteroNucleus::P31).expect("phosphonate");
     assert!((15.0..=35.0).contains(&phos[0].shift_ppm));
     assert_eq!(phos[0].environment_label, "phosphonate");
 
     // Phosphite P(OR)3: ~+130..+150 ppm.
-    let phosphite = predict_heteronucleus_shifts_from_smiles("COP(OC)OC", HeteroNucleus::P31)
-        .expect("phosphite");
+    let phosphite = predict_rule_from_smiles("COP(OC)OC", HeteroNucleus::P31).expect("phosphite");
     assert!((130.0..=150.0).contains(&phosphite[0].shift_ppm));
     assert_eq!(phosphite[0].environment_label, "P(OR)3");
 
     // PF6-: ~-144 ppm, 1J(P,F) ≈ 710 Hz, septet.
-    let pf6 = predict_heteronucleus_shifts_from_smiles("F[P-](F)(F)(F)(F)F", HeteroNucleus::P31)
-        .expect("PF6-");
+    let pf6 = predict_rule_from_smiles("F[P-](F)(F)(F)(F)F", HeteroNucleus::P31).expect("PF6-");
     assert!((-148.0..=-140.0).contains(&pf6[0].shift_ppm));
     assert!((*find_coupling(&pf6[0], "1J(P,F)") - 710.0).abs() < 1e-6);
     assert_eq!(pf6[0].multiplicity, "sept");
 
     // 1J(P,H) in 200..=700 Hz for P(III)-H and P(V)-H.
-    let r2ph = predict_heteronucleus_shifts_from_smiles("CPC", HeteroNucleus::P31).expect("Me2PH");
+    let r2ph = predict_rule_from_smiles("CPC", HeteroNucleus::P31).expect("Me2PH");
     assert!((200.0..=700.0).contains(find_coupling(&r2ph[0], "1J(P,H)")));
 
-    let h_phos = predict_heteronucleus_shifts_from_smiles("O=P(OC)OC", HeteroNucleus::P31)
-        .expect("H-phosphonate");
+    let h_phos = predict_rule_from_smiles("O=P(OC)OC", HeteroNucleus::P31).expect("H-phosphonate");
     assert!((200.0..=700.0).contains(find_coupling(&h_phos[0], "1J(P,H)")));
 }
 
 #[test]
 fn b11_and_si29_shift_ranges_and_couplings() {
     // 11B: boronic acid, boronate ester, BF3, BF4-, BH4-.
-    let ba = predict_heteronucleus_shifts_from_smiles("OB(O)c1ccccc1", HeteroNucleus::B11)
-        .expect("PhB(OH)2");
+    let ba = predict_rule_from_smiles("OB(O)c1ccccc1", HeteroNucleus::B11).expect("PhB(OH)2");
     assert!((25.0..=35.0).contains(&ba[0].shift_ppm));
     assert_eq!(ba[0].environment_label, "RB(OH)2");
 
-    let be = predict_heteronucleus_shifts_from_smiles("COB(OC)c1ccccc1", HeteroNucleus::B11)
-        .expect("PhB(OMe)2");
+    let be = predict_rule_from_smiles("COB(OC)c1ccccc1", HeteroNucleus::B11).expect("PhB(OMe)2");
     assert!((28.0..=35.0).contains(&be[0].shift_ppm));
     assert_eq!(be[0].environment_label, "RB(OR)2");
 
-    let bf3 = predict_heteronucleus_shifts_from_smiles("FB(F)F", HeteroNucleus::B11).expect("BF3");
+    let bf3 = predict_rule_from_smiles("FB(F)F", HeteroNucleus::B11).expect("BF3");
     assert!(bf3[0].shift_ppm.abs() <= 5.0);
 
-    let bf4 =
-        predict_heteronucleus_shifts_from_smiles("F[B-](F)(F)F", HeteroNucleus::B11).expect("BF4-");
+    let bf4 = predict_rule_from_smiles("F[B-](F)(F)F", HeteroNucleus::B11).expect("BF4-");
     assert!((-4.0..=1.0).contains(&bf4[0].shift_ppm));
     assert_eq!(bf4[0].environment_label, "BF4-");
 
-    let bh4 = predict_heteronucleus_shifts_from_smiles("[BH4-]", HeteroNucleus::B11).expect("BH4-");
+    let bh4 = predict_rule_from_smiles("[BH4-]", HeteroNucleus::B11).expect("BH4-");
     assert!((-42.0..=-38.0).contains(&bh4[0].shift_ppm));
     assert!((*find_coupling(&bh4[0], "1J(B,H)") - 80.0).abs() <= 5.0);
     assert_eq!(bh4[0].multiplicity, "quint");
 
     // 29Si: SiMe4, trialkylsilyl, silyl ether, siloxane, Si(OR)4.
-    let tms = predict_heteronucleus_shifts_from_smiles("C[Si](C)(C)C", HeteroNucleus::Si29)
-        .expect("SiMe4");
+    let tms = predict_rule_from_smiles("C[Si](C)(C)C", HeteroNucleus::Si29).expect("SiMe4");
     assert!(tms[0].shift_ppm.abs() < 1e-6);
     assert!(*find_coupling(&tms[0], "1J(Si,C)") > 40.0);
     assert!(*find_coupling(&tms[0], "2J(Si,H)") > 4.0);
 
-    let r3si = predict_heteronucleus_shifts_from_smiles("CC[Si](C)(C)C", HeteroNucleus::Si29)
-        .expect("EtSiMe3");
+    let r3si = predict_rule_from_smiles("CC[Si](C)(C)C", HeteroNucleus::Si29).expect("EtSiMe3");
     assert!((0.0..=15.0).contains(&r3si[0].shift_ppm));
 
     let silyl_ether =
-        predict_heteronucleus_shifts_from_smiles("C[Si](C)(C)OC", HeteroNucleus::Si29)
-            .expect("R3Si-O");
+        predict_rule_from_smiles("C[Si](C)(C)OC", HeteroNucleus::Si29).expect("R3Si-O");
     assert!((10.0..=25.0).contains(&silyl_ether[0].shift_ppm));
     assert_eq!(silyl_ether[0].environment_label, "R3Si-O");
 
-    let siloxane = predict_heteronucleus_shifts_from_smiles("CO[Si](C)(C)OC", HeteroNucleus::Si29)
-        .expect("R2SiO2");
+    let siloxane = predict_rule_from_smiles("CO[Si](C)(C)OC", HeteroNucleus::Si29).expect("R2SiO2");
     assert!((-25.0..=-15.0).contains(&siloxane[0].shift_ppm));
     assert_eq!(siloxane[0].environment_label, "R2SiO2");
 
     let ortho_sil =
-        predict_heteronucleus_shifts_from_smiles("CO[Si](OC)(OC)OC", HeteroNucleus::Si29)
-            .expect("Si(OR)4");
+        predict_rule_from_smiles("CO[Si](OC)(OC)OC", HeteroNucleus::Si29).expect("Si(OR)4");
     assert!((-110.0..=-80.0).contains(&ortho_sil[0].shift_ppm));
     assert_eq!(ortho_sil[0].environment_label, "Si(OR)4");
 
     // 29Si silyl-alkyne, silacycle, and disilane environments.
-    let silyl_alkyne =
-        predict_heteronucleus_shifts_from_smiles("C[Si](C)(C)C#Cc1ccccc1", HeteroNucleus::Si29)
-            .expect("silyl-alkyne");
+    let silyl_alkyne = predict_rule_from_smiles("C[Si](C)(C)C#Cc1ccccc1", HeteroNucleus::Si29)
+        .expect("silyl-alkyne");
     assert_eq!(silyl_alkyne[0].environment_label, "R3Si-alkyne");
     assert!((-24.0..=-12.0).contains(&silyl_alkyne[0].shift_ppm));
 
-    let silacycle = predict_heteronucleus_shifts_from_smiles("C[Si]1(C)CCCC1", HeteroNucleus::Si29)
-        .expect("silacycle");
+    let silacycle =
+        predict_rule_from_smiles("C[Si]1(C)CCCC1", HeteroNucleus::Si29).expect("silacycle");
     assert_eq!(silacycle[0].environment_label, "silacycle");
     assert!((-28.0..=-8.0).contains(&silacycle[0].shift_ppm));
 
     let disilane =
-        predict_heteronucleus_shifts_from_smiles("C[Si](C)(C)[Si](C)(C)C", HeteroNucleus::Si29)
-            .expect("disilane");
+        predict_rule_from_smiles("C[Si](C)(C)[Si](C)(C)C", HeteroNucleus::Si29).expect("disilane");
     assert_eq!(disilane.len(), 2);
     assert_eq!(disilane[0].environment_label, "Si-Si");
     assert!((-26.0..=-14.0).contains(&disilane[0].shift_ppm));
@@ -749,6 +731,63 @@ fn nmrexp_bundle_float_roundtrip_bit_exact_regression_b1() {
                 got.to_bits(),
                 "weight drifted across JSON round-trip: {orig:?} vs {got:?}"
             );
+        }
+    }
+}
+
+#[test]
+fn embedded_hetero_gnn_v1_bundles_budget_sha256_and_inference() {
+    use nmr_core::chem_analyt::heteronuclei_nmrexp::{
+        embedded_hetero_gnn_bundle, embedded_hetero_gnn_total_bytes,
+        predict_heteronucleus_shifts_in_solvent, NMREXP_GNN_SOURCE_TAG,
+    };
+
+    let total = embedded_hetero_gnn_total_bytes();
+    assert!(
+        total <= 4_500_000,
+        "embedded heteronucleus GNN bundles exceed 4.5 MB budget: {total}"
+    );
+    for nuc in HeteroNucleus::ALL {
+        let bundle = embedded_hetero_gnn_bundle(nuc).expect("decode embedded hetero GNN");
+        assert!(bundle.weights_trained, "{nuc} bundle must be trained");
+    }
+
+    let cases = [
+        ("FC(F)(F)c1ccccc1", HeteroNucleus::F19, -70.0..=-55.0),
+        ("Fc1ccccc1", HeteroNucleus::F19, -122.0..=-105.0),
+        ("CC(F)(F)C", HeteroNucleus::F19, -105.0..=-75.0),
+        (
+            "c1ccc(P(c2ccccc2)c2ccccc2)cc1",
+            HeteroNucleus::P31,
+            -15.0..=5.0,
+        ),
+        (
+            "O=P(c1ccccc1)(c1ccccc1)c1ccccc1",
+            HeteroNucleus::P31,
+            20.0..=40.0,
+        ),
+        ("COP(=O)(OC)OC", HeteroNucleus::P31, -6.0..=8.0),
+        ("COP(OC)OC", HeteroNucleus::P31, 125.0..=155.0),
+        ("OP(=O)(O)O", HeteroNucleus::P31, -8.0..=8.0),
+        ("OB(O)c1ccccc1", HeteroNucleus::B11, 20.0..=36.0),
+        ("C[Si](C)(C)C", HeteroNucleus::Si29, -10.0..=10.0),
+        ("CC[Si](C)(C)C", HeteroNucleus::Si29, -5.0..=10.0),
+        ("C[Si](C)(C)OC", HeteroNucleus::Si29, 8.0..=28.0),
+    ];
+    for (smi, nuc, range) in cases {
+        let mol = AnalytMol::from_smiles(smi).expect("parse SMILES");
+        let preds = predict_heteronucleus_shifts_in_solvent(&mol, nuc, Some("CDCl3"))
+            .expect("predict with embedded GNN");
+        assert!(!preds.is_empty(), "{smi} produced no {nuc} predictions");
+        for p in &preds {
+            assert_eq!(p.source, NMREXP_GNN_SOURCE_TAG, "{smi} did not use GNN");
+            assert!(
+                range.contains(&p.shift_ppm),
+                "{smi} ({nuc}) shift {} outside {:?}",
+                p.shift_ppm,
+                range
+            );
+            assert!(p.sigma_ppm > 0.0 && p.sigma_ppm.is_finite());
         }
     }
 }

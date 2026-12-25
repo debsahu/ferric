@@ -4393,21 +4393,23 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         true
     );
 
-    // 3. predict_heteronucleus_shifts: valid multi-nucleus + honest uncertainty metadata
+    // 3. predict_heteronucleus_shifts: valid multi-nucleus + calibrated NMRexp GNN metadata
     let het_all = call(
         &mut server,
         "predict_heteronucleus_shifts",
-        json!({ "smiles": "FC(F)(F)c1ccccc1" }),
+        json!({ "smiles": "FC(F)(F)c1ccccc1", "solvent": "CDCl3" }),
     );
     assert_eq!(het_all["result"]["isError"], false, "{het_all}");
     let hsc = &het_all["result"]["structuredContent"];
     assert_eq!(hsc["nucleus"], "all");
-    assert_eq!(hsc["uncertainty_calibrated"], false);
+    assert_eq!(hsc["solvent"], "CDCl3");
+    assert_eq!(hsc["uncertainty_calibrated"], true);
     assert_eq!(
         hsc["uncertainty_label"],
-        "literature-estimate ±σ (uncalibrated pre-training)"
+        "Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)"
     );
     assert_eq!(hsc["prediction_count"], 3);
+    assert_eq!(hsc["predictions"][0]["source"], "nmrexp-gnn-v1");
 
     let het_p = call(
         &mut server,

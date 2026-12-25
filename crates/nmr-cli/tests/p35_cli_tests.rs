@@ -321,14 +321,22 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
     );
     let txt = String::from_utf8_lossy(&txt_out.stdout);
     assert!(
-        txt.contains("literature-estimate ±σ (uncalibrated pre-training)"),
-        "missing honest uncertainty label in:\n{txt}"
+        txt.contains("Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)"),
+        "missing calibrated GNN uncertainty label in:\n{txt}"
     );
     assert!(txt.contains("1J(C,F)"));
+    assert!(txt.contains("source=nmrexp-gnn-v1"));
 
-    // 2. JSON mode with --nucleus all
+    // 2. JSON mode with --nucleus all and explicit --solvent
     let json_out = Command::new(ferric_bin())
-        .args(["heteronuclei", "--smiles", "FP(=O)(O)O", "--json"])
+        .args([
+            "heteronuclei",
+            "--smiles",
+            "FP(=O)(O)O",
+            "--solvent",
+            "D2O",
+            "--json",
+        ])
         .output()
         .expect("run ferric heteronuclei all json");
     assert!(
@@ -337,13 +345,16 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
         String::from_utf8_lossy(&json_out.stderr)
     );
     let base_val: Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
-    assert_eq!(base_val["uncertainty_calibrated"], false);
+    assert_eq!(base_val["uncertainty_calibrated"], true);
     assert_eq!(
         base_val["uncertainty_label"],
-        "literature-estimate ±σ (uncalibrated pre-training)"
+        "Student-t5 calibrated ±σ (NMRexp GNN v1, 4-member ensemble)"
     );
     assert_eq!(base_val["nucleus"], "all");
     assert_eq!(base_val["prediction_count"], 2);
+    for pred in base_val["predictions"].as_array().unwrap() {
+        assert_eq!(pred["source"], "nmrexp-gnn-v1");
+    }
 
     // Capture baseline 19F shift before loading bundle
     let f19_base_out = Command::new(ferric_bin())

@@ -66,7 +66,8 @@ use crate::chem_analyt::elucidation::{
     ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig,
 };
 use crate::chem_analyt::heteronuclei_nmrexp::{
-    predict_all_heteronucleus_shifts, predict_heteronucleus_shifts, HeteroNucleus,
+    predict_all_heteronucleus_shifts_in_solvent, predict_heteronucleus_shifts_in_solvent,
+    HeteroNucleus, NMREXP_CALIBRATED_UNCERTAINTY_LABEL, NMREXP_GNN_SOURCE_TAG,
 };
 use crate::chem_analyt::AnalytMol;
 use crate::classify::classify_nmr_workspace;
@@ -9774,6 +9775,19 @@ impl McpServer {
             }
         };
 
+        let solvent = match args.get("solvent") {
+            None | Some(Value::Null) => "CDCl3",
+            Some(v) => match v.as_str() {
+                Some(s) if !s.trim().is_empty() && s.len() <= 64 => s.trim(),
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'solvent' must be a non-empty string (<= 64 chars)",
+                    );
+                }
+            },
+        };
+
         let mol = match AnalytMol::from_smiles(smiles) {
             Ok(m) => m,
             Err(e) => {
@@ -9785,8 +9799,8 @@ impl McpServer {
         };
         let canonical_smiles = mol.to_smiles();
         let predictions = match nucleus_filter {
-            Some(nuc) => predict_heteronucleus_shifts(&mol, nuc),
-            None => predict_all_heteronucleus_shifts(&mol),
+            Some(nuc) => predict_heteronucleus_shifts_in_solvent(&mol, nuc, Some(solvent)),
+            None => predict_all_heteronucleus_shifts_in_solvent(&mol, Some(solvent)),
         };
         let predictions = match predictions {
             Ok(p) => p,
@@ -9797,13 +9811,23 @@ impl McpServer {
                 );
             }
         };
+        let calibrated = predictions.is_empty()
+            || predictions
+                .iter()
+                .all(|p| p.source == NMREXP_GNN_SOURCE_TAG);
+        let uncertainty_label = if calibrated {
+            NMREXP_CALIBRATED_UNCERTAINTY_LABEL
+        } else {
+            MCP_HETERONUCLEI_UNCERTAINTY_LABEL
+        };
 
         McpCallToolResult::ok_json(&json!({
             "smiles": smiles,
             "canonical_smiles": canonical_smiles,
+            "solvent": solvent,
             "nucleus": nucleus_filter.map_or_else(|| "all".to_string(), |n| n.as_str().to_string()),
-            "uncertainty_label": MCP_HETERONUCLEI_UNCERTAINTY_LABEL,
-            "uncertainty_calibrated": false,
+            "uncertainty_label": uncertainty_label,
+            "uncertainty_calibrated": calibrated,
             "prediction_count": predictions.len(),
             "predictions": predictions,
         }))
@@ -13651,7 +13675,7 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
         },
         McpToolDescriptor {
             name: "predict_heteronucleus_shifts".to_string(),
-            description: "Predict rule-based 19F, 31P, 11B, and 29Si NMR chemical shifts, characteristic J-couplings, and honest literature-estimate ±σ (uncalibrated pre-training) metadata from an inline SMILES string (read-only, zero host paths).".to_string(),
+            description: "Predict 19F, 31P, 11B, and 29Si NMR chemical shifts, characteristic J-couplings, and calibrated Student-t5 ±σ uncertainties using embedded NMRexp GNN ensembles (with honest literature-rule fallback) from an inline SMILES string (read-only, zero host paths).".to_string(),
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -13663,6 +13687,10 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
                         "type": "string",
                         "enum": ["19F", "31P", "11B", "29Si", "all"],
                         "description": "Target heteronucleus filter (default: all)."
+                    },
+                    "solvent": {
+                        "type": "string",
+                        "description": "Optional NMR solvent conditioning (default: CDCl3)."
                     }
                 },
                 "required": ["smiles"],
