@@ -2883,34 +2883,66 @@ fn parse_prot_res_seq(tok: &str) -> Result<(Option<String>, i32), String> {
 /// Single-source-of-truth atom-ID remapper for exported `.peaks` lists.
 ///
 /// For every non-zero atom number in every peak row and continuation (`alt_assignments`) row:
-/// 1. Looks up `(res_seq, canonical_atom_name)` in `orig_prot`.
-/// 2. Finds that same `(res_seq, canonical_atom_name)` in `exported_prot` and writes its `atom_id`.
-/// 3. If absent from either list, clears the assignment to `None` (`0`) and increments the dropped count.
+/// 1. Looks up `(res_seq, canonical_atom_name, shift_ppm)` in `orig_prot`.
+/// 2. Finds that same `(res_seq, canonical_atom_name)` in `exported_prot`.
+/// 3. Verifies the atom's chemical shift did not move by more than tolerance (`0.05 ppm` for 1H,
+///    `0.5 ppm` for 15N/13C) — comparing **old shift vs new shift**, never shift vs peak position,
+///    so valid assignments on folded/aliased peaks are preserved.
+/// 4. Writes the new `atom_id`, or clears to `None` (`0`) and increments the dropped count.
 pub fn remap_peak_assignments_against_prot(
     lists: &mut [XeasyPeakList],
     orig_prot: &ProtList,
     exported_prot: &ProtList,
 ) -> usize {
-    let orig_by_id: BTreeMap<u32, (i32, String)> = orig_prot
+    let orig_by_id: BTreeMap<u32, (i32, String, Option<f64>)> = orig_prot
         .entries
         .iter()
-        .map(|e| (e.atom_id, (e.res_seq, canonical_atom_name(&e.atom_name))))
+        .map(|e| {
+            (
+                e.atom_id,
+                (e.res_seq, canonical_atom_name(&e.atom_name), e.shift_ppm),
+            )
+        })
         .collect();
-    let exp_by_key: BTreeMap<(i32, String), u32> = exported_prot
+    let exp_by_key: BTreeMap<(i32, String), (u32, Option<f64>)> = exported_prot
         .entries
         .iter()
-        .map(|e| ((e.res_seq, canonical_atom_name(&e.atom_name)), e.atom_id))
+        .map(|e| {
+            (
+                (e.res_seq, canonical_atom_name(&e.atom_name)),
+                (e.atom_id, e.shift_ppm),
+            )
+        })
         .collect();
+
+    let is_proton = |atom: &str| atom.starts_with('H') || atom.starts_with('Q');
 
     let mut dropped = 0usize;
     let remap_slot = |slot: &mut Option<u32>, dropped_cnt: &mut usize| {
         if let Some(old_id) = *slot {
-            match orig_by_id.get(&old_id).and_then(|k| exp_by_key.get(k)) {
-                Some(&new_id) => *slot = Some(new_id),
-                None => {
-                    *slot = None;
-                    *dropped_cnt += 1;
+            let Some((rs, canon, orig_shift)) = orig_by_id.get(&old_id) else {
+                *slot = None;
+                *dropped_cnt += 1;
+                return;
+            };
+            let Some(&(new_id, exp_shift)) = exp_by_key.get(&(*rs, canon.clone())) else {
+                *slot = None;
+                *dropped_cnt += 1;
+                return;
+            };
+            let shifted_too_far = match (*orig_shift, exp_shift) {
+                (Some(old_s), Some(new_s)) => {
+                    let tol = if is_proton(canon) { 0.05 } else { 0.5 };
+                    (new_s - old_s).abs() > tol
                 }
+                (Some(_), None) => true,
+                _ => false,
+            };
+            if shifted_too_far {
+                *slot = None;
+                *dropped_cnt += 1;
+            } else {
+                *slot = Some(new_id);
             }
         }
     };
@@ -2928,6 +2960,28 @@ pub fn remap_peak_assignments_against_prot(
         }
     }
     dropped
+}
+
+/// Clear all primary and continuation atom assignments to `None` (`0`), returning the cleared count.
+pub fn clear_peak_assignments(lists: &mut [XeasyPeakList]) -> usize {
+    let mut cleared = 0usize;
+    for list in lists.iter_mut() {
+        for pk in &mut list.peaks {
+            for slot in &mut pk.assignments {
+                if slot.take().is_some() {
+                    cleared += 1;
+                }
+            }
+            for alt in &mut pk.alt_assignments {
+                for slot in &mut alt.assignments {
+                    if slot.take().is_some() {
+                        cleared += 1;
+                    }
+                }
+            }
+        }
+    }
+    cleared
 }
 
 fn nef_comment_has_space(comment: Option<&str>) -> bool {

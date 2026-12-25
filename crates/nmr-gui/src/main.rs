@@ -11858,6 +11858,19 @@ impl NmrWorkbenchApp {
                     Ok(pks) => {
                         let count = pks.len();
                         self.clear_joint_route_state();
+                        if self.is_demo_sequence {
+                            // Clear demo protein shifts/assignments so user's .peaks can never be
+                            // paired with built-in ubiquitin demo shifts (R5 B1).
+                            self.sequence.clear();
+                            self.seq_ids.clear();
+                            self.reference = None;
+                            self.pred_ref = None;
+                            self.pred_conf.clear();
+                            self.pred_ambiguity_codes.clear();
+                            self.assign_res = None;
+                            self.loaded_xeasy_prot = None;
+                            self.is_demo_sequence = false;
+                        }
                         self.peaks = pks;
                         self.truth = None;
                         self.peaks_are_simulated = false;
@@ -11886,30 +11899,7 @@ impl NmrWorkbenchApp {
     }
 
     fn export_xeasy_action(&mut self, ctx: &egui::Context) {
-        // Always export the CURRENT project state (`pred_ref` if non-empty, else `reference`;
-        // current `self.peaks`), carrying over original XEASY metadata only for matching rows
-        // and remapping every peak atom ID against the final exported `.prot` (R4 B1).
-        let used_fallback_ref = self.pred_ref.as_ref().is_some_and(|p| p.shifts.is_empty())
-            && self
-                .reference
-                .as_ref()
-                .is_some_and(|r| !r.shifts.is_empty());
-        let ref_opt = if used_fallback_ref {
-            self.reference.as_ref()
-        } else {
-            self.pred_ref.as_ref().or(self.reference.as_ref())
-        };
-        let Some(ref_data) = ref_opt else {
-            self.status_msg = "No chemical shifts available to export as XEASY/CARA .prot".into();
-            return;
-        };
-        let mut prot = nmr_core::xeasy_io::ProtList::from_reference(ref_data);
-        if let Some(ref loaded) = self.loaded_xeasy_prot {
-            prot.merge_metadata_from(loaded);
-        }
-        let prot_text = nmr_core::xeasy_io::format_prot(&prot);
-
-        // Do NOT export simulated peaks as measured experimental data (B6).
+        // Do NOT export simulated peaks as measured experimental data (R1 B6).
         let is_simulated = self.peaks_are_simulated || self.truth.is_some();
         let skipped_sim_count = if is_simulated { self.peaks.len() } else { 0 };
         let mut peak_lists = if is_simulated || self.peaks.is_empty() {
@@ -11923,20 +11913,63 @@ impl NmrWorkbenchApp {
                 }
             }
         };
+
+        // Never pair a user's .peaks with built-in demo shifts (R5 B1).
+        let has_pred_shifts =
+            !self.is_demo_sequence && self.pred_ref.as_ref().is_some_and(|p| !p.shifts.is_empty());
+        let has_user_ref = !self.is_demo_sequence
+            && self
+                .reference
+                .as_ref()
+                .is_some_and(|r| !r.shifts.is_empty());
+        let used_fallback_ref = !has_pred_shifts && self.pred_ref.is_some() && has_user_ref;
+        let ref_opt = if has_pred_shifts {
+            self.pred_ref.as_ref()
+        } else if has_user_ref {
+            self.reference.as_ref()
+        } else {
+            None
+        };
+
+        let prot_opt = ref_opt.map(|ref_data| {
+            let mut prot = nmr_core::xeasy_io::ProtList::from_reference(ref_data);
+            if let Some(ref loaded) = self.loaded_xeasy_prot {
+                prot.merge_metadata_from(loaded);
+            }
+            prot
+        });
+
+        if prot_opt.is_none() && peak_lists.is_empty() {
+            self.status_msg =
+                "No user chemical shifts or measured peaks available to export as XEASY/CARA"
+                    .into();
+            return;
+        }
+
         let mut dropped_assign_count = 0usize;
+        let mut cleared_unverified_count = 0usize;
         if !self.loaded_xeasy_peak_lists.is_empty() && !peak_lists.is_empty() {
             nmr_core::xeasy_io::merge_peak_list_metadata(
                 &mut peak_lists,
                 &self.loaded_xeasy_peak_lists,
             );
-            if let Some(ref orig_prot) = self.loaded_xeasy_prot {
-                dropped_assign_count = nmr_core::xeasy_io::remap_peak_assignments_against_prot(
-                    &mut peak_lists,
-                    orig_prot,
-                    &prot,
-                );
+            if let Some(ref prot) = prot_opt {
+                if let Some(ref orig_prot) = self.loaded_xeasy_prot {
+                    dropped_assign_count = nmr_core::xeasy_io::remap_peak_assignments_against_prot(
+                        &mut peak_lists,
+                        orig_prot,
+                        prot,
+                    );
+                } else {
+                    // A .prot from another source is written alongside peaks whose atom IDs
+                    // cannot be verified against a loaded .prot — clear them to 0 (R5 B1).
+                    cleared_unverified_count =
+                        nmr_core::xeasy_io::clear_peak_assignments(&mut peak_lists);
+                }
             }
         }
+
+        let prot_text_opt = prot_opt.as_ref().map(nmr_core::xeasy_io::format_prot);
 
         #[cfg(not(target_arch = "wasm32"))]
         let stem_base: String = Path::new(self.export_prefix.trim())
@@ -11970,12 +12003,18 @@ impl NmrWorkbenchApp {
         let peak_filenames =
             nmr_core::xeasy_io::unique_peak_list_filenames(&peak_lists, &stem_base, "peaks");
 
-        let mut preview = format!("# --- shifts.prot ---\n{prot_text}");
+        let mut preview = String::new();
+        if let Some(ref pt) = prot_text_opt {
+            preview.push_str(&format!("# --- shifts.prot ---\n{pt}"));
+        }
         #[cfg(target_arch = "wasm32")]
         let mut peak_files: Vec<(String, String)> = Vec::with_capacity(peak_lists.len());
         for (pl, fname) in peak_lists.iter().zip(&peak_filenames) {
             let body = nmr_core::xeasy_io::format_peaks(pl);
-            preview.push_str(&format!("\n# --- {fname} ---\n{body}"));
+            if !preview.is_empty() {
+                preview.push('\n');
+            }
+            preview.push_str(&format!("# --- {fname} ---\n{body}"));
             #[cfg(target_arch = "wasm32")]
             peak_files.push((fname.clone(), body));
         }
@@ -11994,7 +12033,9 @@ impl NmrWorkbenchApp {
             ""
         };
         let dropped_note = if dropped_assign_count > 0 {
-            format!(" (dropped {dropped_assign_count} peak assignment(s) not in exported .prot)")
+            format!(" (dropped {dropped_assign_count} peak assignment(s) missing or shifted)")
+        } else if cleared_unverified_count > 0 {
+            format!(" (cleared {cleared_unverified_count} unverified peak assignment(s) to 0)")
         } else {
             String::new()
         };
@@ -12004,11 +12045,16 @@ impl NmrWorkbenchApp {
             let _ = ctx;
             let stem = Path::new(self.export_prefix.trim()).with_extension("");
             let parent = stem.parent().unwrap_or_else(|| Path::new(""));
-            let prot_out = PathBuf::from(format!("{}.prot", stem.display()));
-            if let Err(e) = nmr_core::xeasy_io::write_prot(&prot_out, &prot) {
-                self.status_msg = format!("XEASY/CARA .prot export failed: {e}");
-                return;
-            }
+            let prot_note = if let Some(ref prot) = prot_opt {
+                let prot_out = PathBuf::from(format!("{}.prot", stem.display()));
+                if let Err(e) = nmr_core::xeasy_io::write_prot(&prot_out, prot) {
+                    self.status_msg = format!("XEASY/CARA .prot export failed: {e}");
+                    return;
+                }
+                format!("{} ({} shifts)", prot_out.display(), prot.assigned_count())
+            } else {
+                "no .prot written (no user shifts loaded)".to_string()
+            };
             let mut n_written_peaks = 0usize;
             for (pl, fname) in peak_lists.iter().zip(&peak_filenames) {
                 let pk_out = parent.join(fname);
@@ -12019,23 +12065,28 @@ impl NmrWorkbenchApp {
                 n_written_peaks += pl.peaks.len();
             }
             self.status_msg = format!(
-                "Exported XEASY/CARA {} ({} shifts) + {} peak list(s) ({n_written_peaks} peaks){sim_note}{fallback_note}{dropped_note}",
-                prot_out.display(),
-                prot.assigned_count(),
+                "Exported XEASY/CARA {prot_note} + {} peak list(s) ({n_written_peaks} peaks){sim_note}{fallback_note}{dropped_note}",
                 peak_lists.len()
             );
         }
 
         #[cfg(target_arch = "wasm32")]
         {
-            let _ = trigger_browser_nef_download("shifts.prot", prot_text.as_bytes());
+            if let Some(ref pt) = prot_text_opt {
+                let _ = trigger_browser_nef_download("shifts.prot", pt.as_bytes());
+            }
             for (fname, body) in &peak_files {
                 let _ = trigger_browser_nef_download(fname, body.as_bytes());
             }
             ctx.copy_text(preview);
             self.show_text_io_modal = true;
+            let prot_note = if prot_text_opt.is_some() {
+                "shifts.prot"
+            } else {
+                "no .prot written (no user shifts loaded)"
+            };
             self.status_msg = format!(
-                "Exported XEASY/CARA shifts.prot + {} peak list(s) in memory{sim_note}{fallback_note}{dropped_note} (copied to clipboard)",
+                "Exported XEASY/CARA {prot_note} + {} peak list(s) in memory{sim_note}{fallback_note}{dropped_note} (copied to clipboard)",
                 peak_files.len()
             );
         }
@@ -36113,9 +36164,13 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             edited_pk
                 .peaks
                 .iter()
-                .any(|p| (p.coords[0] - 8.21).abs() < 1e-3
-                    && p.assignments == vec![Some(101), Some(205)]),
-            "unchanged peak keeps original assignments"
+                .any(|p| (p.coords[0] - 8.21).abs() < 1e-3 && p.assignments == vec![None, None]),
+            "peak whose atom moved >0.05 ppm (1H) / >0.5 ppm (15N) in pred_ref must drop stale assignment"
+        );
+        assert!(
+            app2.status_msg.contains("dropped 2"),
+            "expected dropped 2 in status_msg, got: {}",
+            app2.status_msg
         );
         assert!(
             edited_pk
@@ -36344,5 +36399,135 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
 
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn test_t36_1_r6_demo_isolation_shift_drift_drop_and_folded_peak() {
+        let ctx = eframe::egui::Context::default();
+
+        // 1. Start from the loaded demo, load ONLY an assigned .peaks (NO .prot), export
+        //    with numbering starting at 1 and 101. No demo shift or residue may appear!
+        for base_id in [1u32, 101u32] {
+            let a1 = base_id;
+            let a2 = base_id + 1;
+            let peaks_only = format!(
+                "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.000000e+06  5.000e+02 r   0 {a1} {a2}
+"
+            );
+            let dir = std::env::temp_dir().join(format!(
+                "ferric_gui_r6_only_b{base_id}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let prefix = dir.join("only").display().to_string();
+            let mut app = super::NmrWorkbenchApp {
+                export_prefix: prefix,
+                ..Default::default()
+            };
+            app.load_builtin_demo_suite();
+            app.load_text_in_memory(&peaks_only, "only.peaks");
+            app.export_xeasy_action(&ctx);
+            assert!(
+                !dir.join("only.prot").exists(),
+                "must NOT write demo .prot shifts alongside user's .peaks"
+            );
+            let pk_out = nmr_core::xeasy_io::read_xeasy_peaks(dir.join("only_HSQC.peaks")).unwrap();
+            assert_eq!(pk_out.peaks[0].assignments, vec![Some(a1), Some(a2)]);
+            assert!(
+                app.status_msg.contains("no .prot written"),
+                "expected clear status message, got: {}",
+                app.status_msg
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2. Load both .prot and .peaks, set a pred_ref with two exchanged residues
+        //    (|dH| > 0.05, |dN| > 0.5) -> affected assignments MUST drop to 0 and be counted!
+        let dir2 = std::env::temp_dir().join(format!("ferric_gui_r6_swap_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        let prot_txt = "\
+ 101   8.210   0.020   HN      1 ALA
+ 102 120.400   0.200   N       1 ALA
+ 103   8.939   0.020   HN      2 GLY
+ 104 115.426   0.200   N       2 GLY
+";
+        let peaks_txt = "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.210 120.400 1 U  1.000000e+06  5.000e+02 r   0 101 102
+   2   8.939 115.426 1 U  9.000000e+05  2.000e+02 r   0 103 104
+";
+        let orig_prot = nmr_core::xeasy_io::parse_prot_str(prot_txt).unwrap();
+        let mut app2 = super::NmrWorkbenchApp {
+            export_prefix: dir2.join("sw").display().to_string(),
+            ..Default::default()
+        };
+        app2.load_text_in_memory(prot_txt, "sw.prot");
+        app2.load_text_in_memory(peaks_txt, "sw.peaks");
+        let mut swapped = nmr_core::nmrstar::Reference::new(
+            vec!["ALA".to_string(), "GLY".to_string()],
+            vec![1, 2],
+        );
+        swapped.shifts.insert((0, "H".to_string()), 8.939);
+        swapped.shifts.insert((0, "N".to_string()), 115.426);
+        swapped.shifts.insert((1, "H".to_string()), 8.210);
+        swapped.shifts.insert((1, "N".to_string()), 120.400);
+        app2.pred_ref = Some(swapped);
+        app2.export_xeasy_action(&ctx);
+        let (_, epk2) = assert_exported_xeasy_refs_valid(
+            &dir2.join("sw.prot"),
+            &dir2.join("sw_HSQC.peaks"),
+            &orig_prot,
+        );
+        assert_eq!(epk2.peaks[0].assignments, vec![None, None]);
+        assert_eq!(epk2.peaks[1].assignments, vec![None, None]);
+        assert!(
+            app2.status_msg.contains("dropped 4"),
+            "expected 'dropped 4' in status, got: {}",
+            app2.status_msg
+        );
+        let _ = std::fs::remove_dir_all(&dir2);
+
+        // 3. Folded peak whose coordinate differs from its atom's shift by sweep width (32 ppm):
+        //    export unchanged -> assignment MUST be KEPT (old shift == new shift!).
+        let dir3 = std::env::temp_dir().join(format!("ferric_gui_r6_fold_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir3);
+        std::fs::create_dir_all(&dir3).unwrap();
+        let fold_prot_txt = "\
+ 201   8.210   0.020   HN      1 ALA
+ 202 135.400   0.200   N       1 ALA
+";
+        let fold_peaks_txt = "\
+# Number of dimensions 2
+#INAME 1 1H
+#INAME 2 15N
+#SPECTRUM HSQC
+   1   8.210 103.400 1 U  1.000000e+06  5.000e+02 r   0 201 202
+";
+        let mut app3 = super::NmrWorkbenchApp {
+            export_prefix: dir3.join("fl").display().to_string(),
+            ..Default::default()
+        };
+        app3.load_text_in_memory(fold_prot_txt, "fl.prot");
+        app3.load_text_in_memory(fold_peaks_txt, "fl.peaks");
+        app3.export_xeasy_action(&ctx);
+        let ep_fl = nmr_core::xeasy_io::read_prot(dir3.join("fl.prot")).unwrap();
+        let epk_fl = nmr_core::xeasy_io::read_xeasy_peaks(dir3.join("fl_HSQC.peaks")).unwrap();
+        assert_eq!(
+            epk_fl.peaks[0].assignments,
+            vec![Some(201), Some(202)],
+            "folded peak with unchanged atom shifts must keep its assignment"
+        );
+        assert!(ep_fl.by_atom_id().contains_key(&202));
+        let _ = std::fs::remove_dir_all(&dir3);
     }
 }
