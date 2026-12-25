@@ -1,5 +1,5 @@
 [build-system]
-requires = ["maturin>=1.7,<2.0"]
+requires = ["maturin>=1.8,<2.0"]
 build-backend = "maturin"
 
 [project]
@@ -7,7 +7,16 @@ name = "ferric-nmr"
 version = "0.23.0"
 description = "Pure-Rust Python bindings for FERRIC biomolecular and analytical NMR workflows"
 readme = "crates/nmr-py/README.md"
-license = { text = "MIT" }
+license = "MIT"
+license-files = [
+    "LICENSE",
+    "THIRD_PARTY.md",
+    "LICENSES/Apache-2.0.txt",
+    "crates/nmr-py/LICENSES/BSD-2-Clause.txt",
+    "crates/nmr-py/LICENSES/CC-BY-4.0-ATTRIBUTION.txt",
+    "data/priors/PROVENANCE.md",
+    "data/torsion_db/PROVENANCE.md",
+]
 requires-python = ">=3.9"
 authors = [
     { name = "Debashish Sahu", email = "debashish.sahu@gmail.com" },
@@ -16,7 +25,6 @@ keywords = ["nmr", "spectroscopy", "chemistry", "bioinformatics", "rust", "pyo3"
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Science/Research",
-    "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.9",
@@ -49,8 +57,10 @@ module-name = "ferric_nmr"
 bindings = "pyo3"
 features = ["pyo3/extension-module"]
 strip = true
+# Build-only assets strictly in sdist (never dumped at top level of site-packages).
+# License & provenance files are placed inside ferric_nmr-*.dist-info/licenses/ via
+# [project] license-files above.
 include = [
-    # Required for building from sdist (referenced by include_str!/include_bytes! in nmr-core)
     { path = "Cargo.toml", format = "sdist" },
     { path = "crates/nmr-core/data/*", format = "sdist" },
     { path = "data/priors/bmrb_priors.json", format = "sdist" },
@@ -58,11 +68,4 @@ include = [
     { path = "data/fixtures/synthetic_ubiquitin.str", format = "sdist" },
     { path = "data/torsion_db/torsion_corpus.tsv", format = "sdist" },
     { path = "crates/nmr-py/tests/*", format = "sdist" },
-    # Required licence & provenance attributions shipped in both sdist and wheel
-    { path = "LICENSE", format = ["sdist", "wheel"] },
-    { path = "THIRD_PARTY.md", format = ["sdist", "wheel"] },
-    { path = "LICENSES/Apache-2.0.txt", format = ["sdist", "wheel"] },
-    { path = "crates/nmr-py/LICENSES/*", format = ["sdist", "wheel"] },
-    { path = "data/priors/PROVENANCE.md", format = ["sdist", "wheel"] },
-    { path = "data/torsion_db/PROVENANCE.md", format = ["sdist", "wheel"] },
 ]

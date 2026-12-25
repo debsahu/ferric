@@ -249,7 +249,32 @@ def test_pick_peaks_2d_neural_respects_snr_and_amide_window():
 
 
 def test_validation_and_pathlike_support(tmp_path: Path):
-    # B4: out-of-range res_index and non-finite shifts raise ValueError (never PanicException)
+    # S1: axes rounded to 4 decimals pass the 5%-step tolerance
+    rounded_h = np.round(np.linspace(11.0, 6.0, 86), 4)
+    rounded_n = np.round(np.linspace(132.0, 108.0, 64), 4)
+    ferric_nmr.pick_peaks_2d(np.zeros((64, 86), dtype=np.float32), rounded_h, rounded_n)
+
+    # S2: complex arrays are rejected explicitly (no silent real-part truncation)
+    with pytest.raises(ValueError):
+        ferric_nmr.pick_peaks_2d(
+            np.zeros((32, 32), dtype=np.complex128),
+            np.linspace(10.5, 6.5, 32),
+            np.linspace(132.0, 108.0, 32),
+        )
+    with pytest.raises(ValueError):
+        ferric_nmr.fit_dosy_1d(
+            np.linspace(1.0e8, 1.0e10, 10),
+            np.ones(10, dtype=np.complex64),
+        )
+    with pytest.raises(ValueError):
+        ferric_nmr.fit_1d_multiplets(
+            np.linspace(4.0, 4.2, 100),
+            np.ones(100, dtype=np.complex128),
+            4.02,
+            4.18,
+        )
+
+    # B4 / M4 / S3: bad res_index (including -1), empty/dup seq_ids, whitespace names
     bad_star = {
         "sequence": ["ALA"],
         "seq_ids": [1],
@@ -257,6 +282,41 @@ def test_validation_and_pathlike_support(tmp_path: Path):
     }
     with pytest.raises(ValueError):
         ferric_nmr.write_nmrstar(tmp_path / "bad.str", bad_star)
+
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(
+            tmp_path / "neg.str",
+            {
+                "sequence": ["ALA"],
+                "seq_ids": [1],
+                "shifts": [{"res_index": -1, "atom": "CA", "shift_ppm": 52.5}],
+            },
+        )
+
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(tmp_path / "empty.str", {"sequence": [], "seq_ids": [], "shifts": []})
+
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(
+            tmp_path / "dup.str",
+            {"sequence": ["ALA", "GLY"], "seq_ids": [1, 1], "shifts": []},
+        )
+
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(
+            tmp_path / "ws_res.str",
+            {"sequence": ["X Y"], "seq_ids": [1], "shifts": []},
+        )
+
+    with pytest.raises(ValueError):
+        ferric_nmr.write_nmrstar(
+            tmp_path / "ws_atom.str",
+            {
+                "sequence": ["ALA"],
+                "seq_ids": [1],
+                "shifts": [{"res_index": 0, "atom": "C A", "shift_ppm": 52.5}],
+            },
+        )
 
     bad_shift_nan = {
         "sequence": ["ALA"],
@@ -306,28 +366,74 @@ def test_validation_and_pathlike_support(tmp_path: Path):
             "ALA", [{"exp": "HSQC", "h": 8.2, "n": 120.0}], solver="idp-joint"
         )
 
+    # M1: seeds=0 rejected
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone(
+            "ALA", [{"exp": "HSQC", "h": 8.2, "n": 120.0}], seeds=0
+        )
+
+    # M2: 15N-HSQC and TROSY aliases accepted
+    res_alias = ferric_nmr.assign_backbone(
+        "ALA",
+        [
+            {"exp": "15N-HSQC", "h": 8.25, "n": 124.2},
+            {"exp": "TROSY", "h": 8.18, "n": 122.4},
+        ],
+        solver="evo-graph",
+        seeds=1,
+    )
+    assert len(res_alias["assignments"]) >= 1
+
+    # M3: both standard and evo-graph reject HNCA-only inputs missing HSQC roots
+    for slv in ("evo-graph", "standard"):
+        with pytest.raises(ValueError):
+            ferric_nmr.assign_backbone(
+                "ALA",
+                [{"exp": "HNCA", "h": 8.25, "n": 124.2, "c": 52.5}],
+                solver=slv,
+                seeds=1,
+            )
+
 
 def test_gil_released_during_dosy_fit():
     import threading
     import time
 
-    b = np.linspace(1.0e8, 2.0e10, 20)
+    # Large workload (>= 100 ms total wall time) so the ticker measurement is deterministic
+    # across both fast and slow CI runners.
+    b = np.linspace(1.0e8, 2.0e10, 4000)
     y = 1.0 * np.exp(-b * 2.5e-10) + 0.5 * np.exp(-b * 9.0e-10)
-    ticks = 0
-    stop = threading.Event()
 
-    def ticker():
-        nonlocal ticks
-        while not stop.is_set():
-            ticks += 1
-            time.sleep(0.005)
+    def count_ticks(fn):
+        ticks = 0
+        stop = threading.Event()
 
-    t = threading.Thread(target=ticker)
-    t.start()
-    try:
-        ferric_nmr.fit_dosy_1d(b, y, max_components=3, bootstrap_samples=400, seed=42)
-    finally:
-        stop.set()
-        t.join()
-    assert ticks >= 2
+        def ticker():
+            nonlocal ticks
+            while not stop.is_set():
+                ticks += 1
+                time.sleep(0.005)
+
+        t = threading.Thread(target=ticker)
+        t.start()
+        t0 = time.perf_counter()
+        try:
+            fn()
+        finally:
+            elapsed = time.perf_counter() - t0
+            stop.set()
+            t.join()
+        return ticks, elapsed
+
+    def workload():
+        t_end = time.perf_counter() + 0.15
+        while True:
+            ferric_nmr.fit_dosy_1d(b, y, max_components=3, bootstrap_samples=40, seed=42)
+            if time.perf_counter() >= t_end:
+                break
+
+    fit_ticks, fit_elapsed = count_ticks(workload)
+    base_ticks, _ = count_ticks(lambda: time.sleep(fit_elapsed))
+    assert base_ticks >= 10
+    assert fit_ticks >= max(5, int(0.25 * base_ticks))
 

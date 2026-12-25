@@ -7,7 +7,7 @@
 // `pyo3 0.22` `#[pyfunction]` macro expansion emits `.map_err(Into::into)` on `PyResult` returns.
 #![allow(clippy::useless_conversion)]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
@@ -136,7 +136,23 @@ fn json_to_py(py: Python<'_>, val: &Value) -> PyResult<PyObject> {
     }
 }
 
+fn reject_complex_array(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<()> {
+    if let Ok(dtype) = obj.getattr("dtype") {
+        if let Ok(kind_obj) = dtype.getattr("kind") {
+            if let Ok(kind) = kind_obj.extract::<String>() {
+                if kind == "c" {
+                    return Err(PyValueError::new_err(format!(
+                        "{name} has complex dtype; complex arrays are not supported (pass array.real after phasing)"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn extract_f64_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
+    reject_complex_array(obj, name)?;
     if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
         let view = arr.as_array();
         return Ok(view.iter().copied().collect());
@@ -162,6 +178,7 @@ fn extract_f64_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<f64>> {
 }
 
 fn extract_f32_2d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<(Vec<f32>, usize, usize)> {
+    reject_complex_array(obj, name)?;
     if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
         let shape = arr.shape();
         let (ny, nx) = (shape[0], shape[1]);
@@ -226,7 +243,7 @@ fn build_axis_from_coords(label: &str, coords: &[f64], obs_mhz: f64) -> PyResult
             "axis '{label}' must have a non-zero span"
         )));
     }
-    let tol = 1e-3 * step.abs();
+    let tol = 0.05 * step.abs();
     for (i, &val) in coords.iter().enumerate() {
         if i > 0 && (val - coords[i - 1]) * step <= 0.0 {
             return Err(PyValueError::new_err(format!(
@@ -343,6 +360,9 @@ fn peak_to_pydict(py: Python<'_>, p: &Peak) -> PyResult<PyObject> {
 fn normalize_and_validate_experiment(raw: &str) -> PyResult<String> {
     let norm = raw.trim().to_ascii_uppercase().replace(['(', ')', '-'], "");
     let exp = match norm.as_str() {
+        "15NHSQC" | "N15HSQC" | "TROSY" | "15NTROSY" | "N15TROSY" | "HSQCTROSY" => {
+            "HSQC".to_string()
+        }
         "HN_CA_HA" | "HNCA_HA" => "HNCAHA".to_string(),
         "HBHACONNH" | "HBHACOCANH" | "HBHA_CO_NH" | "HBHA_CONH" => "HBHACONH".to_string(),
         "AROMC13HSQC" => "AROM_C13HSQC".to_string(),
@@ -823,8 +843,14 @@ fn assign_backbone(
     if parsed_peaks.is_empty() {
         return Err(PyValueError::new_err("peaks list must not be empty"));
     }
+    if !parsed_peaks.iter().any(|p| p.exp == "HSQC") {
+        return Err(PyValueError::new_err("an HSQC peak list is required"));
+    }
+    if seeds == 0 {
+        return Err(PyValueError::new_err("seeds must be >= 1"));
+    }
 
-    let n_seeds = seeds.max(1);
+    let n_seeds = seeds;
     let norm_solver = solver.trim().to_ascii_lowercase();
     if matches!(norm_solver.as_str(), "idp-joint" | "idp_joint" | "idp") {
         return Err(PyValueError::new_err(
@@ -1150,10 +1176,28 @@ fn write_nmrstar(
         .get_item("seq_ids")?
         .ok_or_else(|| PyValueError::new_err("NMR-STAR dict missing 'seq_ids'"))?
         .extract()?;
+    if seq.is_empty() {
+        return Err(PyValueError::new_err("sequence must not be empty"));
+    }
     if seq.len() != seq_ids.len() {
         return Err(PyValueError::new_err(
             "sequence and seq_ids must have equal length",
         ));
+    }
+    for (idx, res) in seq.iter().enumerate() {
+        if res.is_empty() || res.chars().any(char::is_whitespace) {
+            return Err(PyValueError::new_err(format!(
+                "residue name at index {idx} must be non-empty and contain no whitespace, got {res:?}"
+            )));
+        }
+    }
+    let mut seen_ids = HashSet::with_capacity(seq_ids.len());
+    for &sid in &seq_ids {
+        if !seen_ids.insert(sid) {
+            return Err(PyValueError::new_err(format!(
+                "duplicate seq_id {sid} in NMR-STAR sequence"
+            )));
+        }
     }
     let n_res = seq.len();
     let mut reference = Reference::new(seq, seq_ids);
@@ -1165,21 +1209,24 @@ fn write_nmrstar(
             let row = row_obj
                 .downcast::<PyDict>()
                 .map_err(|_| PyTypeError::new_err("each shift entry must be a dict"))?;
-            let res_index: usize = row
+            let raw_idx: i64 = row
                 .get_item("res_index")?
                 .ok_or_else(|| PyValueError::new_err("shift dict missing 'res_index'"))?
                 .extract()?;
-            if res_index >= n_res {
+            if raw_idx < 0 || raw_idx >= n_res as i64 {
                 return Err(PyValueError::new_err(format!(
-                    "shift res_index {res_index} is out of range for sequence of length {n_res}"
+                    "shift res_index {raw_idx} is out of range for sequence of length {n_res}"
                 )));
             }
+            let res_index = raw_idx as usize;
             let atom: String = row
                 .get_item("atom")?
                 .ok_or_else(|| PyValueError::new_err("shift dict missing 'atom'"))?
                 .extract()?;
-            if atom.trim().is_empty() {
-                return Err(PyValueError::new_err("shift 'atom' must not be empty"));
+            if atom.is_empty() || atom.chars().any(char::is_whitespace) {
+                return Err(PyValueError::new_err(format!(
+                    "shift 'atom' must be non-empty and contain no whitespace, got {atom:?}"
+                )));
             }
             let val = require_finite(
                 row.get_item("shift_ppm")?

@@ -72,9 +72,35 @@ jobs:
           target: ${{ matrix.target }}
           args: --release --out dist --compatibility manylinux_2_28 --interpreter python3.12
           manylinux: auto
-      - name: Smoke-test Linux x86_64 wheel
+      - name: Verify Linux x86_64 wheel layout and smoke-test
         if: matrix.target == 'x86_64'
         run: |
+          python3 - <<'PY'
+          import glob, re, sys, zipfile
+          wheels = glob.glob("dist/*.whl")
+          if not wheels:
+              sys.exit("No wheel found in dist/")
+          allowed_file = re.compile(r"^ferric_nmr(\.[^/]+)?\.(so|pyd)$")
+          for whl in wheels:
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+                  bad = []
+                  has_licenses = False
+                  for name in names:
+                      top = name.split("/", 1)[0]
+                      if top == "ferric_nmr" or (top.startswith("ferric_nmr-") and top.endswith(".dist-info")):
+                          if "/licenses/" in name:
+                              has_licenses = True
+                          continue
+                      if "/" not in name and allowed_file.match(name):
+                          continue
+                      bad.append(name)
+                  if bad:
+                      sys.exit(f"Unexpected top-level entries in {whl}: {bad[:20]}")
+                  if not has_licenses:
+                      sys.exit(f"Missing .dist-info/licenses/ files in {whl}")
+                  print(f"OK wheel layout: {whl} ({len(names)} entries)")
+          PY
           python3 -m venv .venv-test
           .venv-test/bin/pip install --upgrade pip numpy pytest
           .venv-test/bin/pip install dist/*.whl
@@ -187,6 +213,34 @@ jobs:
         with:
           path: dist
           merge-multiple: true
+      - name: Verify all wheel layouts before publishing
+        run: |
+          python3 - <<'PY'
+          import glob, re, sys, zipfile
+          wheels = sorted(glob.glob("dist/*.whl"))
+          if not wheels:
+              sys.exit("No wheels downloaded to dist/")
+          allowed_file = re.compile(r"^ferric_nmr(\.[^/]+)?\.(so|pyd)$")
+          for whl in wheels:
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+                  bad = []
+                  has_licenses = False
+                  for name in names:
+                      top = name.split("/", 1)[0]
+                      if top == "ferric_nmr" or (top.startswith("ferric_nmr-") and top.endswith(".dist-info")):
+                          if "/licenses/" in name:
+                              has_licenses = True
+                          continue
+                      if "/" not in name and allowed_file.match(name):
+                          continue
+                      bad.append(name)
+                  if bad:
+                      sys.exit(f"Unexpected top-level entries in {whl}: {bad[:20]}")
+                  if not has_licenses:
+                      sys.exit(f"Missing .dist-info/licenses/ files in {whl}")
+                  print(f"OK wheel layout: {whl} ({len(names)} entries)")
+          PY
       - name: Publish with PyPI Trusted Publishing (OIDC)
         uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # release/v1
         # Alternative token-based upload (uncomment if Trusted Publishing is not configured):

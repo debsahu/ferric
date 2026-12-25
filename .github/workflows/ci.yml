@@ -441,10 +441,38 @@ jobs:
       - name: Clippy nmr-py
         run: cargo clippy --manifest-path crates/nmr-py/Cargo.toml --all-targets -- -D warnings
 
-      - name: Build and pytest ferric_nmr wheel
+      - name: Build, verify layout, and pytest ferric_nmr wheel
         shell: bash
         run: |
           set -euo pipefail
-          python3 -m pip install --upgrade pip maturin numpy pytest
-          maturin develop --release
-          pytest crates/nmr-py/tests/test_ferric_nmr.py
+          python3 -m venv .venv-py
+          .venv-py/bin/pip install --upgrade pip maturin numpy pytest
+          .venv-py/bin/maturin build --release --out dist
+          .venv-py/bin/python - <<'PY'
+          import glob, re, sys, zipfile
+          wheels = glob.glob("dist/*.whl")
+          if not wheels:
+              sys.exit("No wheel produced in dist/")
+          allowed_file = re.compile(r"^ferric_nmr(\.[^/]+)?\.(so|pyd)$")
+          for whl in wheels:
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+                  bad = []
+                  has_licenses = False
+                  for name in names:
+                      top = name.split("/", 1)[0]
+                      if top == "ferric_nmr" or (top.startswith("ferric_nmr-") and top.endswith(".dist-info")):
+                          if "/licenses/" in name:
+                              has_licenses = True
+                          continue
+                      if "/" not in name and allowed_file.match(name):
+                          continue
+                      bad.append(name)
+                  if bad:
+                      sys.exit(f"Unexpected top-level entries in {whl}: {bad[:20]}")
+                  if not has_licenses:
+                      sys.exit(f"Missing .dist-info/licenses/ files in {whl}")
+                  print(f"OK wheel layout: {whl} ({len(names)} entries)")
+          PY
+          .venv-py/bin/pip install --force-reinstall dist/*.whl
+          .venv-py/bin/pytest crates/nmr-py/tests/test_ferric_nmr.py
