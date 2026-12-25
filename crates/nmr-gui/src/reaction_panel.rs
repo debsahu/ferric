@@ -272,6 +272,14 @@ pub fn compute_nice_ticks(lo: f64, hi: f64, target_ticks: usize) -> Vec<f64> {
     ticks
 }
 
+fn tick_decimals_from_step(step: f64) -> usize {
+    if !step.is_finite() || step <= 0.0 || step >= 1.0 - 1e-9 {
+        0
+    } else {
+        ((-step.log10()).ceil() as usize).clamp(1, 4)
+    }
+}
+
 fn format_axis_tick(val: f64) -> String {
     let av = val.abs();
     if av == 0.0 {
@@ -284,6 +292,24 @@ fn format_axis_tick(val: f64) -> String {
         format!("{val:.2}")
     } else {
         format!("{val:.1}")
+    }
+}
+
+/// Format an axis tick value using decimal precision derived from the tick step (`M2`).
+pub fn format_axis_tick_for_step(val: f64, step: f64) -> String {
+    let av = val.abs();
+    if av == 0.0 {
+        "0".to_string()
+    } else if !(1e-3..1e5).contains(&av) {
+        format!("{val:.1e}")
+    } else {
+        let decimals = tick_decimals_from_step(step);
+        let s = format!("{val:.decimals$}");
+        if s == "-0" || s == "-0.0" {
+            "0".to_string()
+        } else {
+            s
+        }
     }
 }
 
@@ -2480,9 +2506,19 @@ impl ReactionPanelState {
         );
 
         let y_ticks = compute_nice_ticks(0.0, y_max, 5);
+        let y_step = y_ticks
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .find(|&d| d > 0.0)
+            .unwrap_or(1.0);
         let t_disp_min = t_min * t_scale;
         let t_disp_max = t_max * t_scale;
         let x_ticks = compute_nice_ticks(t_disp_min, t_disp_max, 5);
+        let x_step = x_ticks
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .find(|&d| d > 0.0)
+            .unwrap_or(1.0);
 
         // Plot gridlines and "nice" rounded numeric ticks (1, 2, 5 × 10^k)
         for &y_val in &y_ticks {
@@ -2495,7 +2531,7 @@ impl ReactionPanelState {
             painter.text(
                 egui::pos2(plot.left() - 6.0, y),
                 egui::Align2::RIGHT_CENTER,
-                format_axis_tick(y_val),
+                format_axis_tick_for_step(y_val, y_step),
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
@@ -2511,7 +2547,7 @@ impl ReactionPanelState {
             painter.text(
                 egui::pos2(x, plot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,
-                format_axis_tick(t_val),
+                format_axis_tick_for_step(t_val, x_step),
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
@@ -2594,7 +2630,7 @@ impl ReactionPanelState {
             rp.text(
                 egui::pos2(x, rplot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,
-                format_axis_tick(t_val),
+                format_axis_tick_for_step(t_val, x_step),
                 egui::FontId::monospace(11.0),
                 tick_color,
             );

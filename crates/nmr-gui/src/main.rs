@@ -1979,6 +1979,7 @@ struct NmrWorkbenchApp {
     #[cfg(not(target_arch = "wasm32"))]
     export_prefix: String,
     show_text_io_modal: bool,
+    text_io_sequence_only_mode: bool,
     paste_text_buf: String,
     export_text_buf: String,
     responsive_shell: ResponsiveShellState,
@@ -3812,6 +3813,7 @@ impl Default for NmrWorkbenchApp {
             #[cfg(not(target_arch = "wasm32"))]
             export_prefix: "result_gui".to_string(),
             show_text_io_modal: false,
+            text_io_sequence_only_mode: false,
             paste_text_buf: String::new(),
             export_text_buf: String::new(),
             responsive_shell: ResponsiveShellState::new(),
@@ -4377,7 +4379,10 @@ impl NmrWorkbenchApp {
                             self.refresh_live_sketch_1d_trace_if_active();
                         }
                         self.stack1d_panel
-                            .sync_from_octet_workbench(&self.octet_app, &[]);
+                            .sync_from_octet_workbench_preserving_foreign_refined(
+                                &self.octet_app,
+                                &[],
+                            );
                         self.status_msg = "Small molecule mode — 3-zone QM workbench".to_string();
                     }
                     SmallMoleculeView::Sketcher => {
@@ -4578,7 +4583,7 @@ impl NmrWorkbenchApp {
                 self.sync_octet_undo_seqs();
                 self.stack1d_panel.last_synced_octet_revision = 0;
                 self.stack1d_panel
-                    .sync_from_octet_workbench(&self.octet_app, &[]);
+                    .sync_from_octet_workbench_preserving_foreign_refined(&self.octet_app, &[]);
                 self.status_msg = self.octet_app.status_msg.clone();
                 return;
             }
@@ -4751,7 +4756,7 @@ impl NmrWorkbenchApp {
                 self.sync_octet_undo_seqs();
                 self.stack1d_panel.last_synced_octet_revision = 0;
                 self.stack1d_panel
-                    .sync_from_octet_workbench(&self.octet_app, &[]);
+                    .sync_from_octet_workbench_preserving_foreign_refined(&self.octet_app, &[]);
                 self.status_msg = self.octet_app.status_msg.clone();
                 return;
             }
@@ -8077,6 +8082,12 @@ impl NmrWorkbenchApp {
     }
 
     fn run_idp_13c_assignment(&mut self) {
+        if self.needs_user_sequence_for_c13() {
+            self.status_msg =
+                "Sequence required: load a FASTA, .seq, or NMR-STAR sequence before running 13C-IDP assignment (refusing to assign user peaks onto the demo sequence)."
+                    .to_string();
+            return;
+        }
         if self.sequence.is_empty() {
             self.status_msg =
                 "Load an IDP sequence or NMR-STAR entry before 13C-IDP assignment".to_string();
@@ -8309,6 +8320,12 @@ impl NmrWorkbenchApp {
     }
 
     fn run_idp_joint_assignment(&mut self, ctx_opt: Option<&egui::Context>) {
+        if self.needs_user_sequence_for_c13() {
+            self.status_msg =
+                "Sequence required: load a FASTA, .seq, or NMR-STAR sequence before running 13C-IDP assignment (refusing to assign user peaks onto the demo sequence)."
+                    .to_string();
+            return;
+        }
         if self.sequence.is_empty() {
             let msg = "Load an IDP sequence or NMR-STAR entry before idp-joint assignment";
             self.status_msg = msg.to_string();
@@ -8931,6 +8948,12 @@ impl NmrWorkbenchApp {
     }
 
     fn run_assignment(&mut self) {
+        if self.needs_user_sequence_for_c13() {
+            self.status_msg =
+                "Sequence required: load a FASTA, .seq, or NMR-STAR sequence before running 13C-IDP assignment (refusing to assign user peaks onto the demo sequence)."
+                    .to_string();
+            return;
+        }
         match self.regime_kind {
             GuiRegimeKind::IdpJoint => {
                 self.run_idp_joint_assignment(None);
@@ -9344,14 +9367,23 @@ impl NmrWorkbenchApp {
     }
 
     fn load_text_in_memory(&mut self, text: &str, source_label: &str) {
+        let lower_label = source_label.to_ascii_lowercase();
         let trimmed = text.trim();
         if trimmed.is_empty() {
-            self.status_msg =
+            self.status_msg = if lower_label.ends_with(".smi") || lower_label.ends_with(".smiles") {
+                format!("SMILES file '{source_label}' is empty — no molecule loaded")
+            } else if lower_label.ends_with(".fasta")
+                || lower_label.ends_with(".fa")
+                || lower_label.ends_with(".faa")
+                || lower_label.ends_with(".seq")
+            {
+                format!("Sequence file '{source_label}' is empty — no sequence loaded")
+            } else {
                 "Paste NMR-STAR (.str), NEF (.nef), Peak TSV (.tsv), MOL, SDF, or SMILES first"
-                    .to_string();
+                    .to_string()
+            };
             return;
         }
-        let lower_label = source_label.to_ascii_lowercase();
 
         // Check 3D biomolecular structure formats (`.pdb`, `.ent`, `.cif`, `.mmcif`)
         if lower_label.ends_with(".pdb")
@@ -9368,11 +9400,51 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        // Check chemical structure formats first (`MOL`/`SDF`, `InChI`, `.smi`/`.smiles`)
+        // Dedicated SMILES file handling (`.smi`/`.smiles`): never fall through to Peak TSV
+        // errors, report multi-molecule counts ("loaded 1 of N"), switch Workbench cleanly,
+        // and refresh/clear any stale dashed "Predicted" 1D overlay (S3 / S5).
+        if lower_label.ends_with(".smi") || lower_label.ends_with(".smiles") {
+            let entries: Vec<&str> = trimmed
+                .lines()
+                .map(str::trim)
+                .filter(|ln| !ln.is_empty() && !ln.starts_with('#'))
+                .collect();
+            if entries.is_empty() {
+                self.status_msg =
+                    format!("SMILES file '{source_label}' contains no SMILES entries");
+                return;
+            }
+            let first_tok = entries[0].split_whitespace().next().unwrap_or(entries[0]);
+            match parse_smiles(first_tok) {
+                Ok(mut m) => {
+                    clean_2d(&mut m);
+                    let sc = CoreChemBackendAdapter::mol_with_cip_to_scene(m);
+                    self.octet_app.set_scene(sc);
+                    self.octet_app.recompute_live_analytics();
+                    self.refresh_predicted_overlay_after_molecule_change();
+                    self.small_molecule_view = SmallMoleculeView::Workbench;
+                    self.set_workbench_mode(WorkbenchMode::SmallMolecule);
+                    let multi_note = if entries.len() > 1 {
+                        format!(" (loaded 1 of {} molecules)", entries.len())
+                    } else {
+                        String::new()
+                    };
+                    let msg = format!(
+                        "Loaded SMILES from {source_label} into Small Molecule Workbench{multi_note}"
+                    );
+                    self.octet_app.status_msg = msg.clone();
+                    self.status_msg = msg;
+                }
+                Err(e) => {
+                    self.status_msg = format!("SMILES parse error ({source_label}): {e}");
+                }
+            }
+            return;
+        }
+
+        // Check chemical structure formats (`MOL`/`SDF`, `InChI`)
         if lower_label.ends_with(".mol")
             || lower_label.ends_with(".sdf")
-            || lower_label.ends_with(".smi")
-            || lower_label.ends_with(".smiles")
             || trimmed.contains("V2000")
             || trimmed.contains("V3000")
             || trimmed.starts_with("InChI=")
@@ -9381,19 +9453,17 @@ impl NmrWorkbenchApp {
                 IoFormat::Sdf
             } else if trimmed.starts_with("InChI=") {
                 IoFormat::InChI
-            } else if trimmed.contains("V2000")
-                || trimmed.contains("V3000")
-                || lower_label.ends_with(".mol")
-            {
-                IoFormat::MolV2000
             } else {
-                IoFormat::Smiles
+                IoFormat::MolV2000
             };
             if let Some(res) = CoreChemBackendAdapter.import_custom(fmt, trimmed) {
                 match res {
                     Ok(sc) => {
                         self.octet_app.set_scene(sc);
-                        self.workspace_mode = WorkspaceMode::OctetChem;
+                        self.octet_app.recompute_live_analytics();
+                        self.refresh_predicted_overlay_after_molecule_change();
+                        self.small_molecule_view = SmallMoleculeView::Workbench;
+                        self.set_workbench_mode(WorkbenchMode::SmallMolecule);
                         self.octet_app.status_msg =
                             format!("Loaded {} from {source_label}", fmt.label());
                         self.status_msg =
@@ -9755,6 +9825,30 @@ impl NmrWorkbenchApp {
                 .as_ref()
                 .filter(|r| !r.shifts.is_empty())
                 .and_then(|r| {
+                    // M1: detect uniform numbering offset when the sequence itself matches.
+                    if r.sequence.len() == seq.len()
+                        && !seq.is_empty()
+                        && r.sequence.iter().zip(seq.iter()).all(|(old_aa, new_aa)| {
+                            old_aa.eq_ignore_ascii_case("UNK")
+                                || old_aa.eq_ignore_ascii_case(new_aa)
+                        })
+                        && r.seq_ids.len() == ids.len()
+                    {
+                        let offsets: std::collections::BTreeSet<i32> = ids
+                            .iter()
+                            .zip(r.seq_ids.iter())
+                            .map(|(&new_id, &old_id)| new_id - old_id)
+                            .collect();
+                        if offsets.len() == 1 {
+                            if let Some(&off) = offsets.iter().next() {
+                                if off != 0 {
+                                    return Some(format!(
+                                        " (Note: sequence matches loaded user chemical shifts with numbering offset {off:+}; old shifts retained at original numbering)"
+                                    ));
+                                }
+                            }
+                        }
+                    }
                     let ref_by_id: BTreeMap<i32, &str> = r
                         .seq_ids
                         .iter()
@@ -10512,7 +10606,11 @@ impl NmrWorkbenchApp {
                 }
                 Err(e) => self.status_msg = format!("NMRPipe 3D load error: {e}"),
             },
-            "mol" | "sdf" | "smi" | "smiles" | "jdx" | "dx" => match std::fs::read_to_string(p) {
+            "smi" | "smiles" => match std::fs::read_to_string(p) {
+                Ok(txt) => self.load_text_in_memory(&txt, &p.display().to_string()),
+                Err(e) => self.status_msg = format!("SMILES read error: {e}"),
+            },
+            "mol" | "sdf" | "jdx" | "dx" => match std::fs::read_to_string(p) {
                 Ok(txt) => {
                     let fmt = match ext.as_str() {
                         "mol" => IoFormat::MolV2000,
@@ -12257,6 +12355,31 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn refresh_predicted_overlay_after_molecule_change(&mut self) {
+        if self.stack1d_panel.predicted_overlay_spectrum.is_none()
+            && !self.stack1d_panel.show_predicted_overlay
+        {
+            return;
+        }
+        let is_c13 = self.stack1d_panel.active_trace_is_13c();
+        let mhz = self
+            .stack1d_panel
+            .active_measured_obs_mhz()
+            .unwrap_or_else(|| self.octet_app.spectrometer_mhz.max(60.0));
+        let solv = self.octet_app.prediction_solvent_opt().map(str::to_string);
+        match self.octet_app.predict_1d_from_current_scene_with_solvent(
+            is_c13,
+            mhz,
+            solv.as_deref(),
+        ) {
+            Ok((spec, lbl)) => self.stack1d_panel.set_predicted_overlay(spec, lbl),
+            Err(_) => {
+                self.stack1d_panel.predicted_overlay_spectrum = None;
+                self.stack1d_panel.show_predicted_overlay = false;
+            }
+        }
+    }
+
     fn can_export_xeasy(&self) -> bool {
         let has_user_shifts = (self.pred_ref_origin == DataOrigin::User
             && self.pred_ref.as_ref().is_some_and(|p| !p.shifts.is_empty()))
@@ -13326,25 +13449,42 @@ impl NmrWorkbenchApp {
         }
         let mut open = self.show_text_io_modal;
         let max_modal_w = (ctx.content_rect().width() - 16.0).max(240.0);
-        egui::Window::new("Paste / In-Memory NMR-STAR & Peak TSV")
+        let title = if self.text_io_sequence_only_mode {
+            "Load Protein Sequence (FASTA / .seq / NMR-STAR)"
+        } else {
+            "Paste / In-Memory NMR-STAR & Peak TSV"
+        };
+        let hint = if self.text_io_sequence_only_mode {
+            "Paste a 1-letter FASTA, 3-letter .seq, or NMR-STAR (.str) sequence below, or drag & drop a .fasta/.seq/.str file onto the canvas:"
+        } else {
+            "Paste an NMR-STAR (.str), TSV peak list, XEASY/CARA (.prot/.peaks), FASTA, or 3-letter .seq below (or drag & drop a .str/.tsv/.prot/.peaks/.fasta/.seq file onto the canvas):"
+        };
+        let load_btn_lbl = if self.text_io_sequence_only_mode {
+            "Load Sequence"
+        } else {
+            "Load Pasted Text & Solve"
+        };
+        egui::Window::new(title)
             .open(&mut open)
             .default_width(560.0_f32.min(max_modal_w))
             .max_width(max_modal_w)
             .resizable(true)
             .show(ctx, |ui| {
-                ui.label(
-                    egui::RichText::new(
-                        "Paste an NMR-STAR (.str), TSV peak list, XEASY/CARA (.prot/.peaks), FASTA, or 3-letter .seq below (or drag & drop a .str/.tsv/.prot/.peaks/.fasta/.seq file onto the canvas):",
-                    )
-                    .small(),
-                );
+                ui.label(egui::RichText::new(hint).small());
                 ui.horizontal(|ui| {
-                    if ui.small_button("Fill Synthetic Ubiquitin .str").clicked() {
+                    if !self.text_io_sequence_only_mode
+                        && ui.small_button("Fill Synthetic Ubiquitin .str").clicked()
+                    {
                         self.paste_text_buf = SYNTHETIC_UBIQUITIN_STR.to_string();
                     }
-                    if ui.small_button("Load Pasted Text & Solve").clicked() {
+                    if ui.small_button(load_btn_lbl).clicked() {
                         let buf = self.paste_text_buf.clone();
-                        self.load_text_in_memory(&buf, "pasted text");
+                        let src_lbl = if self.text_io_sequence_only_mode {
+                            "pasted.fasta"
+                        } else {
+                            "pasted text"
+                        };
+                        self.load_text_in_memory(&buf, src_lbl);
                     }
                     if ui.small_button("Clear").clicked() {
                         self.paste_text_buf.clear();
@@ -13365,7 +13505,11 @@ impl NmrWorkbenchApp {
                 if !self.export_text_buf.is_empty() || self.pred_ref.is_some() {
                     ui.separator();
                     ui.horizontal(|ui| {
-                        ui.label(egui::RichText::new("Exported NMR-STAR / TSV / Peaks:").small().strong());
+                        ui.label(
+                            egui::RichText::new("Exported NMR-STAR / TSV / Peaks:")
+                                .small()
+                                .strong(),
+                        );
                         if !self.export_text_buf.is_empty()
                             && ui.small_button("Copy All to Clipboard").clicked()
                         {
@@ -13382,7 +13526,9 @@ impl NmrWorkbenchApp {
                             }
                         }
                         if self.can_export_xeasy()
-                            && ui.small_button("Export XEASY/CARA (.prot/.peaks)").clicked()
+                            && ui
+                                .small_button("Export XEASY/CARA (.prot/.peaks)")
+                                .clicked()
                         {
                             let ctx = ui.ctx().clone();
                             self.export_xeasy_action(&ctx);
@@ -13405,6 +13551,9 @@ impl NmrWorkbenchApp {
                 }
             });
         self.show_text_io_modal = open;
+        if !open {
+            self.text_io_sequence_only_mode = false;
+        }
     }
 
     fn is_protein_2d_context(&self) -> bool {
@@ -13668,6 +13817,7 @@ impl NmrWorkbenchApp {
                         }
                         if ui.button("Paste NMR-STAR / TSV...").clicked() {
                             ui.close();
+                            self.text_io_sequence_only_mode = false;
                             self.show_text_io_modal = true;
                         }
                         if ui.button("Assignment Setup Drawer...").clicked() {
@@ -24434,6 +24584,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                             .color(egui::Color32::from_rgb(254, 249, 195)),
                         );
                         if ui.small_button("Load Sequence...").clicked() {
+                            self.text_io_sequence_only_mode = true;
                             self.show_text_io_modal = true;
                         }
                     });
@@ -26484,9 +26635,11 @@ impl NmrWorkbenchApp {
             for act in drawer_actions {
                 match act {
                     AssignSetupAction::LoadSequenceFile => {
+                        self.text_io_sequence_only_mode = true;
                         self.show_text_io_modal = true;
                         self.status_msg =
-                            "Open Paste NMR-STAR / FASTA / .seq modal to load sequence".to_string();
+                            "Open Load Protein Sequence (FASTA / .seq / NMR-STAR) modal"
+                                .to_string();
                     }
                     AssignSetupAction::ApplySequenceText(seq_str) => {
                         let res_names: Vec<String> = seq_str
@@ -38019,5 +38172,283 @@ _Atom_chem_shift.Val\n\
         out_click.textures_delta.clear();
         assert_eq!(app_r11.stack1d_panel.ref_trace_idx, 0);
         assert_eq!(app_r11.status_msg, "Viewing Sample C");
+    }
+
+    #[test]
+    fn test_r2_b1_s3_s4_s5_m1_m3() {
+        use eframe::egui;
+
+        let make_1h = |label: &str, peaks: &[(f64, f64)]| {
+            let n = 512usize;
+            let axis = nmr_core::spectrum::AxisPpm::from_bounds("1H", n, 10.0, 0.0, 500.0);
+            let mut real = vec![0.0_f64; n];
+            for (i, slot) in real.iter_mut().enumerate().take(n) {
+                let p = axis.index_to_ppm(i as f64);
+                for &(cp, amp) in peaks {
+                    let dx = (p - cp) / 0.05;
+                    *slot += amp / (1.0 + dx * dx);
+                }
+            }
+            nmr_core::nmr1d::Spectrum1D::new(
+                label.to_string(),
+                nmr_core::nmr1d::Experiment1DKind::Proton1D,
+                axis,
+                real,
+                None,
+            )
+        };
+
+        // B1: Real NmrWorkbenchApp going through set_workbench_mode(SmallMolecule) and reopen + undo/redo
+        let mut app = super::NmrWorkbenchApp::default();
+        app.octet_app.recompute_live_analytics();
+        app.stack1d_panel.load_user_spectra(vec![make_1h(
+            "Ibuprofen",
+            &[(7.2, 1.0), (3.7, 0.9), (1.85, 0.7), (0.9, 1.3)],
+        )]);
+        let ibu_idx = app.stack1d_panel.ref_trace_idx;
+        app.stack1d_panel.load_user_spectra(vec![make_1h(
+            "Sample C",
+            &[(8.2, 1.0), (6.5, 0.8), (2.15, 1.2)],
+        )]);
+        let c_id = app
+            .stack1d_panel
+            .active_trace_id()
+            .expect("Sample C id")
+            .to_string();
+        app.stack1d_panel
+            .sync_from_octet_workbench(&app.octet_app, &[]);
+        assert!(app.stack1d_panel.refine_all_signals_with_qm() > 0);
+        let refined_n = app
+            .stack1d_panel
+            .fitted_signals
+            .iter()
+            .filter(|s| s.qm_refined)
+            .count();
+        assert!(refined_n > 0);
+
+        // Switch to Ibuprofen (non-owner) and open Workbench via set_workbench_mode (real app path!).
+        app.stack1d_panel.activate_trace_page(ibu_idx);
+        app.small_molecule_view = super::SmallMoleculeView::Workbench;
+        app.set_workbench_mode(super::WorkbenchMode::SmallMolecule);
+        assert_eq!(
+            app.stack1d_panel.fitted_signals_trace_id.as_deref(),
+            Some(c_id.as_str()),
+            "B1: set_workbench_mode(SmallMolecule) must keep Sample C as owner"
+        );
+        assert_eq!(
+            app.stack1d_panel
+                .fitted_signals
+                .iter()
+                .filter(|s| s.qm_refined)
+                .count(),
+            refined_n,
+            "B1: set_workbench_mode(SmallMolecule) must preserve all Sample C refined fits"
+        );
+
+        // Save `.ferric` in Process on Ibuprofen, reopen in a fresh NmrWorkbenchApp, then open Workbench via menu path.
+        app.stack1d_panel.small_mol_3zone_mode = false;
+        let saved = nmr_gui::project_bridge::capture_project_from_workbench(
+            &app.session.state,
+            &app.stack1d_panel,
+            &app.octet_app,
+            &nmr_gui::project_bridge::WorkbenchCaptureOptions::default(),
+        )
+        .expect("capture");
+        let bytes = nmr_core::project::save_project_bytes(&saved).expect("save bytes");
+        let reloaded = nmr_core::project::load_project_bytes(&bytes).expect("load bytes");
+        let mut app2 = super::NmrWorkbenchApp::default();
+        app2.apply_loaded_ferric_project(&reloaded, None, false)
+            .expect("reopen");
+        app2.small_molecule_view = super::SmallMoleculeView::Workbench;
+        app2.set_workbench_mode(super::WorkbenchMode::SmallMolecule);
+        assert_eq!(
+            app2.stack1d_panel.fitted_signals_trace_id.as_deref(),
+            Some(c_id.as_str()),
+            "B1 reopen: Sample C must stay owner after reopening .ferric and selecting Workbench"
+        );
+        assert_eq!(
+            app2.stack1d_panel
+                .fitted_signals
+                .iter()
+                .filter(|s| s.qm_refined)
+                .count(),
+            refined_n,
+            "B1 reopen: all Sample C refined fits must survive reopen + set_workbench_mode"
+        );
+
+        // Undo/redo on non-owner page after molecule edit preserves Sample C refined fits.
+        let mut eth = nmr_core::chem_mol::parse_smiles("CCO").expect("ethanol");
+        nmr_core::chem_mol::layout::clean_2d(&mut eth);
+        let eth_scene = super::CoreChemBackendAdapter::mol_with_cip_to_scene(eth);
+        app2.octet_app.push_undo();
+        app2.octet_app.set_scene(eth_scene);
+        app2.octet_app.recompute_live_analytics();
+        app2.sync_octet_undo_seqs();
+        app2.undo_unified();
+        assert_eq!(
+            app2.stack1d_panel.fitted_signals_trace_id.as_deref(),
+            Some(c_id.as_str()),
+            "B1 undo: Sample C must stay owner"
+        );
+        assert_eq!(
+            app2.stack1d_panel
+                .fitted_signals
+                .iter()
+                .filter(|s| s.qm_refined)
+                .count(),
+            refined_n,
+            "B1 undo: Sample C refined fits must survive undo on non-owner page"
+        );
+
+        // S3: invalid, multi-molecule, and empty .smi / empty .fasta messages.
+        let mut app_s3 = super::NmrWorkbenchApp::default();
+        app_s3.load_text_in_memory("CC(C", "bad.smi");
+        assert!(
+            app_s3.status_msg.contains("SMILES") && !app_s3.status_msg.contains("Peak TSV"),
+            "S3: invalid .smi must report SMILES error, got: {}",
+            app_s3.status_msg
+        );
+        app_s3.load_text_in_memory("CCO ethanol\nCCN ethylamine\n", "two.smi");
+        assert!(
+            app_s3.status_msg.contains("loaded 1 of 2"),
+            "S3: multi-molecule .smi must report 'loaded 1 of 2', got: {}",
+            app_s3.status_msg
+        );
+        app_s3.load_text_in_memory("   \n  ", "empty.smi");
+        assert!(
+            app_s3.status_msg.to_ascii_lowercase().contains("smiles")
+                && app_s3.status_msg.to_ascii_lowercase().contains("empty"),
+            "S3: empty .smi must report empty SMILES, got: {}",
+            app_s3.status_msg
+        );
+        app_s3.load_text_in_memory("", "empty.fasta");
+        assert!(
+            app_s3.status_msg.to_ascii_lowercase().contains("sequence")
+                && app_s3.status_msg.to_ascii_lowercase().contains("empty"),
+            "S3: empty .fasta must report empty sequence, got: {}",
+            app_s3.status_msg
+        );
+
+        // S4: block Run Assignment while needs_user_sequence_for_c13() is true.
+        let c13_tsv = "\
+# exp\tdim1\tdim2\tdim3\tsign\theight
+CON\t177.20\t114.50\t.\t1\t1200.0
+CON\t174.10\t109.20\t.\t1\t1150.0
+CACO\t177.20\t52.40\t.\t1\t950.0
+CANCO\t177.20\t114.50\t52.40\t1\t650.0
+";
+        let mut app_s4 = super::NmrWorkbenchApp::default();
+        app_s4.load_builtin_demo_suite();
+        app_s4.load_text_in_memory(c13_tsv, "idp_c13.tsv");
+        assert!(app_s4.needs_user_sequence_for_c13());
+        app_s4.run_assignment();
+        assert!(
+            app_s4.pred_ref.is_none(),
+            "S4: run_assignment must refuse to assign user 13C peaks onto demo sequence"
+        );
+        assert!(
+            app_s4
+                .status_msg
+                .to_ascii_lowercase()
+                .contains("sequence required"),
+            "S4: expected refusal status message, got: {}",
+            app_s4.status_msg
+        );
+        app_s4.run_idp_13c_assignment();
+        assert!(
+            app_s4.pred_ref.is_none(),
+            "S4: run_idp_13c_assignment must also refuse while needs_user_sequence_for_c13()"
+        );
+
+        // S5: dropping .smi switches Workbench cleanly and replaces stale dashed Predicted trace (no 7-8 ppm aromatic peaks for ethanol).
+        let mut app_s5 = super::NmrWorkbenchApp::default();
+        app_s5.load_builtin_demo_suite();
+        app_s5.set_workbench_mode(super::WorkbenchMode::Assign);
+        app_s5.stack1d_panel.show_predicted_overlay = true;
+        app_s5.load_text_in_memory("CCO ethanol\n", "ethanol.smi");
+        assert_eq!(app_s5.workbench_mode, super::WorkbenchMode::SmallMolecule);
+        assert_eq!(
+            app_s5.small_molecule_view,
+            super::SmallMoleculeView::Workbench
+        );
+        assert_eq!(app_s5.workspace_mode, super::WorkspaceMode::OctetChem);
+        if let Some(ref pred) = app_s5.stack1d_panel.predicted_overlay_spectrum {
+            let max_arom: f64 = pred
+                .real
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| {
+                    let p = pred.axis.index_to_ppm(*i as f64);
+                    (6.8..=8.2).contains(&p)
+                })
+                .map(|(_, &y)| y.abs())
+                .fold(0.0_f64, f64::max);
+            let max_all: f64 = pred.real.iter().map(|&y| y.abs()).fold(0.0_f64, f64::max);
+            assert!(
+                max_all > 0.0 && max_arom < 0.05 * max_all,
+                "S5: ethanol predicted overlay must not retain stale aromatic peaks at 6.8-8.2 ppm (arom={max_arom}, all={max_all})"
+            );
+        }
+
+        // M1: uniform numbering offset (1..=3 vs 10..=12) reports offset -9, not absent residues.
+        let mut app_m1 = super::NmrWorkbenchApp::default();
+        let star_10 = "\
+data_offset_star\n\
+loop_\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+10 MET N N 120.0\n\
+10 MET H H 8.20\n\
+11 ALA N N 123.5\n\
+11 ALA H H 8.40\n\
+12 GLY N N 109.2\n\
+12 GLY H H 8.10\n";
+        app_m1.load_text_in_memory(star_10, "offset.str");
+        app_m1.load_text_in_memory(">same\nMAG\n", "same.fasta");
+        assert!(
+            app_m1.status_msg.contains("numbering offset -9"),
+            "M1: expected uniform numbering offset -9 message, got: {}",
+            app_m1.status_msg
+        );
+        assert!(
+            !app_m1.status_msg.contains("absent"),
+            "M1: must not report shifted residues as absent when only numbering differs: {}",
+            app_m1.status_msg
+        );
+
+        // M3: sequence-only modal title is clearly for sequence loading.
+        let mut app_m3 = super::NmrWorkbenchApp {
+            text_io_sequence_only_mode: true,
+            show_text_io_modal: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut saw_seq_title = false;
+        for _ in 0..2 {
+            let mut out_m3 = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 820.0),
+                    )),
+                    ..Default::default()
+                },
+                |_| {
+                    app_m3.draw_text_io_window(&ctx);
+                },
+            );
+            out_m3.textures_delta.clear();
+            saw_seq_title |= out_m3.shapes.iter().any(|c| match &c.shape {
+                egui::Shape::Text(t) => t
+                    .galley
+                    .text()
+                    .contains("Load Protein Sequence (FASTA / .seq / NMR-STAR)"),
+                _ => false,
+            });
+        }
+        assert!(saw_seq_title, "M3: expected sequence-specific modal title");
     }
 }

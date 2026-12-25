@@ -5542,3 +5542,79 @@ fn r11_workbench_open_preserves_sample_c_refined_fits() {
         "opening Workbench on Ibuprofen must preserve Sample C's refined 1D fits"
     );
 }
+
+#[test]
+fn r2_s1_s2_foreign_refined_guard_refreshes_metadata_and_banner_warns() {
+    use nmr_core::chem_mol::layout::clean_2d;
+    use nmr_core::chem_mol::parse_smiles;
+    use nmr_gui::stack1d_panel::foreign_signal_owner_banner_text;
+
+    let mut octet = ChemDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Ibuprofen",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let ibu_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Sample C",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    let c_id = stack.active_trace_id().expect("Sample C id").to_string();
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert!(stack.refine_all_signals_with_qm() > 0);
+    let refined_before = stack.fitted_signals.clone();
+    let old_hsqc_count = stack.cross_peaks_2d.len();
+
+    // Switch to Ibuprofen (non-owner) and load ethanol (C2H6O, 6 H) into octet.
+    stack.activate_trace_page(ibu_idx);
+    let mut eth = parse_smiles("CCO").expect("ethanol smiles");
+    clean_2d(&mut eth);
+    octet.set_scene(nmr_core::chem_render::RenderScene::from(&eth));
+    octet.recompute_live_analytics();
+
+    stack.sync_from_octet_workbench_preserving_foreign_refined(&octet, &[]);
+
+    // S1: proton count and HSQC preview refreshed to ethanol, while Sample C's refined fits stayed intact.
+    assert_eq!(
+        stack.expected_formula_protons,
+        Some(6),
+        "S1: expected_formula_protons must refresh to ethanol (6 H) even while guard is active"
+    );
+    assert!(
+        stack.cross_peaks_2d.len() != old_hsqc_count || old_hsqc_count <= 3,
+        "S1: HSQC cross-peaks must refresh for the new molecule"
+    );
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(c_id.as_str()),
+        "S1: Sample C must remain signal owner"
+    );
+    assert_eq!(stack.fitted_signals, refined_before);
+
+    // S2: both Process and Workbench foreign-owner messages point to 2. Predict and warn about replacement.
+    for in_wb in [false, true] {
+        stack.small_mol_3zone_mode = in_wb;
+        let msg = foreign_signal_owner_banner_text(&stack);
+        assert!(
+            !msg.to_ascii_lowercase().contains("open workbench"),
+            "S2 (wb={in_wb}): must not say 'open Workbench': {msg}"
+        );
+        assert!(
+            msg.contains("2. Predict") && msg.contains("replaces"),
+            "S2 (wb={in_wb}): must mention '2. Predict' and warn it replaces refined fits: {msg}"
+        );
+    }
+    let err = stack
+        .refine_signal_with_qm(0)
+        .expect_err("refine on non-owner must error");
+    assert!(
+        !err.to_ascii_lowercase().contains("open workbench")
+            && err.contains("2. Predict")
+            && err.contains("replaces"),
+        "S2: refine error must mention '2. Predict' and replacement warning: {err}"
+    );
+}

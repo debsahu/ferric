@@ -6744,7 +6744,7 @@ impl Stack1dState {
         if self.active_trace_does_not_own_signals() {
             let owner_lbl = self.signal_owner_trace_label().unwrap_or("unknown trace");
             return Err(format!(
-                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or open Workbench to sync this spectrum."
+                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             ));
         }
         let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
@@ -7326,7 +7326,7 @@ impl Stack1dState {
                 .unwrap_or("unknown trace")
                 .to_string();
             self.status_message = format!(
-                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or open Workbench to sync this spectrum."
+                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             );
             return 0;
         }
@@ -7416,7 +7416,7 @@ impl Stack1dState {
         if self.active_trace_does_not_own_signals() {
             let owner_lbl = self.signal_owner_trace_label().unwrap_or("unknown trace");
             return Err(format!(
-                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or open Workbench to sync this spectrum."
+                "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             ));
         }
         let ref_idx = self.safe_ref_trace_idx();
@@ -9068,10 +9068,32 @@ impl Stack1dState {
 
     /// Synchronize 2D structure predictions, expected proton count, EvidenceGraph,
     /// provisional signals, and 2D cross-peaks from [`ChemDrawPanel`].
+    ///
+    /// Explicit callers (e.g. `2. Predict`) may replace another trace's refined `fitted_signals`.
     pub fn sync_from_octet_workbench(
         &mut self,
         octet: &ChemDrawPanel,
         external_cross_peaks: &[CrossPeak2dLink],
+    ) {
+        self.sync_from_octet_workbench_inner(octet, external_cross_peaks, true);
+    }
+
+    /// Passive sync from [`ChemDrawPanel`] that ALWAYS refreshes non-signal metadata (expected
+    /// proton count, `EvidenceGraph`, and predicted 2D HSQC cross-peaks) while preserving another
+    /// 1H trace's QM-refined `fitted_signals` (`B1` / `S1`).
+    pub fn sync_from_octet_workbench_preserving_foreign_refined(
+        &mut self,
+        octet: &ChemDrawPanel,
+        external_cross_peaks: &[CrossPeak2dLink],
+    ) {
+        self.sync_from_octet_workbench_inner(octet, external_cross_peaks, false);
+    }
+
+    fn sync_from_octet_workbench_inner(
+        &mut self,
+        octet: &ChemDrawPanel,
+        external_cross_peaks: &[CrossPeak2dLink],
+        allow_replace_foreign_refined: bool,
     ) {
         self.expected_formula_protons =
             parse_formula_proton_count(&octet.cached_props.formula_hill);
@@ -9135,7 +9157,11 @@ impl Stack1dState {
 
         let active_id = self.active_trace_id().map(str::to_string);
         let trace_changed = self.fitted_signals_trace_id != active_id;
+        let preserve_foreign_refined = !allow_replace_foreign_refined
+            && self.active_trace_does_not_own_signals()
+            && self.fitted_signals.iter().any(|s| s.qm_refined);
         let need_signal_rebuild = !protect_1h_on_non_1h
+            && !preserve_foreign_refined
             && (self.fitted_signals.is_empty()
                 || self.last_synced_octet_revision != octet.prediction_revision
                 || trace_changed);
@@ -9387,7 +9413,8 @@ impl Stack1dState {
             self.rebuild_global_fitted_and_residual_traces();
             self.rebuild_residual_windows();
             self.last_synced_octet_revision = octet.prediction_revision;
-        } else if !self.active_trace_is_non_1h()
+        } else if !preserve_foreign_refined
+            && !self.active_trace_is_non_1h()
             && !self.fitted_signals.is_empty()
             && (self.fitted_trace_ppm.is_empty()
                 || self.fitted_trace_is_13c
@@ -12938,11 +12965,11 @@ pub fn foreign_signal_owner_banner_text(state: &Stack1dState) -> String {
         )
     } else if state.small_mol_3zone_mode {
         format!(
-            "Signals belong to '{owner_lbl}' — switch to that page or click 2. Predict to sync this spectrum."
+            "Signals belong to '{owner_lbl}' — switch to that page or click 2. Predict to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
         )
     } else {
         format!(
-            "Signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
+            "Signals belong to '{owner_lbl}' — switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
         )
     }
 }
@@ -13000,11 +13027,11 @@ fn refine_disabled_reason(state: &Stack1dState) -> Option<String> {
             .unwrap_or("another 1H trace");
         if state.small_mol_3zone_mode {
             Some(format!(
-                "Current signals belong to '{owner_lbl}' — switch to that page or click 2. Predict to sync this spectrum."
+                "Current signals belong to '{owner_lbl}' — switch to that page or click 2. Predict to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             ))
         } else {
             Some(format!(
-                "Current signals belong to '{owner_lbl}' — switch to that page or open Workbench to sync this spectrum."
+                "Current signals belong to '{owner_lbl}' — switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             ))
         }
     } else {
@@ -14872,13 +14899,9 @@ pub fn render_small_molecule_3zone_workbench(
     ) {
         state.selected_inspector_tab = InspectorTab1d::Signals;
     }
-    // Preserve another 1H trace's QM-refined fitted_signals when opening Workbench passively on
-    // a non-owner 1H trace (R11 #1); explicit `2. Predict` still syncs the active trace on demand.
-    if !(state.active_trace_does_not_own_signals()
-        && state.fitted_signals.iter().any(|s| s.qm_refined))
-    {
-        state.sync_from_octet_workbench(octet, &[]);
-    }
+    // Refresh non-signal metadata (proton count, EvidenceGraph, HSQC peaks) while preserving
+    // another 1H trace's QM-refined fitted_signals during passive Workbench sync (B1 / S1).
+    state.sync_from_octet_workbench_preserving_foreign_refined(octet, &[]);
     let wb_anchor = ui.available_rect_before_wrap();
     let paper_white = resolve_paper_white(state, ui.ctx());
     let now_s = ui.input(|i| i.time);
@@ -15422,7 +15445,7 @@ pub fn render_small_molecule_3zone_workbench(
         } else if octet.undo_len() > 0 {
             octet.undo();
             state.last_synced_octet_revision = 0;
-            state.sync_from_octet_workbench(octet, &[]);
+            state.sync_from_octet_workbench_preserving_foreign_refined(octet, &[]);
         }
     } else if trigger_redo {
         if state.host_manages_undo {
@@ -15435,7 +15458,7 @@ pub fn render_small_molecule_3zone_workbench(
         } else if octet.redo_len() > 0 {
             octet.redo();
             state.last_synced_octet_revision = 0;
-            state.sync_from_octet_workbench(octet, &[]);
+            state.sync_from_octet_workbench_preserving_foreign_refined(octet, &[]);
         }
     }
 

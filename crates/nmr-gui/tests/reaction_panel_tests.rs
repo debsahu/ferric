@@ -650,4 +650,23 @@ fn test_compute_nice_ticks_uses_1_2_5_steps() {
     check_nice_step(&compute_nice_ticks(12.3, 47.9, 5));
     check_nice_step(&compute_nice_ticks(0.0, 0.0083, 5));
     assert_eq!(compute_nice_ticks(0.0, 0.0, 5), vec![0.0]);
+
+    // M2: narrow range 10.0..10.2 uses 2 decimals derived from tick step (no duplicate/wrong labels).
+    use nmr_gui::reaction_panel::format_axis_tick_for_step;
+    let narrow = compute_nice_ticks(10.0, 10.2, 5);
+    let step = narrow[1] - narrow[0];
+    let labels: Vec<String> = narrow
+        .iter()
+        .map(|&v| format_axis_tick_for_step(v, step))
+        .collect();
+    let unique: std::collections::BTreeSet<&str> = labels.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        labels.len(),
+        "M2: narrow tick labels must all be distinct: {labels:?} (step={step})"
+    );
+    assert!(
+        labels.iter().any(|l| l == "10.05" || l == "10.15"),
+        "M2: expected 2-decimal tick label for 10.0..10.2, got {labels:?}"
+    );
 }
