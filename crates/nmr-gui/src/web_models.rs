@@ -1,13 +1,16 @@
 //! Lazy on-demand ML/HOSE model loader for `wasm32` builds without `embedded-models`,
-//! plus shared centered loading overlay and non-blocking corner model-download notice helpers.
+//! plus shared centered loading overlay and non-blocking model-download notice helpers.
 //!
 //! Provenance: Original clean-room Rust module using the standard browser Fetch API
-//! (`ReadableStream` streaming with `arrayBuffer` fallback), `manifest.json` SHA-256
-//! verification / cache-busting, and `egui::Area` layouts. On native desktop/CLI and
+//! (`AbortController`, `ReadableStream` streaming with `arrayBuffer` fallback),
+//! `manifest.json` SHA-256 verification / cache-busting, attempt-numbered task ownership,
+//! atomic 3-file registration, and `egui::Area` layouts. On native desktop/CLI and
 //! default `embedded-models` builds, all model-ensure calls are instant no-ops with
 //! zero network traffic.
 
 use std::collections::BTreeMap;
+#[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
+use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -247,26 +250,26 @@ impl WebModelKey {
             Self::HeteroSi29 => "29Si NMRexp GNN Model",
         }
     }
+
+    pub const fn short_nucleus_label(self) -> &'static str {
+        match self {
+            Self::SmallMoleculeSuite => "Model",
+            Self::HeteroF19 => "19F model",
+            Self::HeteroP31 => "31P model",
+            Self::HeteroB11 => "11B model",
+            Self::HeteroSi29 => "29Si model",
+        }
+    }
 }
 
 /// Concise, user-readable failure message (never embeds raw 64-character SHA digests).
 pub fn short_failure_summary(key: WebModelKey, err: &str) -> String {
     let cancelled = err.to_ascii_lowercase().contains("cancelled");
-    match (key, cancelled) {
-        (WebModelKey::SmallMoleculeSuite, true) => {
-            "Model download cancelled — showing rule-based shifts".to_string()
-        }
-        (WebModelKey::SmallMoleculeSuite, false) => {
-            "Model download failed — showing rule-based shifts".to_string()
-        }
-        (_, true) => format!(
-            "{} cancelled — showing rule-based estimates",
-            key.display_label()
-        ),
-        (_, false) => format!(
-            "{} failed — showing rule-based estimates",
-            key.display_label()
-        ),
+    let prefix = key.short_nucleus_label();
+    if cancelled {
+        format!("{prefix} download cancelled — showing rule-based shifts")
+    } else {
+        format!("{prefix} download failed — showing rule-based shifts")
     }
 }
 
@@ -282,6 +285,9 @@ pub enum WebModelLoadState {
     },
     Ready,
     Failed(String),
+    /// User explicitly dismissed a failed/cancelled notice; `ensure_*` must NOT auto-restart.
+    /// Only explicit Retry (or clicking the `"Rule-based (approx.)"` badge) exits this state.
+    Dismissed,
 }
 
 /// Completion notification emitted when a background web model download finishes.
@@ -292,6 +298,14 @@ pub struct WebModelCompletionEvent {
     pub detail: Option<String>,
 }
 
+/// Tracks one active attempt so stale cancelled tasks can never clobber a newer Retry attempt.
+struct AttemptHandle {
+    attempt_id: u64,
+    cancel_flag: Arc<AtomicBool>,
+    #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
+    abort_controller: Option<web_sys::AbortController>,
+}
+
 /// Returns `true` when compiled for `wasm32` without `embedded-models`.
 pub const fn is_lazy_web_build() -> bool {
     cfg!(all(
@@ -300,13 +314,15 @@ pub const fn is_lazy_web_build() -> bool {
     ))
 }
 
-/// Thread-safe / wasm-safe manager coordinating lazy model fetches, cancellation, retries,
-/// and non-blocking UI progress notices.
+/// Thread-safe / wasm-safe manager coordinating lazy model fetches, attempt-safe cancellation,
+/// explicit retries, persistent dismissal, and non-blocking UI progress notices.
 #[derive(Clone, Default)]
 pub struct WebModelManager {
     states: Arc<Mutex<BTreeMap<WebModelKey, WebModelLoadState>>>,
     completions: Arc<Mutex<Vec<WebModelCompletionEvent>>>,
-    cancel_flags: Arc<Mutex<BTreeMap<WebModelKey, Arc<AtomicBool>>>>,
+    active_attempts: Arc<Mutex<BTreeMap<WebModelKey, AttemptHandle>>>,
+    #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
+    next_attempt_id: Arc<AtomicU64>,
 }
 
 impl WebModelManager {
@@ -354,28 +370,34 @@ impl WebModelManager {
             .collect()
     }
 
-    /// Cancel an active model download cleanly.
+    /// Cancel an active model download cleanly (and abort any in-flight browser fetch via
+    /// `AbortController` immediately).
     pub fn cancel_download(&self, key: WebModelKey) {
-        if let Ok(flags) = self.cancel_flags.lock() {
-            if let Some(flag) = flags.get(&key) {
-                flag.store(true, Ordering::Relaxed);
+        if let Ok(mut attempts) = self.active_attempts.lock() {
+            if let Some(handle) = attempts.remove(&key) {
+                handle.cancel_flag.store(true, Ordering::Relaxed);
+                #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
+                if let Some(ctrl) = handle.abort_controller {
+                    ctrl.abort();
+                }
             }
         }
         if let Ok(mut map) = self.states.lock() {
             if matches!(map.get(&key), Some(WebModelLoadState::Downloading { .. })) {
                 map.insert(
                     key,
-                    WebModelLoadState::Failed("Download cancelled".to_string()),
+                    WebModelLoadState::Failed(short_failure_summary(key, "Download cancelled")),
                 );
             }
         }
     }
 
-    /// Dismiss a failed/cancelled notice (leaves rule-based estimates active until explicit Retry).
+    /// Dismiss a failed/cancelled notice permanently for this session until the user explicitly
+    /// clicks Retry or the `"Rule-based (approx.)"` badge.
     pub fn dismiss_failure(&self, key: WebModelKey) {
         if let Ok(mut map) = self.states.lock() {
             if matches!(map.get(&key), Some(WebModelLoadState::Failed(_))) {
-                map.remove(&key);
+                map.insert(key, WebModelLoadState::Dismissed);
             }
         }
     }
@@ -396,8 +418,90 @@ impl WebModelManager {
         }
     }
 
+    /// Finalize an attempt ONLY if `attempt_id` is still the current active attempt for `key`.
+    /// Returns `true` if this attempt owned the state and applied the update.
+    pub fn finish_attempt(
+        &self,
+        key: WebModelKey,
+        attempt_id: u64,
+        result: Result<(), String>,
+    ) -> bool {
+        let still_current = if let Ok(mut attempts) = self.active_attempts.lock() {
+            if attempts.get(&key).map(|h| h.attempt_id) == Some(attempt_id) {
+                attempts.remove(&key);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if !still_current {
+            return false;
+        }
+        match result {
+            Ok(()) => {
+                if let Ok(mut map) = self.states.lock() {
+                    map.insert(key, WebModelLoadState::Ready);
+                }
+                if let Ok(mut q) = self.completions.lock() {
+                    q.push(WebModelCompletionEvent {
+                        key,
+                        ok: true,
+                        detail: None,
+                    });
+                }
+            }
+            Err(msg) => {
+                let short = short_failure_summary(key, &msg);
+                if let Ok(mut map) = self.states.lock() {
+                    map.insert(key, WebModelLoadState::Failed(short.clone()));
+                }
+                if let Ok(mut q) = self.completions.lock() {
+                    q.push(WebModelCompletionEvent {
+                        key,
+                        ok: false,
+                        detail: Some(short),
+                    });
+                }
+            }
+        }
+        true
+    }
+
+    /// Update download progress ONLY if `attempt_id` is still current.
+    #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
+    fn update_progress_if_current(
+        &self,
+        key: WebModelKey,
+        attempt_id: u64,
+        label: String,
+        loaded_bytes: u64,
+        total_bytes: Option<u64>,
+    ) {
+        let is_current = self
+            .active_attempts
+            .lock()
+            .ok()
+            .and_then(|a| a.get(&key).map(|h| h.attempt_id))
+            == Some(attempt_id);
+        if !is_current {
+            return;
+        }
+        if let Ok(mut map) = self.states.lock() {
+            map.insert(
+                key,
+                WebModelLoadState::Downloading {
+                    label,
+                    loaded_bytes,
+                    total_bytes,
+                },
+            );
+        }
+    }
+
     /// Ensure the 1H/13C GNN + HOSE + training scaffold models are loaded (no-op unless
-    /// compiled for `wasm32` without `embedded-models`).
+    /// compiled for `wasm32` without `embedded-models`; respects `Dismissed` & `Failed`).
     pub fn ensure_small_molecule_models(&self, ctx: &egui::Context) {
         #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
         {
@@ -410,7 +514,7 @@ impl WebModelManager {
     }
 
     /// Ensure the `NMRexp` GNN bundle for a specific heteronucleus is loaded (no-op unless
-    /// compiled for `wasm32` without `embedded-models`).
+    /// compiled for `wasm32` without `embedded-models`; respects `Dismissed` & `Failed`).
     pub fn ensure_hetero_model(&self, nucleus: HeteroNucleus, ctx: &egui::Context) {
         #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
         {
@@ -456,10 +560,13 @@ impl WebModelManager {
         }
     }
 
-    /// Retry downloading a previously failed/cancelled model group.
+    /// Explicitly retry downloading a previously failed, cancelled, or dismissed model group.
     pub fn retry_model(&self, key: WebModelKey, ctx: &egui::Context) {
         if let Ok(mut map) = self.states.lock() {
-            if matches!(map.get(&key), Some(WebModelLoadState::Failed(_))) {
+            if matches!(
+                map.get(&key),
+                Some(WebModelLoadState::Failed(_)) | Some(WebModelLoadState::Dismissed)
+            ) {
                 map.insert(key, WebModelLoadState::Idle);
             }
         }
@@ -495,7 +602,6 @@ impl WebModelManager {
             }
             return;
         }
-        let cancel_flag = Arc::new(AtomicBool::new(false));
         {
             let Ok(mut map) = self.states.lock() else {
                 return;
@@ -503,7 +609,8 @@ impl WebModelManager {
             match map.get(&key) {
                 Some(WebModelLoadState::Downloading { .. })
                 | Some(WebModelLoadState::Ready)
-                | Some(WebModelLoadState::Failed(_)) => return,
+                | Some(WebModelLoadState::Failed(_))
+                | Some(WebModelLoadState::Dismissed) => return,
                 Some(WebModelLoadState::Idle) | None => {
                     map.insert(
                         key,
@@ -516,60 +623,62 @@ impl WebModelManager {
                 }
             }
         }
-        if let Ok(mut flags) = self.cancel_flags.lock() {
-            flags.insert(key, Arc::clone(&cancel_flag));
+        let attempt_id = self.next_attempt_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        let abort_controller = web_sys::AbortController::new().ok();
+        let abort_signal = abort_controller.as_ref().map(|c| c.signal());
+        if let Ok(mut attempts) = self.active_attempts.lock() {
+            attempts.insert(
+                key,
+                AttemptHandle {
+                    attempt_id,
+                    cancel_flag: Arc::clone(&cancel_flag),
+                    abort_controller,
+                },
+            );
         }
         let mgr = self.clone();
         let egui_ctx = ctx.clone();
         wasm_bindgen_futures::spawn_local(async move {
-            let result = fetch_and_register_key(&mgr, key, &egui_ctx, &cancel_flag).await;
-            if let Ok(mut flags) = mgr.cancel_flags.lock() {
-                flags.remove(&key);
+            let result = fetch_and_register_key(
+                &mgr,
+                key,
+                attempt_id,
+                &egui_ctx,
+                &cancel_flag,
+                abort_signal.as_ref(),
+            )
+            .await;
+            if mgr.finish_attempt(key, attempt_id, result) {
+                egui_ctx.request_repaint();
             }
-            match result {
-                Ok(()) => {
-                    if let Ok(mut map) = mgr.states.lock() {
-                        map.insert(key, WebModelLoadState::Ready);
-                    }
-                    if let Ok(mut q) = mgr.completions.lock() {
-                        q.push(WebModelCompletionEvent {
-                            key,
-                            ok: true,
-                            detail: None,
-                        });
-                    }
-                }
-                Err(msg) => {
-                    let short = short_failure_summary(key, &msg);
-                    if let Ok(mut map) = mgr.states.lock() {
-                        map.insert(key, WebModelLoadState::Failed(short.clone()));
-                    }
-                    if let Ok(mut q) = mgr.completions.lock() {
-                        q.push(WebModelCompletionEvent {
-                            key,
-                            ok: false,
-                            detail: Some(short),
-                        });
-                    }
-                }
-            }
-            egui_ctx.request_repaint();
         });
     }
 }
 
-/// Render a non-blocking bottom-right notice card for active lazy model downloads (with Cancel)
-/// and failed/cancelled downloads (with persistent concise warning, Retry, and Dismiss).
-pub fn render_web_model_corner_notice(ctx: &egui::Context, mgr: &WebModelManager) {
+/// Render a non-blocking notice card for active lazy model downloads (with Cancel) and
+/// failed/cancelled downloads (with persistent concise warning, Retry, and Dismiss).
+///
+/// Placement avoids obscuring controls:
+/// - **Phone (`width <= 680 px`)**: centered horizontally cleanly **above** `bottom_nav_rect`
+///   so bottom navigation tabs remain 100% reachable.
+/// - **Desktop / tablet (`width > 680 px`)**: top-right below the top toolbar, clear of the
+///   low-ppm axis and bottom overview strip.
+pub fn render_web_model_corner_notice(
+    ctx: &egui::Context,
+    mgr: &WebModelManager,
+    bottom_nav_rect: Option<egui::Rect>,
+) -> Option<egui::Rect> {
     let active = mgr.active_download();
     let failed = mgr.failed_models();
     if active.is_none() && failed.is_empty() {
-        return;
+        return None;
     }
 
     let screen_rect = ctx.content_rect();
-    let card_w = (screen_rect.width() - 32.0).clamp(240.0, 320.0);
-    let inner_w = (card_w - 28.0).max(190.0);
+    let is_phone = screen_rect.width() <= 680.0;
+    let card_w = (screen_rect.width() - 24.0).clamp(220.0, 320.0);
+    let inner_w = (card_w - 28.0).max(180.0);
     let card_fill = egui::Color32::from_rgba_unmultiplied(18, 25, 36, 240);
     let title_col = egui::Color32::from_rgb(240, 246, 255);
     let detail_col = egui::Color32::from_rgb(174, 193, 218);
@@ -580,8 +689,18 @@ pub fn render_web_model_corner_notice(ctx: &egui::Context, mgr: &WebModelManager
         egui::Color32::from_rgb(180, 120, 40)
     };
 
-    egui::Area::new(egui::Id::unique("web_model_corner_notice"))
-        .anchor(egui::Align2::RIGHT_BOTTOM, [-16.0, -32.0])
+    let (anchor, offset) = if is_phone {
+        let bottom_clearance = match bottom_nav_rect {
+            Some(nav) => (screen_rect.bottom() - nav.top()).max(0.0) + 10.0,
+            None => 76.0,
+        };
+        (egui::Align2::CENTER_BOTTOM, [0.0, -bottom_clearance])
+    } else {
+        (egui::Align2::RIGHT_TOP, [-16.0, 64.0])
+    };
+
+    let area_resp = egui::Area::new(egui::Id::unique("web_model_corner_notice"))
+        .anchor(anchor, offset)
         .order(egui::Order::Foreground)
         .constrain(true)
         .show(ctx, |ui| {
@@ -674,6 +793,8 @@ pub fn render_web_model_corner_notice(ctx: &egui::Context, mgr: &WebModelManager
                     }
                 });
         });
+
+    Some(area_resp.response.rect)
 }
 
 /// Detect which supported heteronuclei appear in an iterator of element symbols.
@@ -701,13 +822,9 @@ pub fn detect_hetero_nuclei_in_symbols<'a>(
 #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
 fn is_key_already_registered(key: WebModelKey) -> bool {
     use nmr_core::chem_analyt::heteronuclei_nmrexp::is_hetero_gnn_loaded;
-    use nmr_core::chem_analyt::nmr_predict::{
-        is_gnn_v2_loaded, is_hose_v2_loaded, is_train_scaffolds_v2_loaded,
-    };
+    use nmr_core::chem_analyt::nmr_predict::is_small_mol_ml_available;
     match key {
-        WebModelKey::SmallMoleculeSuite => {
-            is_gnn_v2_loaded() && is_hose_v2_loaded() && is_train_scaffolds_v2_loaded()
-        }
+        WebModelKey::SmallMoleculeSuite => is_small_mol_ml_available(),
         WebModelKey::HeteroF19 => is_hetero_gnn_loaded(HeteroNucleus::F19),
         WebModelKey::HeteroP31 => is_hetero_gnn_loaded(HeteroNucleus::P31),
         WebModelKey::HeteroB11 => is_hetero_gnn_loaded(HeteroNucleus::B11),
@@ -716,11 +833,16 @@ fn is_key_already_registered(key: WebModelKey) -> bool {
 }
 
 #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
-async fn try_fetch_manifest(ctx: &egui::Context) -> BTreeMap<String, ModelManifestEntry> {
+async fn try_fetch_manifest(
+    ctx: &egui::Context,
+    cancel_flag: &AtomicBool,
+    abort_signal: Option<&web_sys::AbortSignal>,
+) -> BTreeMap<String, ModelManifestEntry> {
     let nonce = js_sys::Date::now() as u64;
     let url = format!("./models/manifest.json?t={nonce}");
-    let dummy_cancel = AtomicBool::new(false);
-    let Ok(bytes) = fetch_bytes_streaming(&url, None, ctx, &dummy_cancel, |_, _| {}).await else {
+    let Ok(bytes) =
+        fetch_bytes_streaming(&url, None, ctx, cancel_flag, abort_signal, |_, _| {}).await
+    else {
         return BTreeMap::new();
     };
     parse_model_manifest(&bytes).unwrap_or_default()
@@ -730,21 +852,24 @@ async fn try_fetch_manifest(ctx: &egui::Context) -> BTreeMap<String, ModelManife
 async fn fetch_and_register_key(
     mgr: &WebModelManager,
     key: WebModelKey,
+    attempt_id: u64,
     ctx: &egui::Context,
     cancel_flag: &AtomicBool,
+    abort_signal: Option<&web_sys::AbortSignal>,
 ) -> Result<(), String> {
     use nmr_core::chem_analyt::heteronuclei_nmrexp::{
         is_hetero_gnn_loaded, register_hetero_gnn_bytes,
     };
     use nmr_core::chem_analyt::nmr_predict::{
-        is_gnn_v2_loaded, is_hose_v2_loaded, is_train_scaffolds_v2_loaded, register_gnn_v2_bytes,
-        register_hose_v2_bytes, register_train_scaffolds_v2_bytes,
+        register_gnn_v2_bytes, register_hose_v2_bytes, register_train_scaffolds_v2_bytes,
     };
 
-    let manifest = try_fetch_manifest(ctx).await;
+    let manifest = try_fetch_manifest(ctx, cancel_flag, abort_signal).await;
 
     match key {
         WebModelKey::SmallMoleculeSuite => {
+            // Download and SHA-verify ALL 3 files into temporary buffers first, then register
+            // atomically together so a partial failure never leaves a GNN-only state.
             let items: &[(&str, &str)] = &[
                 ("nmr_gnn_v2.bin", "1H/13C GNN v2"),
                 ("nmr_hose_v2.onmr", "1H/13C HOSE v2"),
@@ -763,22 +888,15 @@ async fn fetch_and_register_key(
                 .collect();
             let expected_total: u64 = sizes.iter().sum();
             let mut completed_bytes: u64 = 0;
+            let mut gnn_buf: Option<Vec<u8>> = None;
+            let mut hose_buf: Option<Vec<u8>> = None;
+            let mut scaf_buf: Option<Vec<u8>> = None;
 
             for (idx, &(filename, step_label)) in items.iter().enumerate() {
                 if cancel_flag.load(Ordering::Relaxed) {
                     return Err("Download cancelled".to_string());
                 }
                 let approx_size = sizes[idx];
-                let already = match filename {
-                    "nmr_gnn_v2.bin" => is_gnn_v2_loaded(),
-                    "nmr_hose_v2.onmr" => is_hose_v2_loaded(),
-                    "nmr_train_scaffolds_v2.bin" => is_train_scaffolds_v2_loaded(),
-                    _ => false,
-                };
-                if already {
-                    completed_bytes = completed_bytes.saturating_add(approx_size);
-                    continue;
-                }
                 let entry = manifest.get(filename);
                 let url = model_fetch_url(filename, entry);
                 let base_loaded = completed_bytes;
@@ -787,35 +905,41 @@ async fn fetch_and_register_key(
                     Some(approx_size),
                     ctx,
                     cancel_flag,
+                    abort_signal,
                     |loaded, _total| {
-                        if let Ok(mut map) = mgr.states.lock() {
-                            map.insert(
-                                key,
-                                WebModelLoadState::Downloading {
-                                    label: format!("Fetching {step_label}"),
-                                    loaded_bytes: base_loaded.saturating_add(loaded),
-                                    total_bytes: Some(expected_total.max(base_loaded + loaded)),
-                                },
-                            );
-                        }
+                        mgr.update_progress_if_current(
+                            key,
+                            attempt_id,
+                            format!("Fetching {step_label}"),
+                            base_loaded.saturating_add(loaded),
+                            Some(expected_total.max(base_loaded + loaded)),
+                        );
                     },
                 )
                 .await?;
                 verify_manifest_sha256(filename, &bytes, entry)?;
                 completed_bytes = completed_bytes.saturating_add(bytes.len() as u64);
                 match filename {
-                    "nmr_gnn_v2.bin" => {
-                        register_gnn_v2_bytes(&bytes).map_err(|e| e.to_string())?;
-                    }
-                    "nmr_hose_v2.onmr" => {
-                        register_hose_v2_bytes(&bytes)?;
-                    }
-                    "nmr_train_scaffolds_v2.bin" => {
-                        register_train_scaffolds_v2_bytes(&bytes)?;
-                    }
+                    "nmr_gnn_v2.bin" => gnn_buf = Some(bytes),
+                    "nmr_hose_v2.onmr" => hose_buf = Some(bytes),
+                    "nmr_train_scaffolds_v2.bin" => scaf_buf = Some(bytes),
                     _ => {}
                 }
             }
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Download cancelled".to_string());
+            }
+            let (Some(gnn), Some(hose), Some(scaf)) = (gnn_buf, hose_buf, scaf_buf) else {
+                return Err("incomplete model bundle".to_string());
+            };
+            // Pre-validate all three before mutating any global OnceLock.
+            nmr_core::chem_analyt::nmr_gnn::NmrGnnBundle::from_bytes(&gnn)
+                .map_err(|e| e.to_string())?;
+            nmr_core::chem_analyt::nmr_predict::OnmrTables::from_bytes(&hose)?;
+            nmr_core::chem_analyt::nmr_gnn::TrainScaffoldTable::from_bytes(&scaf)?;
+            register_gnn_v2_bytes(&gnn).map_err(|e| e.to_string())?;
+            register_hose_v2_bytes(&hose)?;
+            register_train_scaffolds_v2_bytes(&scaf)?;
             Ok(())
         }
         WebModelKey::HeteroF19
@@ -838,20 +962,26 @@ async fn fetch_and_register_key(
                 .filter(|&b| b > 0)
                 .or_else(|| known_model_uncompressed_bytes(filename));
             let url = model_fetch_url(filename, entry);
-            let bytes =
-                fetch_bytes_streaming(&url, known_bytes, ctx, cancel_flag, |loaded, total| {
-                    if let Ok(mut map) = mgr.states.lock() {
-                        map.insert(
-                            key,
-                            WebModelLoadState::Downloading {
-                                label: key.display_label().to_string(),
-                                loaded_bytes: loaded,
-                                total_bytes: total.map(|t| t.max(loaded)),
-                            },
-                        );
-                    }
-                })
-                .await?;
+            let bytes = fetch_bytes_streaming(
+                &url,
+                known_bytes,
+                ctx,
+                cancel_flag,
+                abort_signal,
+                |loaded, total| {
+                    mgr.update_progress_if_current(
+                        key,
+                        attempt_id,
+                        key.display_label().to_string(),
+                        loaded,
+                        total.map(|t| t.max(loaded)),
+                    );
+                },
+            )
+            .await?;
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Download cancelled".to_string());
+            }
             verify_manifest_sha256(filename, &bytes, entry)?;
             register_hetero_gnn_bytes(nucleus, &bytes).map_err(|e| e.to_string())
         }
@@ -864,6 +994,7 @@ async fn fetch_bytes_streaming<F>(
     known_uncompressed_bytes: Option<u64>,
     ctx: &egui::Context,
     cancel_flag: &AtomicBool,
+    abort_signal: Option<&web_sys::AbortSignal>,
     mut on_progress: F,
 ) -> Result<Vec<u8>, String>
 where
@@ -876,9 +1007,20 @@ where
         return Err("Download cancelled".to_string());
     }
     let window = web_sys::window().ok_or_else(|| "Browser window unavailable".to_string())?;
-    let resp_val = JsFuture::from(window.fetch_with_str(url))
-        .await
-        .map_err(|e| format!("fetch failed for {url}: {e:?}"))?;
+    let resp_val = if let Some(sig) = abort_signal {
+        let init = web_sys::RequestInit::new();
+        init.set_signal(Some(sig));
+        JsFuture::from(window.fetch_with_str_and_init(url, &init)).await
+    } else {
+        JsFuture::from(window.fetch_with_str(url)).await
+    }
+    .map_err(|e| {
+        if cancel_flag.load(Ordering::Relaxed) {
+            "Download cancelled".to_string()
+        } else {
+            format!("fetch failed for {url}: {e:?}")
+        }
+    })?;
     let resp: web_sys::Response = resp_val
         .dyn_into()
         .map_err(|_| format!("invalid Response object for {url}"))?;
@@ -925,9 +1067,13 @@ where
                     let _ = reader.cancel();
                     return Err("Download cancelled".to_string());
                 }
-                let step = JsFuture::from(reader.read())
-                    .await
-                    .map_err(|e| format!("stream read failed for {url}: {e:?}"))?;
+                let step = JsFuture::from(reader.read()).await.map_err(|e| {
+                    if cancel_flag.load(Ordering::Relaxed) {
+                        "Download cancelled".to_string()
+                    } else {
+                        format!("stream read failed for {url}: {e:?}")
+                    }
+                })?;
                 let done = js_sys::Reflect::get(&step, &"done".into())
                     .ok()
                     .and_then(|v| v.as_bool())
@@ -997,7 +1143,6 @@ mod tests {
         let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
         let mut resp = LoadingOverlayResponse::default();
         let mut out = egui::FullOutput::default();
-        // Run two frames so `egui::Area::anchor(CENTER_CENTER)` settles on measured card size.
         for _ in 0..2 {
             let raw = egui::RawInput {
                 screen_rect: Some(viewport),
@@ -1041,7 +1186,6 @@ mod tests {
             WebModelManager::format_download_detail(2 * 1024 * 1024, Some(4 * 1024 * 1024)),
             "2.0 / 4.0 MB"
         );
-        // Compressed Content-Length edge case: total < loaded must never display "17.1 / 6.8 MB".
         assert_eq!(
             WebModelManager::format_download_detail(10 * 1024 * 1024, Some(4 * 1024 * 1024)),
             "10.0 / 10.0 MB"
@@ -1083,10 +1227,15 @@ mod tests {
 
     #[test]
     fn test_short_failure_summary_retry_cancel_and_corner_notice() {
-        let long_sha_err = "Checksum mismatch expected=a7907981e6b31c1ee4391217b4162311d43a65b50bf4f8ea9437c7f9f18c4d80 actual=0000000000000000";
-        let summary = short_failure_summary(WebModelKey::SmallMoleculeSuite, long_sha_err);
-        assert_eq!(summary, "Model download failed — showing rule-based shifts");
-        assert!(!summary.contains("a7907981"));
+        let long_sha_err = "Checksum mismatch expected=a7907981e6b31c1ee4391217b4162311d43a65b50bf4f8ea9437c7f9f18c4d80";
+        assert_eq!(
+            short_failure_summary(WebModelKey::SmallMoleculeSuite, long_sha_err),
+            "Model download failed — showing rule-based shifts"
+        );
+        assert_eq!(
+            short_failure_summary(WebModelKey::HeteroF19, "HTTP 404"),
+            "19F model download failed — showing rule-based shifts"
+        );
 
         let mgr = WebModelManager::new();
         let ctx = egui::Context::default();
@@ -1101,8 +1250,14 @@ mod tests {
             );
         }
         let flag = Arc::new(AtomicBool::new(false));
-        if let Ok(mut flags) = mgr.cancel_flags.lock() {
-            flags.insert(WebModelKey::SmallMoleculeSuite, Arc::clone(&flag));
+        if let Ok(mut attempts) = mgr.active_attempts.lock() {
+            attempts.insert(
+                WebModelKey::SmallMoleculeSuite,
+                AttemptHandle {
+                    attempt_id: 1,
+                    cancel_flag: Arc::clone(&flag),
+                },
+            );
         }
         let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
         let mut out_dl = egui::FullOutput::default();
@@ -1112,7 +1267,9 @@ mod tests {
                     screen_rect: Some(viewport),
                     ..Default::default()
                 },
-                |ui| render_web_model_corner_notice(ui.ctx(), &mgr),
+                |ui| {
+                    render_web_model_corner_notice(ui.ctx(), &mgr, None);
+                },
             );
         }
         assert!(find_text_rect(&out_dl.shapes, "Cancel").is_some());
@@ -1120,7 +1277,6 @@ mod tests {
         assert!(flag.load(Ordering::Relaxed));
         assert_eq!(mgr.failed_models().len(), 1);
 
-        // Corner notice shows Retry + Dismiss on failure.
         let mut out_fail = egui::FullOutput::default();
         for _ in 0..2 {
             out_fail = ctx.run_ui(
@@ -1128,25 +1284,151 @@ mod tests {
                     screen_rect: Some(viewport),
                     ..Default::default()
                 },
-                |ui| render_web_model_corner_notice(ui.ctx(), &mgr),
+                |ui| {
+                    render_web_model_corner_notice(ui.ctx(), &mgr, None);
+                },
             );
         }
         assert!(find_text_rect(&out_fail.shapes, "Retry").is_some());
         assert!(find_text_rect(&out_fail.shapes, "Dismiss").is_some());
 
-        // retry_model clears Failed state so download can proceed again.
-        mgr.retry_model(WebModelKey::SmallMoleculeSuite, &ctx);
+        // Dismiss transitions to Dismissed (never Idle) so repeated ensure_* frames do NOT restart.
+        mgr.dismiss_failure(WebModelKey::SmallMoleculeSuite);
         assert!(mgr.failed_models().is_empty());
+        assert_eq!(
+            mgr.states
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&WebModelKey::SmallMoleculeSuite).cloned()),
+            Some(WebModelLoadState::Dismissed)
+        );
+        for _ in 0..5 {
+            mgr.ensure_small_molecule_models(&ctx);
+        }
+        assert!(mgr.active_download().is_none());
+        assert!(mgr.failed_models().is_empty());
+        assert_eq!(
+            mgr.states
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&WebModelKey::SmallMoleculeSuite).cloned()),
+            Some(WebModelLoadState::Dismissed)
+        );
 
-        // dismiss_failure hides persistent notice without retrying.
+        // Explicit Retry exits Dismissed back to Idle.
+        mgr.retry_model(WebModelKey::SmallMoleculeSuite, &ctx);
+        assert_eq!(
+            mgr.states
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&WebModelKey::SmallMoleculeSuite).cloned()),
+            Some(WebModelLoadState::Idle)
+        );
+    }
+
+    #[test]
+    fn test_phone_notice_does_not_overlap_bottom_nav() {
+        let mgr = WebModelManager::new();
         if let Ok(mut map) = mgr.states.lock() {
             map.insert(
-                WebModelKey::HeteroF19,
-                WebModelLoadState::Failed(short_failure_summary(WebModelKey::HeteroF19, "net")),
+                WebModelKey::SmallMoleculeSuite,
+                WebModelLoadState::Failed(short_failure_summary(
+                    WebModelKey::SmallMoleculeSuite,
+                    "404",
+                )),
             );
         }
-        assert_eq!(mgr.failed_models().len(), 1);
-        mgr.dismiss_failure(WebModelKey::HeteroF19);
-        assert!(mgr.failed_models().is_empty());
+        let ctx = egui::Context::default();
+        let phone_vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(412.0, 900.0));
+        let nav_rect = egui::Rect::from_min_max(egui::pos2(0.0, 844.0), egui::pos2(412.0, 900.0));
+        let mut notice_rect = None;
+        for _ in 0..3 {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(phone_vp),
+                    ..Default::default()
+                },
+                |ui| {
+                    notice_rect = render_web_model_corner_notice(ui.ctx(), &mgr, Some(nav_rect));
+                },
+            );
+        }
+        let nr = notice_rect.expect("notice card rect must be returned");
+        assert!(
+            !nr.intersects(nav_rect),
+            "phone notice ({nr:?}) must not overlap bottom nav ({nav_rect:?})"
+        );
+        assert!(
+            nr.bottom() <= nav_rect.top(),
+            "phone notice bottom ({:.1}) must sit strictly above nav top ({:.1})",
+            nr.bottom(),
+            nav_rect.top()
+        );
+    }
+
+    #[test]
+    fn test_stale_attempt_cannot_clobber_newer_retry_attempt() {
+        let mgr = WebModelManager::new();
+        let flag1 = Arc::new(AtomicBool::new(false));
+        let flag2 = Arc::new(AtomicBool::new(false));
+        if let Ok(mut attempts) = mgr.active_attempts.lock() {
+            attempts.insert(
+                WebModelKey::SmallMoleculeSuite,
+                AttemptHandle {
+                    attempt_id: 1,
+                    cancel_flag: Arc::clone(&flag1),
+                },
+            );
+        }
+        if let Ok(mut map) = mgr.states.lock() {
+            map.insert(
+                WebModelKey::SmallMoleculeSuite,
+                WebModelLoadState::Downloading {
+                    label: "attempt 1".to_string(),
+                    loaded_bytes: 1024,
+                    total_bytes: Some(4096),
+                },
+            );
+        }
+
+        // Cancel attempt 1, then start attempt 2 (Retry).
+        mgr.cancel_download(WebModelKey::SmallMoleculeSuite);
+        assert!(flag1.load(Ordering::Relaxed));
+        if let Ok(mut attempts) = mgr.active_attempts.lock() {
+            attempts.insert(
+                WebModelKey::SmallMoleculeSuite,
+                AttemptHandle {
+                    attempt_id: 2,
+                    cancel_flag: Arc::clone(&flag2),
+                },
+            );
+        }
+        if let Ok(mut map) = mgr.states.lock() {
+            map.insert(
+                WebModelKey::SmallMoleculeSuite,
+                WebModelLoadState::Downloading {
+                    label: "attempt 2".to_string(),
+                    loaded_bytes: 2048,
+                    total_bytes: Some(4096),
+                },
+            );
+        }
+
+        // Now stale attempt 1 finishes late with an error — must be ignored completely!
+        let applied = mgr.finish_attempt(
+            WebModelKey::SmallMoleculeSuite,
+            1,
+            Err("stale abort".to_string()),
+        );
+        assert!(!applied, "stale attempt 1 must not apply state updates");
+        assert!(mgr.drain_completions().is_empty());
+        assert!(mgr.active_download().is_some());
+
+        // Cancelling now MUST still trip attempt 2's flag!
+        mgr.cancel_download(WebModelKey::SmallMoleculeSuite);
+        assert!(
+            flag2.load(Ordering::Relaxed),
+            "attempt 2 cancel flag must remain intact after stale attempt 1 exits"
+        );
     }
 }

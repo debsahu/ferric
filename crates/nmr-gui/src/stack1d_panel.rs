@@ -3959,6 +3959,11 @@ pub struct Stack1dState {
     pub pending_predict_1d_request: Option<(String, bool)>,
     /// Set by UI controls or visible rule-based overlays to request lazy web ML/HOSE models.
     pub pending_model_load_request: bool,
+    /// Set when the user clicks the clickable `"Rule-based (approx.)"` badge to retry after dismiss.
+    pub pending_model_retry_request: bool,
+    /// Source of the currently displayed predicted overlay (`true` = rule-based fallback).
+    /// Bound to the displayed trace itself so badge colour/text never drifts with global state.
+    pub predicted_overlay_is_rule_based: bool,
     /// Last prediction source `(smiles_or_empty_for_octet, is_13c)` used for overlay refresh on solvent change.
     pub last_predicted_overlay_source: Option<(String, bool)>,
     /// Full parameters `(smiles_or_empty, is_13c, proton_mhz, solvent)` of the attached predicted overlay.
@@ -4232,6 +4237,8 @@ impl Default for Stack1dState {
             active_octet_smiles_hint: None,
             pending_predict_1d_request: None,
             pending_model_load_request: false,
+            pending_model_retry_request: false,
+            predicted_overlay_is_rule_based: false,
             last_predicted_overlay_source: None,
             last_predicted_overlay_params: None,
             predicted_overlay_spectrum: None,
@@ -6318,14 +6325,13 @@ impl Stack1dState {
             lbl
         };
         let src_tag = nmr_core::chem_analyt::nmr_predict::small_mol_model_source_tag();
-        self.predicted_overlay_label =
-            if !nmr_core::chem_analyt::nmr_predict::is_small_mol_ml_available()
-                && !base.contains(src_tag)
-            {
-                format!("{base} [{src_tag}]")
-            } else {
-                base
-            };
+        let is_rule_based = !nmr_core::chem_analyt::nmr_predict::is_small_mol_ml_available();
+        self.predicted_overlay_is_rule_based = is_rule_based;
+        self.predicted_overlay_label = if is_rule_based && !base.contains(src_tag) {
+            format!("{base} [{src_tag}]")
+        } else {
+            base
+        };
         self.predicted_overlay_spectrum = Some(spec);
         self.show_predicted_overlay = true;
         self.status_message = format!(
@@ -6338,6 +6344,7 @@ impl Stack1dState {
     pub fn clear_predicted_overlay(&mut self) {
         self.predicted_overlay_spectrum = None;
         self.show_predicted_overlay = false;
+        self.predicted_overlay_is_rule_based = false;
         self.last_predicted_overlay_source = None;
         self.last_predicted_overlay_params = None;
         self.status_message = "Cleared predicted 1D overlay.".to_string();
@@ -17362,8 +17369,8 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         4.0,
                     );
                 }
-                let ml_ready = nmr_core::chem_analyt::nmr_predict::is_small_mol_ml_available();
-                if !ml_ready {
+                let is_rule_based = state.predicted_overlay_is_rule_based;
+                if is_rule_based {
                     state.pending_model_load_request = true;
                 }
                 let badge_txt = if state.predicted_overlay_mirror {
@@ -17371,25 +17378,57 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                 } else {
                     format!("{} (Overlay)", state.predicted_overlay_label)
                 };
-                if !state.small_mol_3zone_mode || !ml_ready {
-                    let badge_pos = egui::pos2(plot_rect.left() + 8.0, plot_rect.bottom() - 8.0);
-                    let badge_col = if ml_ready {
-                        pred_col
-                    } else {
+                if !state.small_mol_3zone_mode || is_rule_based {
+                    // Positioned cleanly above the bottom-left hover cursor readout (`bottom() - 24.0`).
+                    let badge_pos = egui::pos2(plot_rect.left() + 8.0, plot_rect.bottom() - 32.0);
+                    let badge_col = if is_rule_based {
                         egui::Color32::from_rgb(245, 196, 81)
+                    } else {
+                        pred_col
                     };
-                    let badge_display = if state.small_mol_3zone_mode && !ml_ready {
-                        "Predicted: Rule-based (approx.)".to_string()
+                    let badge_display = if state.small_mol_3zone_mode && is_rule_based {
+                        "Rule-based (approx.) — click to load models".to_string()
+                    } else if is_rule_based {
+                        format!("{badge_txt} — click to load models")
                     } else {
                         badge_txt
                     };
-                    let badge_rect = plot_painter.text(
-                        badge_pos,
-                        egui::Align2::LEFT_BOTTOM,
+                    let badge_galley = plot_painter.layout_no_wrap(
                         badge_display,
                         egui::FontId::monospace(TYPE_CAPTION_PX),
                         badge_col,
                     );
+                    let badge_rect = egui::Rect::from_min_size(
+                        egui::pos2(badge_pos.x, badge_pos.y - badge_galley.size().y - 2.0),
+                        badge_galley.size() + egui::vec2(8.0, 4.0),
+                    );
+                    if is_rule_based {
+                        plot_painter.rect(
+                            badge_rect,
+                            3.0,
+                            egui::Color32::from_rgba_unmultiplied(30, 24, 12, 220),
+                            egui::Stroke::new(1.0, badge_col),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    plot_painter.galley(
+                        badge_rect.min + egui::vec2(4.0, 2.0),
+                        badge_galley,
+                        badge_col,
+                    );
+                    if is_rule_based {
+                        let resp = ui
+                            .interact(
+                                badge_rect,
+                                egui::Id::unique("pred_rule_based_badge"),
+                                egui::Sense::click(),
+                            )
+                            .on_hover_cursor(egui::CursorIcon::PointingHand)
+                            .on_hover_text("Click to load or retry GNN+HOSE NMR models");
+                        if resp.clicked() {
+                            state.pending_model_retry_request = true;
+                        }
+                    }
                     overlay_block_rects.push(badge_rect.expand(2.0));
                 }
             }

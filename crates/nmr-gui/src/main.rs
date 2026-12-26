@@ -12687,6 +12687,10 @@ impl NmrWorkbenchApp {
                 self.status_msg = format!("Viewing {}", tr.label);
             }
         }
+        if std::mem::take(&mut self.stack1d_panel.pending_model_retry_request) {
+            self.web_models
+                .retry_model(WebModelKey::SmallMoleculeSuite, ui.ctx());
+        }
         if std::mem::take(&mut self.stack1d_panel.pending_model_load_request) {
             self.web_models.ensure_small_molecule_models(ui.ctx());
         }
@@ -19842,8 +19846,12 @@ impl NmrWorkbenchApp {
         ctx.request_repaint();
     }
 
-    fn draw_web_model_loading_overlay(&self, ctx: &egui::Context) {
-        render_web_model_corner_notice(ctx, &self.web_models);
+    fn draw_web_model_loading_overlay(
+        &self,
+        ctx: &egui::Context,
+        bottom_nav_rect: Option<egui::Rect>,
+    ) {
+        render_web_model_corner_notice(ctx, &self.web_models, bottom_nav_rect);
     }
 
     fn dispatch_workbench_action(&mut self, ctx: &egui::Context, action: WorkbenchAction) {
@@ -23751,7 +23759,6 @@ impl eframe::App for NmrWorkbenchApp {
         self.poll_background_joint_idp();
         self.poll_web_models(&ctx);
         self.draw_background_ingest_banner(ui);
-        self.draw_web_model_loading_overlay(&ctx);
         self.mcp_bridge.set_repaint_context(ctx.clone());
         self.apply_pending_mcp_bridge_commands_with_ctx(Some(&ctx));
         self.sync_mcp_bridge_snapshot_and_viewport();
@@ -23774,8 +23781,9 @@ impl eframe::App for NmrWorkbenchApp {
             }
         }
         let mut shell = std::mem::take(&mut self.responsive_shell);
-        let _ = render_responsive_workbench(ui, now_ms, &mut shell, self);
+        let shell_out = render_responsive_workbench(ui, now_ms, &mut shell, self);
         self.responsive_shell = shell;
+        self.draw_web_model_loading_overlay(&ctx, shell_out.bottom_nav_rect);
         if self.stack1d_panel.pending_predict_1d_request.is_some() {
             self.web_models.ensure_small_molecule_models(&ctx);
         }
@@ -37911,5 +37919,12 @@ CBCACON\t174.60\t121.40\t63.70\t1\t500.0
             "Model download failed — showing rule-based shifts"
         );
         assert!(!app.status_msg.contains("a7907981"));
+
+        // S3: Badge follows the displayed trace's own source flag (`predicted_overlay_is_rule_based`).
+        app.stack1d_panel.predicted_overlay_is_rule_based = true;
+        app.stack1d_panel.small_mol_3zone_mode = true;
+        assert!(app.stack1d_panel.predicted_overlay_is_rule_based);
+        app.stack1d_panel.clear_predicted_overlay();
+        assert!(!app.stack1d_panel.predicted_overlay_is_rule_based);
     }
 }

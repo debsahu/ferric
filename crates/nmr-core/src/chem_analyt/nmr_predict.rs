@@ -1403,10 +1403,11 @@ pub fn is_train_scaffolds_v2_loaded() -> bool {
     TRAIN_SCAFFOLDS_V2_CACHE.get().is_some()
 }
 
-/// Returns `true` when the small-molecule predictor can use GNN+HOSE models immediately
-/// (either compiled with `embedded-models` or runtime-registered).
+/// Returns `true` when the small-molecule predictor has the complete GNN+HOSE+scaffolds suite
+/// available (either compiled with `embedded-models` or all three runtime-registered).
 pub fn is_small_mol_ml_available() -> bool {
-    cfg!(feature = "embedded-models") || is_gnn_v2_loaded() || is_hose_v2_loaded()
+    cfg!(feature = "embedded-models")
+        || (is_gnn_v2_loaded() && is_hose_v2_loaded() && is_train_scaffolds_v2_loaded())
 }
 
 /// Short user-facing label naming the active small-molecule prediction source.
