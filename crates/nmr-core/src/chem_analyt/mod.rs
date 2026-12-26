@@ -11,6 +11,7 @@
 //! - Regular-polygon ring & BFS substituent 2D layout (original clean-room design).
 
 pub mod conformer_gen;
+pub mod conformer_gnn_3d;
 pub mod conformer_shifts;
 pub mod elucidation;
 pub mod heteronuclei_nmrexp;
