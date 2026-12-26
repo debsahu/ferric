@@ -118,7 +118,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-core"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "flate2",
  "serde",
@@ -127,7 +127,7 @@ dependencies = [
 
 [[package]]
 name = "nmr-py"
-version = "0.23.0"
+version = "0.24.0"
 dependencies = [
  "nmr-core",
  "numpy",

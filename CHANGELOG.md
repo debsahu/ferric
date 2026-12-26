@@ -4,6 +4,35 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.24.0]: 2026-12-26
+
+### Python Bindings (`ferric-nmr`), Lazy Web Models, Project Reopen Safety & Loose-End Hardening
+
+- **Full-Scope Pure-Rust Python Bindings (`T36.2`, `crates/nmr-py/`, `pyproject.toml`, `.github/workflows/python-wheels.yml`, `docs/manual/15-python-bindings.md`):**
+  - Added clean-room `PyO3` + `maturin` Python extension (`ferric-nmr`, PEP 639 `.dist-info/licenses/` wheel layout, zero stray top-level files) exposing 20 NumPy-friendly functions across 1D/2D/3D raw FID reading & processing (Bruker & Varian vendor preserved, digital-filter `group_delay`, `nus_schedule` carried in `axes`, safe default 3D grid sizes with `checked_mul` overflow guards), processed 2D/3D spectrum reading (Bruker `pdata`, NMRPipe, Sparky `.ucsf`), classical/neural 2D peak picking, backbone assignment (`standard`, `evo-graph`, and full `idp-joint` with sparse `seq_ids` gaps & 1-/3-letter `cas_spectra` matching CLI), chemical-shift prediction, 1D multiplet/DOSY fitting, and NMR-STAR v3 / XEASY / NEF interchange.
+  - Added SHA-pinned `python-wheels.yml` (`verify-version`, Linux `x86_64`/`aarch64`, macOS `x86_64`/`aarch64`, Windows `x86_64`, `sdist`, PyPI Trusted Publishing OIDC) and `ci.yml` venv smoke tests.
+- **Lazy Web Models & Centered Loading Overlay (`crates/nmr-gui/src/web_models.rs`, `scripts/build_web_demo.sh`, `docs/demo/index.html`):**
+  - Added `embedded-models` Cargo feature (`default` on for native; `--no-default-features` for `wasm32`) and `[profile.release-wasm]`, shrinking the WebGPU demo bundle from **`41.4 MB -> 19.47 MB` raw (-53.0%)** and **`16.6 MB -> 6.32 MB` gzipped (-61.9%)**.
+  - Added atomic 3-file small-molecule model registration plus lazy `19F`/`31P`/`11B`/`29Si` fetching with `manifest.json` `?v=<sha8>` + SHA-256 verification, uncompressed progress bars, `Dismiss` + `AbortController` cancellation, clickable `"Rule-based (approx.)"` badge, docked bottom status strip, and centered `#nmr_loading` / in-canvas loading overlay.
+- **Project Reopen Data Safety, Synthetic Ubiquitin Export Block & GUI/UX Polish (`crates/nmr-gui/`, `crates/nmr-core/src/{session,nef}.rs`):**
+  - Fixed pre-existing `v0.23.0` `.ferric` reopen data-loss bugs: protein data is now preserved alongside small-molecule snapshots (`saved_workspace_view` honored), GB1 and ubiquitin starter regeneration is gated strictly on `ProjectKind::StartingPoint`, measured `reference_shifts` + `reference_origin` are persisted separately from solver `assignments`, and `spin_system_coords` (`_nmrassign_spin_system`) are saved and Hungarian-remapped by `(H, N)` coordinates after clearing stale protein state (preserving placements and locks across fresh app, demo suite, GB1, and `.nef` sessions).
+  - Enforced the synthetic ubiquitin XEASY/CARA export block across all routes (starter project `protein-ubiquitin-backbone`, demo commands, re-simulate, undo/redo, `.nef`/`.ferric` persistence, legacy `v0.23.0` content detection, menus/buttons/palette/MCP `-32004`) with zero file/clipboard output, while keeping GB1 (`BMRB 7280`) measured shift export allowed (simulated peaks excluded).
+  - Marked drawn/synthesized 2D spectra `Simulated` (`"15N-HSQC (drawn from peak list)"`) with a `.ferric` save warning when measured 2D/3D spectra are not stored; persisted `fit_structure_smiles`/`fit_structure_sig` in `SmallMolSnapshot` (fail-closed against unrelated/reordered molecules); fixed bidirectional local↔canvas atom index mapping on multi-fragment canvases; added share-link active-view handling (`protein_data_omitted` warning); and closed GUI/UX polish items (`.smi`/`.fasta`/BOM drop routing, multi-loop STAR entities, `stack1d` ticks, nice plot ticks, salts refine-all, `ReSimulateSyntheticNoise` user-peak message, and `v0.17.1` GUI P2s).
+- **Core Chem, Gapped `seq_ids`, Reaction Kinetics & Phase 22 Hardening (`crates/nmr-core/`, `crates/nmr-cli/`, `.github/workflows/release.yml`):**
+  - Closed standard-valence sanity checking (verified across all `168,043` unique NMRexp SMILES), sparse NMR-STAR `seq_ids` round-trip (`MAX_STAR_SEQ_SPAN = 100_000`) with IDP/GPU gap wiring, `HBHA(CO)NH`/`HN(CA)HA` close `HA` collision & double-pick fixes, single canonical HSQC root list, `v0.20.5` reaction-monitoring polish (omitted-species warning, Bartlett LOF CI inflation, canonical `extract_roi_trajectories`, CLI `IS ±0.25`, Unix `O_NOFOLLOW` + `(dev, ino)` guard, Manual Ch. 12 units note), `T22.11` DAG cache byte-bounded `O(n log n)` eviction & recursive symlink-safe dir fingerprinting, `T22.1`–`T22.12` bounds/accessors, Gatekeeper quickstart note, and `release.yml` `linux-i686-cli` `--engine cpu` smoke test.
+- **Roadmap Hygiene (`TODO.md`):**
+  - Marked `T36.2` (`ferric-nmr`), `v0.20.5` reaction monitoring polish (1–6), standard-valence sanity check `(B)`, and `v0.19.4` backbone follow-ups (1–2) complete. Non-blocking follow-ups remain tracked from `VERDICT_R4.md` (M1–M2), `VERDICT_R7.md` (M1–M3), and `VERDICT_R9.md` (F1–F6).
+- **Review & Verified Combined Gates (integrated `main` @ `b3ce569`):**
+  - All 5 slices **`commit=GO, release=GO`**: `loose_ends_p22_packaging` R2 (`c90c062`), `loose_ends_core_chem` R3 (`94d2834`), `t36_2_python_bindings` R7 (`70475c5`), `web_lazy_models_and_centered_loading` R4 (`6961df7`), `loose_ends_gui_ux` R9 (`0cdc18e`).
+  - Release `--workspace` (`nmr-gpu` run alone): **`166 suites, 1,868 passed, 0 failed, 10 ignored`** (`ws`: `150 suites, 1,799 passed, 0 failed, 8 ignored`; `nmr-gpu`: `16 suites, 69 passed, 0 failed, 2 ignored`).
+  - `nmr-core --no-default-features --lib`: **`114 passed, 0 failed, 0 ignored`**.
+  - `ferric-nmr` clean `uv` venvs (Python 3.12): wheel **`18 passed in 2.79s`**, sdist **`18 passed in 2.76s`**.
+  - `fmt`, `nmr-py fmt`, native/`nmr-py`/`wasm32` default & `--no-default-features` `clippy -D warnings`, manual (`16` pages, `431` links), CLI flags (`1,648` mentions, `52` subcommands), clean-room scan (`0` hits), and `0`-byte diff on `docs/specs/03-assignment.md` all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4% (243/275)`, `rec=70.2%`, `HC_prec=95.8% (181/189)`, `8.335 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed (raw Bruker FIDs): `standard=62.5% (100/160)` (`HC_prec=93.2% [55/59]`, CPU & GPU), `evo-graph=64.4% (103/160)` (`HC_prec=100.0% [66/66]`).
+
+---
+
 ## [0.23.0]: 2026-12-25
 
 ### Clean-Room XEASY / CARA `.prot` & `.peaks` Interchange (`T36.1`) & Explicit `DataOrigin` Isolation

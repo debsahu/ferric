@@ -4,7 +4,7 @@ build-backend = "maturin"
 
 [project]
 name = "ferric-nmr"
-version = "0.23.0"
+version = "0.24.0"
 description = "Pure-Rust Python bindings for FERRIC biomolecular and analytical NMR workflows"
 readme = "crates/nmr-py/README.md"
 license = "MIT"
