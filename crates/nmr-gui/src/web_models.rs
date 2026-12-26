@@ -357,6 +357,17 @@ impl WebModelManager {
         None
     }
 
+    /// Returns `true` if `key` currently has an active in-flight download.
+    pub fn is_downloading(&self, key: WebModelKey) -> bool {
+        self.states
+            .lock()
+            .ok()
+            .and_then(|m| {
+                matches!(m.get(&key), Some(WebModelLoadState::Downloading { .. })).then_some(true)
+            })
+            .unwrap_or(false)
+    }
+
     /// Returns all model groups currently in a failed/cancelled state awaiting Retry or Dismiss.
     pub fn failed_models(&self) -> Vec<(WebModelKey, String)> {
         let Ok(map) = self.states.lock() else {
@@ -365,6 +376,21 @@ impl WebModelManager {
         map.iter()
             .filter_map(|(&key, st)| match st {
                 WebModelLoadState::Failed(msg) => Some((key, msg.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Returns dismissed heteronucleus models so the UI can keep a tiny non-intrusive Retry chip
+    /// available without reloading the page.
+    pub fn dismissed_hetero_models(&self) -> Vec<WebModelKey> {
+        let Ok(map) = self.states.lock() else {
+            return Vec::new();
+        };
+        map.iter()
+            .filter_map(|(&key, st)| match (key, st) {
+                (WebModelKey::SmallMoleculeSuite, _) => None,
+                (_, WebModelLoadState::Dismissed) => Some(key),
                 _ => None,
             })
             .collect()
@@ -656,145 +682,132 @@ impl WebModelManager {
     }
 }
 
-/// Render a non-blocking notice card for active lazy model downloads (with Cancel) and
-/// failed/cancelled downloads (with persistent concise warning, Retry, and Dismiss).
+/// Render a compact, non-overlapping docked bottom status strip (`egui::Panel::bottom`) for
+/// active lazy model downloads (with Cancel), failed/cancelled downloads (with concise warning,
+/// Retry, and Dismiss), and dismissed heteronucleus models (subtle 1-click Retry chip).
 ///
-/// Placement avoids obscuring controls:
-/// - **Phone (`width <= 680 px`)**: centered horizontally cleanly **above** `bottom_nav_rect`
-///   so bottom navigation tabs remain 100% reachable.
-/// - **Desktop / tablet (`width > 680 px`)**: top-right below the top toolbar, clear of the
-///   low-ppm axis and bottom overview strip.
+/// Because this reserves real layout height instead of floating over the canvas, it never covers
+/// top-right functional-group buttons (`C5..+CF3`), plot legends, axis ticks, or phone nav tabs
+/// on any screen size. Returns `Some(strip_rect)` when shown.
 pub fn render_web_model_corner_notice(
-    ctx: &egui::Context,
+    ui: &mut egui::Ui,
     mgr: &WebModelManager,
-    bottom_nav_rect: Option<egui::Rect>,
+    _bottom_nav_rect: Option<egui::Rect>,
 ) -> Option<egui::Rect> {
     let active = mgr.active_download();
     let failed = mgr.failed_models();
-    if active.is_none() && failed.is_empty() {
+    let dismissed_hetero = mgr.dismissed_hetero_models();
+    if active.is_none() && failed.is_empty() && dismissed_hetero.is_empty() {
         return None;
     }
 
-    let screen_rect = ctx.content_rect();
-    let is_phone = screen_rect.width() <= 680.0;
-    let card_w = (screen_rect.width() - 24.0).clamp(220.0, 320.0);
-    let inner_w = (card_w - 28.0).max(180.0);
-    let card_fill = egui::Color32::from_rgba_unmultiplied(18, 25, 36, 240);
+    let ctx = ui.ctx().clone();
+    let strip_fill = egui::Color32::from_rgb(18, 25, 36);
     let title_col = egui::Color32::from_rgb(240, 246, 255);
     let detail_col = egui::Color32::from_rgb(174, 193, 218);
     let warn_col = egui::Color32::from_rgb(245, 196, 81);
     let border_col = if active.is_some() {
         egui::Color32::from_rgb(56, 76, 104)
-    } else {
+    } else if !failed.is_empty() {
         egui::Color32::from_rgb(180, 120, 40)
-    };
-
-    let (anchor, offset) = if is_phone {
-        let bottom_clearance = match bottom_nav_rect {
-            Some(nav) => (screen_rect.bottom() - nav.top()).max(0.0) + 10.0,
-            None => 76.0,
-        };
-        (egui::Align2::CENTER_BOTTOM, [0.0, -bottom_clearance])
     } else {
-        (egui::Align2::RIGHT_TOP, [-16.0, 64.0])
+        egui::Color32::from_rgb(45, 58, 78)
     };
 
-    let area_resp = egui::Area::new(egui::Id::unique("web_model_corner_notice"))
-        .anchor(anchor, offset)
-        .order(egui::Order::Foreground)
-        .constrain(true)
-        .show(ctx, |ui| {
+    let resp = egui::Panel::bottom("web_model_status_strip")
+        .resizable(false)
+        .frame(
             egui::Frame::NONE
-                .fill(card_fill)
+                .fill(strip_fill)
                 .stroke(egui::Stroke::new(1.0, border_col))
-                .corner_radius(egui::CornerRadius::same(8))
-                .inner_margin(egui::Margin::symmetric(14, 10))
-                .shadow(egui::Shadow {
-                    offset: [0, 4],
-                    blur: 14,
-                    spread: 1,
-                    color: egui::Color32::from_black_alpha(100),
-                })
-                .show(ui, |ui| {
-                    ui.set_width(inner_w);
-                    if let Some((key, step_label, loaded, total)) = active {
-                        let frac = total.and_then(|t| {
-                            let eff = t.max(loaded);
-                            (eff > 0).then(|| (loaded as f32 / eff as f32).clamp(0.0, 1.0))
-                        });
-                        ui.horizontal(|ui| {
-                            ui.add(egui::Spinner::new().size(14.0));
-                            ui.label(
-                                egui::RichText::new(key.display_label())
-                                    .strong()
-                                    .size(12.0)
-                                    .color(title_col),
-                            );
-                        });
-                        ui.add_space(2.0);
+                .inner_margin(egui::Margin::symmetric(10, 5)),
+        )
+        .show(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
+                if let Some((key, step_label, loaded, total)) = active {
+                    let frac = total.and_then(|t| {
+                        let eff = t.max(loaded);
+                        (eff > 0).then(|| (loaded as f32 / eff as f32).clamp(0.0, 1.0))
+                    });
+                    ui.add(egui::Spinner::new().size(13.0));
+                    ui.label(
+                        egui::RichText::new(key.display_label())
+                            .strong()
+                            .size(11.5)
+                            .color(title_col),
+                    );
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{step_label} — {}",
+                            WebModelManager::format_download_detail(loaded, total)
+                        ))
+                        .size(11.0)
+                        .color(detail_col),
+                    );
+                    if let Some(f) = frac {
+                        let bar_w = (ui.available_width() * 0.35).clamp(80.0, 160.0);
+                        ui.add(
+                            egui::ProgressBar::new(f)
+                                .desired_width(bar_w)
+                                .show_percentage(),
+                        );
+                    }
+                    ui.label(
+                        egui::RichText::new("Rule-based until loaded")
+                            .size(11.0)
+                            .color(warn_col),
+                    );
+                    if ui
+                        .small_button("Cancel")
+                        .on_hover_text("Cancel model download")
+                        .clicked()
+                    {
+                        mgr.cancel_download(key);
+                        ctx.request_repaint();
+                    }
+                } else if let Some((key, msg)) = failed.first() {
+                    ui.label(egui::RichText::new(msg).strong().size(11.5).color(warn_col));
+                    if ui
+                        .small_button("Retry")
+                        .on_hover_text("Retry downloading model weights")
+                        .clicked()
+                    {
+                        mgr.retry_model(*key, &ctx);
+                        ctx.request_repaint();
+                    }
+                    if ui
+                        .small_button("Dismiss")
+                        .on_hover_text("Keep rule-based predictions and hide this notice")
+                        .clicked()
+                    {
+                        mgr.dismiss_failure(*key);
+                        ctx.request_repaint();
+                    }
+                } else {
+                    for key in dismissed_hetero {
                         ui.label(
                             egui::RichText::new(format!(
-                                "{step_label} — {}",
-                                WebModelManager::format_download_detail(loaded, total)
+                                "{}: rule-based",
+                                key.short_nucleus_label()
                             ))
                             .size(11.0)
                             .color(detail_col),
                         );
-                        if let Some(f) = frac {
-                            ui.add_space(4.0);
-                            ui.add(
-                                egui::ProgressBar::new(f)
-                                    .desired_width(inner_w)
-                                    .show_percentage(),
-                            );
+                        if ui
+                            .small_button(format!("Retry {}", key.short_nucleus_label()))
+                            .on_hover_text("Retry downloading heteronucleus GNN weights")
+                            .clicked()
+                        {
+                            mgr.retry_model(key, &ctx);
+                            ctx.request_repaint();
                         }
-                        ui.add_space(4.0);
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                egui::RichText::new("Rule-based until loaded")
-                                    .size(11.0)
-                                    .color(warn_col),
-                            );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    if ui
-                                        .small_button("Cancel")
-                                        .on_hover_text("Cancel model download")
-                                        .clicked()
-                                    {
-                                        mgr.cancel_download(key);
-                                        ctx.request_repaint();
-                                    }
-                                },
-                            );
-                        });
-                    } else if let Some((key, msg)) = failed.first() {
-                        ui.label(egui::RichText::new(msg).strong().size(11.5).color(warn_col));
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(egui::RichText::new("Retry").size(11.5))
-                                .on_hover_text("Retry downloading model weights")
-                                .clicked()
-                            {
-                                mgr.retry_model(*key, ctx);
-                                ctx.request_repaint();
-                            }
-                            if ui
-                                .button(egui::RichText::new("Dismiss").size(11.5))
-                                .on_hover_text("Keep rule-based predictions and hide this notice")
-                                .clicked()
-                            {
-                                mgr.dismiss_failure(*key);
-                                ctx.request_repaint();
-                            }
-                        });
                     }
-                });
+                }
+            });
         });
 
-    Some(area_resp.response.rect)
+    Some(resp.response.rect)
 }
 
 /// Detect which supported heteronuclei appear in an iterator of element symbols.
@@ -1268,7 +1281,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    render_web_model_corner_notice(ui.ctx(), &mgr, None);
+                    render_web_model_corner_notice(ui, &mgr, None);
                 },
             );
         }
@@ -1285,7 +1298,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    render_web_model_corner_notice(ui.ctx(), &mgr, None);
+                    render_web_model_corner_notice(ui, &mgr, None);
                 },
             );
         }
@@ -1324,11 +1337,69 @@ mod tests {
                 .and_then(|m| m.get(&WebModelKey::SmallMoleculeSuite).cloned()),
             Some(WebModelLoadState::Idle)
         );
+
+        // M1: Dismissed heteronucleus model keeps a subtle Retry chip available.
+        if let Ok(mut map) = mgr.states.lock() {
+            map.insert(WebModelKey::HeteroF19, WebModelLoadState::Dismissed);
+        }
+        assert_eq!(mgr.dismissed_hetero_models(), vec![WebModelKey::HeteroF19]);
+        let mut out_het = egui::FullOutput::default();
+        for _ in 0..2 {
+            out_het = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_web_model_corner_notice(ui, &mgr, None);
+                },
+            );
+        }
+        assert!(find_text_rect(&out_het.shapes, "Retry 19F model").is_some());
     }
 
     #[test]
-    fn test_phone_notice_does_not_overlap_bottom_nav() {
+    fn test_notice_strip_clears_toolbars_and_phone_nav() {
+        // Desktop 1500x950: strip is docked strictly at bottom, disjoint from top-right toolbar.
         let mgr = WebModelManager::new();
+        if let Ok(mut map) = mgr.states.lock() {
+            map.insert(
+                WebModelKey::SmallMoleculeSuite,
+                WebModelLoadState::Downloading {
+                    label: "Fetching 1H/13C GNN v2".to_string(),
+                    loaded_bytes: 2 * 1024 * 1024,
+                    total_bytes: Some(7_492_406),
+                },
+            );
+        }
+        let ctx = egui::Context::default();
+        let desktop_vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1500.0, 950.0));
+        let top_right_fg_toolbar =
+            egui::Rect::from_min_max(egui::pos2(900.0, 0.0), egui::pos2(1500.0, 140.0));
+        let mut strip_rect = None;
+        for _ in 0..2 {
+            let _ = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(desktop_vp),
+                    ..Default::default()
+                },
+                |ui| {
+                    strip_rect = render_web_model_corner_notice(ui, &mgr, None);
+                },
+            );
+        }
+        let dr = strip_rect.expect("desktop strip rect must be returned");
+        assert!(
+            !dr.intersects(top_right_fg_toolbar),
+            "notice strip ({dr:?}) must never overlap top-right toolbar ({top_right_fg_toolbar:?})"
+        );
+        assert!(
+            dr.height() <= 60.0,
+            "strip height ({:.1}) must stay compact",
+            dr.height()
+        );
+
+        // Phone 412x900: docked strip claims its own band, leaving mobile_bottom_nav disjoint.
         if let Ok(mut map) = mgr.states.lock() {
             map.insert(
                 WebModelKey::SmallMoleculeSuite,
@@ -1338,31 +1409,30 @@ mod tests {
                 )),
             );
         }
-        let ctx = egui::Context::default();
         let phone_vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(412.0, 900.0));
-        let nav_rect = egui::Rect::from_min_max(egui::pos2(0.0, 844.0), egui::pos2(412.0, 900.0));
-        let mut notice_rect = None;
-        for _ in 0..3 {
+        let mut phone_strip = None;
+        let mut phone_nav = None;
+        for _ in 0..2 {
             let _ = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(phone_vp),
                     ..Default::default()
                 },
                 |ui| {
-                    notice_rect = render_web_model_corner_notice(ui.ctx(), &mgr, Some(nav_rect));
+                    phone_strip = render_web_model_corner_notice(ui, &mgr, None);
+                    let nav = egui::Panel::bottom("test_mobile_bottom_nav")
+                        .show(ui, |ui| ui.label("1D / qNMR"));
+                    phone_nav = Some(nav.response.rect);
                 },
             );
         }
-        let nr = notice_rect.expect("notice card rect must be returned");
+        let nr = phone_strip.expect("phone strip rect must be returned");
+        let nav_r = phone_nav.expect("phone nav rect must be returned");
+        // Docked Panels share a crisp boundary edge (zero overlapping interior area).
+        let overlap_area = nr.intersect(nav_r).area();
         assert!(
-            !nr.intersects(nav_rect),
-            "phone notice ({nr:?}) must not overlap bottom nav ({nav_rect:?})"
-        );
-        assert!(
-            nr.bottom() <= nav_rect.top(),
-            "phone notice bottom ({:.1}) must sit strictly above nav top ({:.1})",
-            nr.bottom(),
-            nav_rect.top()
+            overlap_area <= 0.0 || !nr.intersect(nav_r).is_positive(),
+            "phone strip ({nr:?}) must not overlap bottom nav ({nav_r:?}), overlap={overlap_area}"
         );
     }
 

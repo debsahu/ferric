@@ -12687,13 +12687,6 @@ impl NmrWorkbenchApp {
                 self.status_msg = format!("Viewing {}", tr.label);
             }
         }
-        if std::mem::take(&mut self.stack1d_panel.pending_model_retry_request) {
-            self.web_models
-                .retry_model(WebModelKey::SmallMoleculeSuite, ui.ctx());
-        }
-        if std::mem::take(&mut self.stack1d_panel.pending_model_load_request) {
-            self.web_models.ensure_small_molecule_models(ui.ctx());
-        }
         if self.stack1d_panel.pending_water_suppress_1d {
             self.stack1d_panel.pending_water_suppress_1d = false;
             self.suppress_water_active_1d();
@@ -19757,6 +19750,19 @@ impl NmrWorkbenchApp {
     }
 
     fn poll_web_models(&mut self, ctx: &egui::Context) {
+        // S2: Consume badge retry & load requests in the common update path on EVERY page.
+        if std::mem::take(&mut self.stack1d_panel.pending_model_retry_request) {
+            self.web_models
+                .retry_model(WebModelKey::SmallMoleculeSuite, ctx);
+        }
+        if std::mem::take(&mut self.stack1d_panel.pending_model_load_request) {
+            self.web_models.ensure_small_molecule_models(ctx);
+        }
+        // M3: Keep badge loading indicator in sync with actual download state.
+        self.stack1d_panel.model_download_in_flight = self
+            .web_models
+            .is_downloading(WebModelKey::SmallMoleculeSuite);
+
         let events = self.web_models.drain_completions();
         if events.is_empty() {
             return;
@@ -19846,12 +19852,8 @@ impl NmrWorkbenchApp {
         ctx.request_repaint();
     }
 
-    fn draw_web_model_loading_overlay(
-        &self,
-        ctx: &egui::Context,
-        bottom_nav_rect: Option<egui::Rect>,
-    ) {
-        render_web_model_corner_notice(ctx, &self.web_models, bottom_nav_rect);
+    fn draw_web_model_loading_overlay(&self, ui: &mut egui::Ui) {
+        render_web_model_corner_notice(ui, &self.web_models, None);
     }
 
     fn dispatch_workbench_action(&mut self, ctx: &egui::Context, action: WorkbenchAction) {
@@ -23780,10 +23782,11 @@ impl eframe::App for NmrWorkbenchApp {
                 self.refresh_live_sketch_1d_trace_if_active();
             }
         }
+        self.draw_web_model_loading_overlay(ui);
         let mut shell = std::mem::take(&mut self.responsive_shell);
-        let shell_out = render_responsive_workbench(ui, now_ms, &mut shell, self);
+        let _ = render_responsive_workbench(ui, now_ms, &mut shell, self);
         self.responsive_shell = shell;
-        self.draw_web_model_loading_overlay(&ctx, shell_out.bottom_nav_rect);
+        self.poll_web_models(&ctx);
         if self.stack1d_panel.pending_predict_1d_request.is_some() {
             self.web_models.ensure_small_molecule_models(&ctx);
         }
@@ -37926,5 +37929,23 @@ CBCACON\t174.60\t121.40\t63.70\t1\t500.0
         assert!(app.stack1d_panel.predicted_overlay_is_rule_based);
         app.stack1d_panel.clear_predicted_overlay();
         assert!(!app.stack1d_panel.predicted_overlay_is_rule_based);
+
+        // S2: Badge retry click on Small Molecule page is consumed immediately in poll_web_models
+        // without visiting the Process page, clearing the flag so switching pages starts nothing.
+        app.web_models
+            .inject_completion_event(nmr_gui::web_models::WebModelCompletionEvent {
+                key: nmr_gui::web_models::WebModelKey::SmallMoleculeSuite,
+                ok: false,
+                detail: Some("HTTP 404".to_string()),
+            });
+        app.poll_web_models(&ctx);
+        app.web_models
+            .dismiss_failure(nmr_gui::web_models::WebModelKey::SmallMoleculeSuite);
+        app.stack1d_panel.pending_model_retry_request = true;
+        app.poll_web_models(&ctx);
+        assert!(
+            !app.stack1d_panel.pending_model_retry_request,
+            "poll_web_models must consume pending_model_retry_request on any active page"
+        );
     }
 }

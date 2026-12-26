@@ -3964,6 +3964,8 @@ pub struct Stack1dState {
     /// Source of the currently displayed predicted overlay (`true` = rule-based fallback).
     /// Bound to the displayed trace itself so badge colour/text never drifts with global state.
     pub predicted_overlay_is_rule_based: bool,
+    /// `true` while the lazy small-molecule model download is actively in flight (synced by host).
+    pub model_download_in_flight: bool,
     /// Last prediction source `(smiles_or_empty_for_octet, is_13c)` used for overlay refresh on solvent change.
     pub last_predicted_overlay_source: Option<(String, bool)>,
     /// Full parameters `(smiles_or_empty, is_13c, proton_mhz, solvent)` of the attached predicted overlay.
@@ -4239,6 +4241,7 @@ impl Default for Stack1dState {
             pending_model_load_request: false,
             pending_model_retry_request: false,
             predicted_overlay_is_rule_based: false,
+            model_download_in_flight: false,
             last_predicted_overlay_source: None,
             last_predicted_overlay_params: None,
             predicted_overlay_spectrum: None,
@@ -17386,10 +17389,22 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                     } else {
                         pred_col
                     };
-                    let badge_display = if state.small_mol_3zone_mode && is_rule_based {
-                        "Rule-based (approx.) — click to load models".to_string()
-                    } else if is_rule_based {
-                        format!("{badge_txt} — click to load models")
+                    let is_narrow = plot_rect.width() <= 520.0;
+                    let is_loading = state.model_download_in_flight;
+                    let badge_display = if is_rule_based {
+                        if is_loading {
+                            if is_narrow {
+                                "Rule-based (loading…)".to_string()
+                            } else {
+                                "Rule-based — loading models…".to_string()
+                            }
+                        } else if is_narrow {
+                            "Rule-based (tap to load)".to_string()
+                        } else if state.small_mol_3zone_mode {
+                            "Rule-based (approx.) — click to load models".to_string()
+                        } else {
+                            format!("{badge_txt} — click to load models")
+                        }
                     } else {
                         badge_txt
                     };
@@ -17416,7 +17431,7 @@ fn paint_interactive_1d_canvas(ui: &mut egui::Ui, state: &mut Stack1dState, pape
                         badge_galley,
                         badge_col,
                     );
-                    if is_rule_based {
+                    if is_rule_based && !is_loading {
                         let resp = ui
                             .interact(
                                 badge_rect,
