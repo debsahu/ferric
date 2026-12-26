@@ -1167,7 +1167,7 @@ pub fn build_stoichiometric_spin_systems(
         .iter()
         .any(|p| p.exp != "HSQC" && crate::spinsystems::root_hsqc_priority(&p.exp).is_some())
     {
-        Some(crate::spinsystems::select_canonical_root_peaks(peaks).peaks)
+        Some(crate::spinsystems::select_canonical_root_peaks(peaks, tol).peaks)
     } else {
         None
     };
@@ -4698,7 +4698,7 @@ pub fn assign_evo_graph_from_peaks_with_minor_damping(
     cfg: &EvoGraphConfig<'_>,
     enable_minor_damping: bool,
 ) -> (Vec<SpinSystem>, AssignResult, EvoGraphReport) {
-    let root_sel = crate::spinsystems::select_canonical_root_peaks(peaks);
+    let root_sel = crate::spinsystems::select_canonical_root_peaks(peaks, &cfg.tolerances);
     let mut report = EvoGraphReport {
         warnings: root_sel.warnings,
         ..Default::default()

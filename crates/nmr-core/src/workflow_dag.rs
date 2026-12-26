@@ -966,6 +966,9 @@ pub struct CachedArtifact {
     /// restored on cache hit during real DAG execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub payload_json: Option<String>,
+    /// Stage warnings recorded during execution and replayed on cache hits (`R3 M1`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 /// Compute a deterministic SHA-256 cache key combining `(node_sha256, input_data_fingerprint,
@@ -2234,6 +2237,7 @@ where
             output_digest: output_digest.clone(),
             summary: summary.clone(),
             payload_json: None,
+            warnings: Vec::new(),
         });
         node_output_digests.insert(node.id.clone(), output_digest.clone());
         node_cache_keys.insert(node.id.clone(), cache_key);
@@ -3014,7 +3018,7 @@ pub fn compute_real_input_fingerprint_with_warnings(
     let mut material = String::new();
     let mut cacheable = true;
     let mut warnings: Vec<String> = Vec::new();
-    material.push_str("ferric-dag-input-fp-v2\n");
+    material.push_str("ferric-dag-input-fp-v3\ndag_cache_sem=v2\n");
     material.push_str(if opts.use_demo_fixture {
         "use_demo=1;"
     } else {
@@ -3765,8 +3769,9 @@ impl DagRealRuntime {
                     let picked_hsqc = pick_hsqc_2d(spec, &cfg);
                     let count = picked_hsqc.len();
                     // Pass picked 2D HSQC peaks directly into downstream `BackboneAssign`
-                    // (replacing any prior HSQC peaks so picked peaks are NEVER discarded).
-                    self.peaks.retain(|p| p.exp != "HSQC");
+                    // (replacing any prior root peaks/aliases so picked peaks are NEVER discarded).
+                    self.peaks
+                        .retain(|p| root_hsqc_priority(&p.exp).is_none());
                     self.peaks.extend(picked_hsqc);
                     count
                 } else if !self.peaks.is_empty() {
@@ -4264,14 +4269,22 @@ pub fn execute_dag_manifest_real(
                         return None;
                     }
                     let payload = serde_json::from_str::<CachedStagePayload>(raw_payload).ok()?;
-                    Some((art.output_digest.clone(), art.summary.clone(), payload))
+                    Some((
+                        art.output_digest.clone(),
+                        art.summary.clone(),
+                        payload,
+                        art.warnings.clone(),
+                    ))
                 })
         } else {
             None
         };
 
-        if let Some((output_digest, summary, payload)) = cached_hit {
+        if let Some((output_digest, summary, payload, cached_warnings)) = cached_hit {
             rt.apply_cached_payload(&node.id, payload, opts)?;
+            for w in cached_warnings {
+                push_unique_warning(&mut warnings, w);
+            }
             node_output_digests.insert(node.id.clone(), output_digest.clone());
             cache_hit_count += 1;
             steps.push(DagStepProvenance {
@@ -4293,8 +4306,9 @@ pub fn execute_dag_manifest_real(
             ingest_dataset_path.as_deref(),
             opts,
         )?;
-        for w in rt.warnings.drain(..) {
-            push_unique_warning(&mut warnings, w);
+        let stage_warnings: Vec<String> = rt.warnings.drain(..).collect();
+        for w in &stage_warnings {
+            push_unique_warning(&mut warnings, w.clone());
         }
 
         let payload_json =
@@ -4319,6 +4333,7 @@ pub fn execute_dag_manifest_real(
                 output_digest: output_digest.clone(),
                 summary: summary.clone(),
                 payload_json: Some(payload_json),
+                warnings: stage_warnings,
             });
         }
         node_output_digests.insert(node.id.clone(), output_digest.clone());

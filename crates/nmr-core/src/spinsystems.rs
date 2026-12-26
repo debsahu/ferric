@@ -795,53 +795,120 @@ pub struct CanonicalRootSelection {
     pub winner_label: Option<String>,
     /// Number of root peaks kept from the winning list.
     pub kept_count: usize,
-    /// Human-readable warnings for any dropped duplicate/secondary root lists.
+    /// Number of kept root peaks matched by at least one non-root (3D) peak within tolerance.
+    pub supported_count: usize,
+    /// Human-readable warnings for any dropped duplicate/secondary root lists or 0-support mismatches.
     pub warnings: Vec<String>,
 }
 
-/// Select a single canonical HSQC/TROSY root peak list across all root aliases.
+/// Select a single canonical HSQC/TROSY root peak list across all root aliases using
+/// **3D-support-first** selection.
 ///
-/// Picks the trimmed raw label with the **highest peak count**, breaking ties by:
-/// 1. root family priority (`HSQC` > `15N-HSQC`/`N15-HSQC` > `TROSY`/`15N-TROSY`/`N15-TROSY`/`HSQC-TROSY`),
-/// 2. exact `"HSQC"` label,
-/// 3. alphabetical order.
+/// - When non-root (3D) peaks exist: for each candidate root list `L`, count
+///   `supported_count(L)` = number of roots in `L` having at least one non-root peak with
+///   `(p3.h - root.h).abs() <= tol.h && (p3.n - root.n).abs() <= tol.n`.
+///   - If `max_supported > 0`, pick the list optimizing:
+///     1. `supported_count` DESC
+///     2. `root_hsqc_priority(L)` ASC (`HSQC`=0 < `15N-HSQC`/aliases=1 < `TROSY`/aliases=2)
+///     3. `total_count` ASC (prefer fewer unsupported noise peaks when support & priority tie)
+///     4. exact `"HSQC"` preferred
+///     5. alphabetical label ASC
+///   - If `max_supported == 0`, apply the no-3D fallback below and append a warning noting that
+///     0 kept roots matched any 3D peak within tolerance.
+/// - When no non-root (3D) peaks exist (or `max_supported == 0`):
+///   - A list is a non-fragment if `total_count * 4 >= max_count` (`>= 25%` of largest list).
+///   - Pick the list optimizing:
+///     1. non-fragment first
+///     2. `root_hsqc_priority(L)` ASC
+///     3. `total_count` DESC
+///     4. exact `"HSQC"` preferred
+///     5. alphabetical label ASC
 ///
-/// Whenever any other root list is dropped, appends a warning naming the kept label and count
-/// along with every dropped label and count.
-pub fn select_canonical_root_peaks(raw_peaks: &[Peak]) -> CanonicalRootSelection {
-    let mut counts: std::collections::BTreeMap<&str, (usize, u8)> =
+/// Whenever multiple root lists exist, appends a warning naming the kept label, count (and
+/// supported count when 3D peaks are present), and every dropped list with its count.
+pub fn select_canonical_root_peaks(raw_peaks: &[Peak], tol: &Tolerances) -> CanonicalRootSelection {
+    let mut non_roots: Vec<(f64, f64)> = Vec::new();
+    let mut lists: std::collections::BTreeMap<&str, (u8, Vec<&Peak>)> =
         std::collections::BTreeMap::new();
     for p in raw_peaks {
         if let Some(prio) = root_hsqc_priority(&p.exp) {
-            let entry = counts.entry(p.exp.trim()).or_insert((0, prio));
-            entry.0 += 1;
-            entry.1 = entry.1.min(prio);
+            let entry = lists
+                .entry(p.exp.trim())
+                .or_insert_with(|| (prio, Vec::new()));
+            entry.0 = entry.0.min(prio);
+            entry.1.push(p);
+        } else {
+            non_roots.push((p.h, p.n));
         }
     }
-    let winner = counts
-        .iter()
-        .min_by(|(la, (ca, pa)), (lb, (cb, pb))| {
-            cb.cmp(ca)
-                .then_with(|| pa.cmp(pb))
-                .then_with(|| usize::from(**la != "HSQC").cmp(&usize::from(**lb != "HSQC")))
-                .then_with(|| la.cmp(lb))
-        })
-        .map(|(&lbl, &(cnt, _))| (lbl, cnt));
-    let Some((chosen_label, kept_count)) = winner else {
+    if lists.is_empty() {
         return CanonicalRootSelection {
             peaks: raw_peaks.to_vec(),
             winner_label: None,
             kept_count: 0,
+            supported_count: 0,
             warnings: Vec::new(),
         };
-    };
-    let mut dropped_counts: std::collections::BTreeMap<&str, usize> =
+    }
+
+    let has_3d = !non_roots.is_empty();
+    let stats: Vec<(&str, u8, usize, usize)> = lists
+        .iter()
+        .map(|(&lbl, (prio, pks))| {
+            let total = pks.len();
+            let supported = if has_3d {
+                pks.iter()
+                    .filter(|r| {
+                        non_roots
+                            .iter()
+                            .any(|&(qh, qn)| (qh - r.h).abs() <= tol.h && (qn - r.n).abs() <= tol.n)
+                    })
+                    .count()
+            } else {
+                0
+            };
+            (lbl, *prio, total, supported)
+        })
+        .collect();
+
+    let max_supported = stats.iter().map(|s| s.3).max().unwrap_or(0);
+    let max_count = stats.iter().map(|s| s.2).max().unwrap_or(0);
+    let used_3d_support = has_3d && max_supported > 0;
+
+    let &(chosen_label, _chosen_prio, kept_count, kept_supported) = stats
+        .iter()
+        .min_by(|a, b| {
+            if used_3d_support {
+                b.3.cmp(&a.3)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| usize::from(a.0 != "HSQC").cmp(&usize::from(b.0 != "HSQC")))
+                    .then_with(|| a.0.cmp(b.0))
+            } else {
+                let a_nonfrag = a.2.saturating_mul(4) >= max_count;
+                let b_nonfrag = b.2.saturating_mul(4) >= max_count;
+                b_nonfrag
+                    .cmp(&a_nonfrag)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| b.2.cmp(&a.2))
+                    .then_with(|| usize::from(a.0 != "HSQC").cmp(&usize::from(b.0 != "HSQC")))
+                    .then_with(|| a.0.cmp(b.0))
+            }
+        })
+        .expect("non-empty root lists");
+
+    let mut dropped_counts: std::collections::BTreeMap<&str, (usize, usize)> =
         std::collections::BTreeMap::new();
+    for &(lbl, _, total, supported) in &stats {
+        if lbl != chosen_label {
+            dropped_counts.insert(lbl, (total, supported));
+        }
+    }
+
     let mut out_peaks = Vec::with_capacity(raw_peaks.len());
     for p in raw_peaks {
         if root_hsqc_priority(&p.exp).is_some() {
-            let lbl = p.exp.trim();
-            if lbl == chosen_label {
+            if p.exp.trim() == chosen_label {
                 if p.exp != "HSQC" {
                     let mut cloned = p.clone();
                     cloned.exp = "HSQC".to_string();
@@ -849,28 +916,51 @@ pub fn select_canonical_root_peaks(raw_peaks: &[Peak]) -> CanonicalRootSelection
                 } else {
                     out_peaks.push(p.clone());
                 }
-            } else {
-                *dropped_counts.entry(lbl).or_insert(0) += 1;
             }
         } else {
             out_peaks.push(p.clone());
         }
     }
+
     let mut warnings = Vec::new();
     if !dropped_counts.is_empty() {
         let dropped_desc: Vec<String> = dropped_counts
             .iter()
-            .map(|(lbl, cnt)| format!("{lbl} ({cnt} peaks)"))
+            .map(|(lbl, (cnt, sup))| {
+                if has_3d {
+                    format!("{lbl} ({cnt} peaks, {sup} 3D-supported)")
+                } else {
+                    format!("{lbl} ({cnt} peaks)")
+                }
+            })
             .collect();
+        if has_3d {
+            warnings.push(format!(
+                "Kept root peak list '{chosen_label}' ({kept_count} peaks, {kept_supported} 3D-supported) and dropped duplicate/secondary root peak list(s): {}",
+                dropped_desc.join(", ")
+            ));
+        } else {
+            warnings.push(format!(
+                "Kept root peak list '{chosen_label}' ({kept_count} peaks) and dropped duplicate/secondary root peak list(s): {}",
+                dropped_desc.join(", ")
+            ));
+        }
+    }
+    if has_3d && max_supported == 0 {
         warnings.push(format!(
-            "Kept root peak list '{chosen_label}' ({kept_count} peaks) and dropped duplicate/secondary root peak list(s): {}",
-            dropped_desc.join(", ")
+            "None of the {} kept root peak(s) in '{chosen_label}' matched any of the {} non-root (3D) peak(s) within tolerance (dH <= {:.3} ppm, dN <= {:.3} ppm)",
+            kept_count,
+            non_roots.len(),
+            tol.h,
+            tol.n
         ));
     }
+
     CanonicalRootSelection {
         peaks: out_peaks,
         winner_label: Some(chosen_label.to_string()),
         kept_count,
+        supported_count: kept_supported,
         warnings,
     }
 }
@@ -1075,7 +1165,7 @@ pub fn preprocess_peaks_with_options(
     // Select a single canonical raw root experiment list using the shared helper so neither
     // cross-family aliases nor intra-family duplicates double spin systems or let a tiny
     // fragment override a full root list.
-    let root_sel = select_canonical_root_peaks(raw_peaks);
+    let root_sel = select_canonical_root_peaks(raw_peaks, tol);
     let warnings = root_sel.warnings;
     let normalized_raw = root_sel.peaks;
     let raw_hsqc_count = root_sel.kept_count;
@@ -2451,7 +2541,7 @@ mod tests {
                 combined.extend(hsqc_frag.clone());
                 combined.extend(n15_full.clone());
             }
-            let sel = select_canonical_root_peaks(&combined);
+            let sel = select_canonical_root_peaks(&combined, &tol);
             assert_eq!(sel.winner_label.as_deref(), Some("15N-HSQC"));
             assert_eq!(sel.kept_count, 20);
             assert_eq!(sel.warnings.len(), 1);
@@ -2464,5 +2554,106 @@ mod tests {
                 sel.warnings
             );
         }
+
+        // R3 H1: 3D-support-first selection covers all VERDICT_R2 cases.
+        let mk_root = |exp: &str, h: f64, n: f64| -> Peak {
+            let mut p = Peak::hsqc(h, n);
+            p.exp = exp.to_string();
+            p
+        };
+        let mk_hnca = |h: f64, n: f64, c: f64| -> Peak {
+            Peak::triple("HNCA", h, n, c, 1).with_intensity(80.0, None)
+        };
+
+        // (a) 83 HSQC + 84 offset TROSY (+0.08 H / -0.8 N), 3D in HSQC frame -> HSQC wins
+        let mut p_hsqc_frame = Vec::new();
+        for i in 0..84usize {
+            let h = 6.5 + (i as f64) * 0.04;
+            let n = 105.0 + (i % 20) as f64 * 1.4;
+            if i < 83 {
+                p_hsqc_frame.push(mk_root("HSQC", h, n));
+                p_hsqc_frame.push(mk_hnca(h, n, 54.0));
+            }
+            p_hsqc_frame.push(mk_root("TROSY", h + 0.08, n - 0.8));
+        }
+        let sel_a = select_canonical_root_peaks(&p_hsqc_frame, &tol);
+        assert_eq!(sel_a.winner_label.as_deref(), Some("HSQC"));
+        assert_eq!(sel_a.kept_count, 83);
+        assert_eq!(sel_a.supported_count, 83);
+
+        // (b) 84 HSQC + 84 offset TROSY, 3D in TROSY frame -> TROSY wins
+        let mut p_trosy_frame = Vec::new();
+        for i in 0..84usize {
+            let h = 6.5 + (i as f64) * 0.04;
+            let n = 105.0 + (i % 20) as f64 * 1.4;
+            p_trosy_frame.push(mk_root("HSQC", h, n));
+            p_trosy_frame.push(mk_root("TROSY", h + 0.08, n - 0.8));
+            p_trosy_frame.push(mk_hnca(h + 0.08, n - 0.8, 54.0));
+        }
+        let sel_b = select_canonical_root_peaks(&p_trosy_frame, &tol);
+        assert_eq!(sel_b.winner_label.as_deref(), Some("TROSY"));
+        assert_eq!(sel_b.kept_count, 84);
+        assert_eq!(sel_b.supported_count, 84);
+
+        // (c) Clean HSQC (80) vs noisy 15N-HSQC (90) with same 80 3D-supported roots -> clean HSQC wins
+        let mut p_clean_vs_noisy = Vec::new();
+        for i in 0..80usize {
+            let h = 6.5 + (i as f64) * 0.04;
+            let n = 105.0 + (i % 20) as f64 * 1.4;
+            p_clean_vs_noisy.push(mk_root("HSQC", h, n));
+            p_clean_vs_noisy.push(mk_root("15N-HSQC", h, n));
+            p_clean_vs_noisy.push(mk_hnca(h, n, 54.0));
+        }
+        for i in 0..10usize {
+            p_clean_vs_noisy.push(mk_root("15N-HSQC", 9.8 + (i as f64) * 0.05, 132.0));
+        }
+        let sel_c = select_canonical_root_peaks(&p_clean_vs_noisy, &tol);
+        assert_eq!(sel_c.winner_label.as_deref(), Some("HSQC"));
+        assert_eq!(sel_c.kept_count, 80);
+
+        // (d) Clean same-tier tiebreak: 80 supported in both -> fewer total peaks wins
+        let mut p_same_tier_noise = Vec::new();
+        for i in 0..80usize {
+            let h = 6.5 + (i as f64) * 0.04;
+            let n = 105.0 + (i % 20) as f64 * 1.4;
+            p_same_tier_noise.push(mk_root("15N-HSQC", h, n));
+            p_same_tier_noise.push(mk_root("N15-HSQC", h, n));
+            p_same_tier_noise.push(mk_hnca(h, n, 54.0));
+        }
+        for i in 0..10usize {
+            p_same_tier_noise.push(mk_root("15N-HSQC", 9.8 + (i as f64) * 0.05, 132.0));
+        }
+        let sel_d = select_canonical_root_peaks(&p_same_tier_noise, &tol);
+        assert_eq!(sel_d.winner_label.as_deref(), Some("N15-HSQC"));
+        assert_eq!(sel_d.kept_count, 80);
+
+        // (e) No-3D fallback: 83 HSQC vs 84 TROSY (neither is a fragment) -> HSQC wins
+        let mut p_no3d_tie = Vec::new();
+        for i in 0..84usize {
+            let h = 6.5 + (i as f64) * 0.04;
+            let n = 105.0 + (i % 20) as f64 * 1.4;
+            if i < 83 {
+                p_no3d_tie.push(mk_root("HSQC", h, n));
+            }
+            p_no3d_tie.push(mk_root("TROSY", h, n));
+        }
+        let sel_e = select_canonical_root_peaks(&p_no3d_tie, &tol);
+        assert_eq!(sel_e.winner_label.as_deref(), Some("HSQC"));
+        assert_eq!(sel_e.kept_count, 83);
+
+        // (f) 3D peaks present, 0 match any root -> fallback + explicit 0-support warning
+        let p_zero_sup = vec![
+            mk_root("HSQC", 8.0, 120.0),
+            mk_root("TROSY", 8.1, 121.0),
+            mk_hnca(9.9, 135.0, 54.0),
+        ];
+        let sel_f = select_canonical_root_peaks(&p_zero_sup, &tol);
+        assert_eq!(sel_f.winner_label.as_deref(), Some("HSQC"));
+        assert_eq!(sel_f.supported_count, 0);
+        assert!(
+            sel_f.warnings.iter().any(|w| w.contains("None of the")),
+            "expected 0-support warning, got: {:?}",
+            sel_f.warnings
+        );
     }
 }

@@ -769,6 +769,7 @@ fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
             output_digest: format!("out_{i}"),
             summary: format!("sum_{i}"),
             payload_json: Some("s".repeat(32)),
+            warnings: Vec::new(),
         });
     }
     mixed.insert(nmr_core::workflow_dag::CachedArtifact {
@@ -780,6 +781,7 @@ fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
         output_digest: "out_huge".to_string(),
         summary: "huge".to_string(),
         payload_json: Some("H".repeat(20_000)),
+        warnings: Vec::new(),
     });
     fs::write(
         &mixed_cache_path,

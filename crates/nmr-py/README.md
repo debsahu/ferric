@@ -120,10 +120,16 @@ peaks = ferric_nmr.pick_peaks_2d(
 
 When multiple HSQC/TROSY root labels appear in a single `assign_backbone` call (for example
 `HSQC` alongside `15N-HSQC` or `TROSY`), `ferric_nmr` keeps **only one** winning root list
-using the shared core rule: **highest peak count** first, breaking ties by priority order:
+using the shared core **3D-support-first** rule:
 
-`HSQC` > `15N-HSQC` / `N15-HSQC` > `TROSY` / `15N-TROSY` / `N15-TROSY` / `HSQC-TROSY`
+- When non-root (3D) peaks are present, selects the list with the **most 3D-supported roots**
+  within tolerance, breaking ties by priority order
+  (`HSQC` > `15N-HSQC` / `N15-HSQC` > `TROSY` / `15N-TROSY` / `N15-TROSY` / `HSQC-TROSY`),
+  then fewer total (unsupported) peaks, then exact `HSQC`, then alphabetical order.
+- When no 3D peaks are present (or zero roots match), ignores tiny fragments (`< 25%` of the
+  largest list) and breaks ties by priority order, then highest count, then exact `HSQC`,
+  then alphabetical order.
 
-(then exact `HSQC`, then alphabetical order). Any dropped duplicate/secondary root list emits a
-`UserWarning` and is included in `result["warnings"]`. The winning label is returned under
+Any dropped duplicate/secondary root list (or 0-support mismatch) emits a `UserWarning` and is
+included in `result["warnings"]`. The winning label is returned under
 `result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).

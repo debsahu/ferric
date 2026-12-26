@@ -395,7 +395,7 @@ fn normalize_and_validate_experiment(raw: &str) -> PyResult<String> {
 pub(crate) fn select_single_hsqc_root_list(
     all_peaks: Vec<Peak>,
 ) -> PyResult<(Vec<Peak>, String, Vec<String>)> {
-    let sel = spinsystems::select_canonical_root_peaks(&all_peaks);
+    let sel = spinsystems::select_canonical_root_peaks(&all_peaks, &Tolerances::default());
     let Some(winner) = sel.winner_label else {
         return Err(PyValueError::new_err("an HSQC peak list is required"));
     };
@@ -888,15 +888,16 @@ fn pick_peaks_2d(
 
 /// Run automated protein backbone resonance assignment from a sequence and picked peaks.
 ///
-/// When multiple HSQC root labels are supplied (e.g. ``HSQC`` alongside ``15N-HSQC`` or
-/// ``TROSY``), only a single winning root list is retained using priority
-/// When multiple HSQC/TROSY root labels appear, selects the single root list with the
-/// highest peak count (breaking ties by
-/// ``HSQC > 15N-HSQC/N15-HSQC > TROSY/15N-TROSY/N15-TROSY/HSQC-TROSY``, then exact
-/// ``HSQC``, then alphabetical order), emits a ``UserWarning`` when any duplicate/secondary
-/// root list is dropped, and reports the messages in ``result["warnings"]``.
-/// tie-break within a priority tier). The chosen root label is reported under
-/// ``"root_experiment_used"``.
+/// When multiple HSQC/TROSY root labels appear, selects a single canonical root list
+/// using 3D-support-first matching: when non-root (3D) peaks exist, prefers the list with
+/// the most 3D-supported roots within tolerance, breaking ties by priority tier
+/// (``HSQC > 15N-HSQC/N15-HSQC > TROSY/15N-TROSY/N15-TROSY/HSQC-TROSY``), then fewer total
+/// (unsupported) peaks, then exact ``HSQC``, then alphabetical order. When no 3D peaks exist
+/// (or zero roots match), ignores tiny fragments (``< 25%`` of largest list) and breaks ties
+/// by priority tier, then highest count, then exact ``HSQC``, then alphabetical order. Emits
+/// a ``UserWarning`` when any duplicate/secondary root list is dropped (or when 0 kept roots
+/// match any 3D peak), and reports the messages in ``result["warnings"]``. The chosen root
+/// label is reported under ``"root_experiment_used"``.
 ///
 /// Args:
 ///     sequence: Protein sequence (FASTA, 1-letter, 3-letter, or numbered ``.seq`` text).

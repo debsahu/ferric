@@ -476,6 +476,50 @@ def test_validation_and_pathlike_support(tmp_path: Path):
             assert len(res_w["warnings"]) >= 1
             assert any("20 peaks" in w and "3 peaks" in w for w in res_w["warnings"])
 
+    # R3 H1: 3D-support-first root selection in Python assign_backbone
+    # (a) 20 HSQC + 21 offset TROSY (+0.08 H / -0.8 N), 3D in HSQC frame -> HSQC wins
+    seq21 = "MQIFVKTLTGKTITLEVEPSA"
+    p_hsqc_frame = []
+    for i in range(21):
+        h = 6.5 + i * 0.08
+        n = 108.0 + (i % 10) * 1.8
+        if i < 20:
+            p_hsqc_frame.append({"exp": "HSQC", "h": h, "n": n, "height": 100.0})
+            p_hsqc_frame.append({"exp": "HNCA", "h": h, "n": n, "c": 54.0 + (i % 5), "height": 80.0})
+        p_hsqc_frame.append({"exp": "TROSY", "h": h + 0.08, "n": n - 0.8, "height": 100.0})
+    with pytest.warns(UserWarning, match="3D-supported"):
+        res_hf = ferric_nmr.assign_backbone(seq21, p_hsqc_frame, solver="evo-graph", seeds=1)
+    assert res_hf["root_experiment_used"] == "HSQC"
+    assert len(res_hf["assignments"]) == 20
+
+    # (b) 21 HSQC + 21 offset TROSY, 3D in TROSY frame -> TROSY wins
+    p_trosy_frame = []
+    for i in range(21):
+        h = 6.5 + i * 0.08
+        n = 108.0 + (i % 10) * 1.8
+        p_trosy_frame.append({"exp": "HSQC", "h": h, "n": n, "height": 100.0})
+        p_trosy_frame.append({"exp": "TROSY", "h": h + 0.08, "n": n - 0.8, "height": 100.0})
+        p_trosy_frame.append({"exp": "HNCA", "h": h + 0.08, "n": n - 0.8, "c": 54.0 + (i % 5), "height": 80.0})
+    with pytest.warns(UserWarning, match="3D-supported"):
+        res_tf = ferric_nmr.assign_backbone(seq21, p_trosy_frame, solver="evo-graph", seeds=1)
+    assert res_tf["root_experiment_used"] == "TROSY"
+    assert len(res_tf["assignments"]) == 21
+
+    # (c) Clean HSQC (20) vs noisy 15N-HSQC (25) with same 20 supported roots -> clean HSQC wins
+    p_clean = []
+    for i in range(20):
+        h = 6.5 + i * 0.08
+        n = 108.0 + (i % 10) * 1.8
+        p_clean.append({"exp": "HSQC", "h": h, "n": n, "height": 100.0})
+        p_clean.append({"exp": "15N-HSQC", "h": h, "n": n, "height": 100.0})
+        p_clean.append({"exp": "HNCA", "h": h, "n": n, "c": 54.0 + (i % 5), "height": 80.0})
+    for i in range(5):
+        p_clean.append({"exp": "15N-HSQC", "h": 9.8 + i * 0.05, "n": 132.0, "height": 100.0})
+    with pytest.warns(UserWarning, match="3D-supported"):
+        res_cl = ferric_nmr.assign_backbone(seq21, p_clean, solver="evo-graph", seeds=1)
+    assert res_cl["root_experiment_used"] == "HSQC"
+    assert len(res_cl["assignments"]) == 20
+
     # M3: both standard and evo-graph reject HNCA-only inputs missing HSQC roots
     for slv in ("evo-graph", "standard"):
         with pytest.raises(ValueError):

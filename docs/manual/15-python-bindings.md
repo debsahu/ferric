@@ -48,7 +48,7 @@ All heavy compute and I/O calls release the Python GIL so notebooks and multi-th
 | `read_nef(path_or_text)` | Parses a NEF v1.1 document from file or raw text into a structured dict. |
 
 > [!NOTE] Single Winning HSQC Root List
-> When multiple HSQC/TROSY root labels appear in a single `assign_backbone` call (`HSQC`, `15N-HSQC`, `TROSY`), only one winning root list is kept using the shared core rule: **highest peak count** first, breaking ties by priority order (`HSQC` > `15N-HSQC`/`N15-HSQC` > `TROSY`/`15N-TROSY`/`N15-TROSY`/`HSQC-TROSY`), then exact `HSQC`, then alphabetical order. Any dropped list emits a `UserWarning` and is listed in `result["warnings"]`. The winning label is reported in `result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).
+> When multiple HSQC/TROSY root labels appear in a single `assign_backbone` call (`HSQC`, `15N-HSQC`, `TROSY`), only one winning root list is kept using the shared core **3D-support-first** rule: when 3D peaks exist, picks the list with the most 3D-supported roots within tolerance, breaking ties by priority (`HSQC` > `15N-HSQC`/`N15-HSQC` > `TROSY`/`15N-TROSY`/`N15-TROSY`/`HSQC-TROSY`), then fewer total peaks, then exact `HSQC`, then alphabetical order. With no 3D peaks (or 0 matches), ignores fragments `< 25%` of the largest list and breaks ties by priority, then highest count, then exact `HSQC`, then alphabetical order. Any dropped list or 0-support mismatch emits a `UserWarning` and is listed in `result["warnings"]`. The winning label is reported in `result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).
 
 ---
 

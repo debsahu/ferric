@@ -4379,6 +4379,15 @@ pub fn solve_bayes_sa_with_peaks(
 /// (`systems.len() == hsqc_count`). Legacy unheighted peak lists pass through with only physical
 /// spectral-band checks.
 pub fn condition_peaks_preserving_hsqc_roots(peaks: &[Peak], tol: &Tolerances) -> Vec<Peak> {
+    let normalized_opt = if peaks
+        .iter()
+        .any(|p| p.exp != "HSQC" && crate::spinsystems::root_hsqc_priority(&p.exp).is_some())
+    {
+        Some(crate::spinsystems::select_canonical_root_peaks(peaks, tol).peaks)
+    } else {
+        None
+    };
+    let peaks = normalized_opt.as_deref().unwrap_or(peaks);
     let any_3d_heights = peaks.iter().any(|p| p.exp != "HSQC" && p.height.is_some());
     let hsqc_roots: Vec<(f64, f64)> = peaks
         .iter()

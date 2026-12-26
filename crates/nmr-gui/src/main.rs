@@ -141,7 +141,7 @@ use nmr_core::spectrum::{
     read_bruker_pdata_2d, read_bruker_pdata_3d, read_bruker_pdata_title, read_nmrpipe_2d,
     read_nmrpipe_3d, read_ucsf_2d, read_ucsf_3d, resolve_bruker_pdata_dir,
 };
-use nmr_core::spinsystems::{build_spin_systems, SpinSystem, Tolerances};
+use nmr_core::spinsystems::{SpinSystem, Tolerances};
 use nmr_core::stereospec::{
     assign_stereospecific_dataset, StereospecConfig, StereospecDatasetInput,
 };
@@ -5541,7 +5541,11 @@ impl NmrWorkbenchApp {
     }
 
     fn rebuild_systems_and_matrices(&mut self) {
-        if !self.peaks.iter().any(|p| p.exp == "HSQC") {
+        if !self
+            .peaks
+            .iter()
+            .any(|p| nmr_core::spinsystems::root_hsqc_priority(&p.exp).is_some())
+        {
             let had_systems = !self.systems.is_empty();
             self.systems.clear();
             self.selected_ss = None;
@@ -5571,8 +5575,16 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        match build_spin_systems(&self.peaks, &Tolerances::default(), 3, false) {
-            Ok(sys) => {
+        match nmr_core::spinsystems::build_spin_systems_with_options(
+            &self.peaks,
+            &Tolerances::default(),
+            3,
+            false,
+            nmr_core::spinsystems::SpinSystemBuildOptions::default(),
+        ) {
+            Ok(rep) => {
+                let sys = rep.systems;
+                let root_warnings = rep.warnings;
                 // Optimal maximum-cardinality minimum-cost bipartite matching (Hungarian /
                 // Kuhn-Munkres) over gated pairs (|dH| <= 0.03 ppm, |dN| <= 0.30 ppm) with
                 // exact-tie ambiguity refusal so peak deletions and uniform shifts never
@@ -5675,6 +5687,9 @@ impl NmrWorkbenchApp {
                     self.sync_session_assignments_from_solver();
                 }
                 self.relax_peaks_sync_key = (usize::MAX, usize::MAX, 0);
+                if let Some(w) = root_warnings.first() {
+                    self.status_msg = format!("Warning: {w}");
+                }
             }
             Err(e) => {
                 self.status_msg = format!("Spin system build error: {e}");
@@ -7390,7 +7405,9 @@ impl NmrWorkbenchApp {
         if self.session.state.locked_residues.is_empty() {
             return Vec::new();
         }
-        let hsqc_roots: Vec<(f64, f64)> = self
+        let sel =
+            nmr_core::spinsystems::select_canonical_root_peaks(&self.peaks, &Tolerances::default());
+        let hsqc_roots: Vec<(f64, f64)> = sel
             .peaks
             .iter()
             .filter(|p| p.exp == "HSQC")
@@ -9355,9 +9372,18 @@ impl NmrWorkbenchApp {
 
         let (res, para_rep, eff_priors, tag) = match self.solver_kind {
             GuiSolverKind::Standard | GuiSolverKind::BayesSa => {
-                if let Ok(sys) = build_spin_systems(&self.peaks, &Tolerances::default(), 3, false) {
-                    if !sys.is_empty() {
-                        self.systems = sys;
+                if let Ok(rep) = nmr_core::spinsystems::build_spin_systems_with_options(
+                    &self.peaks,
+                    &Tolerances::default(),
+                    3,
+                    false,
+                    nmr_core::spinsystems::SpinSystemBuildOptions::default(),
+                ) {
+                    if !rep.systems.is_empty() {
+                        self.systems = rep.systems;
+                    }
+                    if let Some(w) = rep.warnings.first() {
+                        self.status_msg = format!("Warning: {w}");
                     }
                 }
                 let (r, rep) = assign_paramagnetic_backbone(
@@ -9556,7 +9582,17 @@ impl NmrWorkbenchApp {
             }
             GuiSolverKind::Standard => {
                 // Rebuild unfiltered spin systems when switching back from Evo-Graph filtered systems
-                if let Ok(sys) = build_spin_systems(&self.peaks, &Tolerances::default(), 3, false) {
+                if let Ok(rep) = nmr_core::spinsystems::build_spin_systems_with_options(
+                    &self.peaks,
+                    &Tolerances::default(),
+                    3,
+                    false,
+                    nmr_core::spinsystems::SpinSystemBuildOptions::default(),
+                ) {
+                    let sys = rep.systems;
+                    if let Some(w) = rep.warnings.first() {
+                        self.status_msg = format!("Warning: {w}");
+                    }
                     if sys.len() != self.systems.len() {
                         let mut remapped_locks: BTreeMap<usize, usize> = BTreeMap::new();
                         for &(lh, ln, lres) in &locked_coords {
@@ -19320,7 +19356,7 @@ impl NmrWorkbenchApp {
             .peaks
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.exp == "HSQC")
+            .filter(|(_, p)| nmr_core::spinsystems::root_hsqc_priority(&p.exp).is_some())
             .min_by(|(_, a), (_, b)| {
                 let da = ((a.h - ss.h) / 0.03).powi(2) + ((a.n - ss.n) / 0.3).powi(2);
                 let db = ((b.h - ss.h) / 0.03).powi(2) + ((b.n - ss.n) / 0.3).powi(2);
@@ -35028,6 +35064,103 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             list_path.display().to_string()
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_r3_h2_gui_locks_survive_mixed_hsqc_trosy_and_m4_trosy_only() {
+        // Build 20-residue sequence with 14 HSQC + 20 TROSY (same positions, first 6 missing from HSQC)
+        // and 3D peaks on all 20 positions so TROSY wins by 3D-support-first selection (H2).
+        let seq: Vec<String> = vec![
+            "MET", "GLN", "ILE", "PHE", "VAL", "LYS", "THR", "LEU", "THR", "GLY", "LYS", "THR",
+            "ILE", "THR", "LEU", "GLU", "VAL", "GLU", "ALA", "SER",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        let mut peaks: Vec<nmr_core::peaks::Peak> = Vec::new();
+        for i in 0..20usize {
+            let h = 7.40 + (i as f64) * 0.08;
+            let n = 112.0 + (i as f64) * 0.9;
+            if i >= 6 {
+                let mut ph = nmr_core::peaks::Peak::hsqc(h, n).with_intensity(100.0, None);
+                ph.exp = "HSQC".to_string();
+                peaks.push(ph);
+            }
+            let mut pt = nmr_core::peaks::Peak::hsqc(h, n).with_intensity(100.0, None);
+            pt.exp = "TROSY".to_string();
+            peaks.push(pt);
+            peaks.push(
+                nmr_core::peaks::Peak::triple("HNCA", h, n, 53.0 + (i % 5) as f64, 1)
+                    .with_intensity(80.0, None),
+            );
+        }
+
+        // H2: Verify raw_hsqc_locks_for_peaks indexes over the shared canonical winning list (TROSY),
+        // matching Evo-Graph and Bayes-SA rather than the shorter HSQC subset.
+        let mut app = super::NmrWorkbenchApp {
+            sequence: seq.clone(),
+            seq_ids: (1..=seq.len() as i32).collect(),
+            peaks: peaks.clone(),
+            ..Default::default()
+        };
+        app.rebuild_systems_and_matrices();
+        assert_eq!(app.systems.len(), 20, "TROSY (20 3D-supported) must win");
+        assert!(
+            app.status_msg.contains("Warning:") && app.status_msg.contains("TROSY"),
+            "L2: mixed root warning must surface in status_msg, got: {:?}",
+            app.status_msg
+        );
+
+        let locked_indices = [0usize, 3, 7, 12, 18];
+        for &si in &locked_indices {
+            app.session.state.locked_residues.insert(si, si);
+        }
+        let expected_coords: Vec<(usize, f64, f64)> = locked_indices
+            .iter()
+            .map(|&si| (si, app.systems[si].h, app.systems[si].n))
+            .collect();
+        let raw_locks = app.raw_hsqc_locks_for_peaks();
+        assert_eq!(raw_locks.len(), 5, "all 5 locks must resolve");
+
+        let sel = nmr_core::spinsystems::select_canonical_root_peaks(
+            &app.peaks,
+            &nmr_core::spinsystems::Tolerances::default(),
+        );
+        let winning_roots: Vec<(f64, f64)> = sel
+            .peaks
+            .iter()
+            .filter(|p| p.exp == "HSQC")
+            .map(|p| (p.h, p.n))
+            .collect();
+        for (res_idx, eh, en) in expected_coords {
+            let &(raw_i, r) = raw_locks
+                .iter()
+                .find(|&&(_, r)| r == res_idx)
+                .expect("lock for residue present");
+            let (wh, wn) = winning_roots[raw_i];
+            assert!(
+                (wh - eh).abs() < 1e-4 && (wn - en).abs() < 1e-3,
+                "H2: lock for residue {res_idx} mapped to ({wh:.3},{wn:.2}), expected ({eh:.3},{en:.2})"
+            );
+            assert_eq!(r, res_idx);
+        }
+
+        // M4: TROSY-only peak list survives rebuild_systems_and_matrices (not cleared to 0).
+        let trosy_only: Vec<nmr_core::peaks::Peak> =
+            peaks.into_iter().filter(|p| p.exp != "HSQC").collect();
+        let mut app_trosy = super::NmrWorkbenchApp {
+            sequence: seq,
+            seq_ids: (1..=20).collect(),
+            peaks: trosy_only,
+            ..Default::default()
+        };
+        app_trosy.rebuild_systems_and_matrices();
+        assert_eq!(
+            app_trosy.systems.len(),
+            20,
+            "M4: TROSY-only peak list must preserve all 20 spin systems on rebuild"
+        );
+        let _ = app_trosy.selected_ss;
     }
 
     #[test]
