@@ -246,9 +246,10 @@ use nmr_gui::{
         RAIL_WIDTH_PX,
     },
     web_models::{
-        detect_hetero_nuclei_in_symbols, has_visible_web_model_notice,
+        detect_hetero_nuclei_in_symbols, has_visible_web_model_notice, is_web_model_failure_status,
         render_web_model_corner_notice_with_context, render_web_model_status_bar_inline,
-        short_failure_summary, WebModelKey, WebModelManager, WebModelNoticeContext,
+        required_inline_notice_width, short_failure_summary, WebModelKey, WebModelManager,
+        WebModelNoticeContext,
     },
     workbench_mode::{
         draw_mode_switcher_with_rect, draw_sub_view_selector, DynamicsView, SmallMoleculeView,
@@ -5884,6 +5885,42 @@ impl NmrWorkbenchApp {
         total >= 5 && matched * 10 >= total * 9
     }
 
+    fn peaks_match_exact_list(actual: &[Peak], expected: &[Peak], tol_ppm: f64) -> bool {
+        if actual.len() != expected.len() || actual.is_empty() {
+            return false;
+        }
+        let mut a: Vec<&Peak> = actual.iter().collect();
+        let mut b: Vec<&Peak> = expected.iter().collect();
+        let cmp = |x: &&Peak, y: &&Peak| {
+            x.exp
+                .cmp(&y.exp)
+                .then(x.sign.cmp(&y.sign))
+                .then(x.c.is_some().cmp(&y.c.is_some()))
+                .then(x.h.total_cmp(&y.h))
+                .then(x.n.total_cmp(&y.n))
+                .then(x.c.unwrap_or(0.0).total_cmp(&y.c.unwrap_or(0.0)))
+        };
+        a.sort_by(cmp);
+        b.sort_by(cmp);
+        a.iter().zip(b.iter()).all(|(x, y)| {
+            if x.exp != y.exp || x.sign != y.sign || x.c.is_some() != y.c.is_some() {
+                return false;
+            }
+            if !x.h.is_finite()
+                || !x.n.is_finite()
+                || (x.h - y.h).abs() > tol_ppm
+                || (x.n - y.n).abs() > tol_ppm
+            {
+                return false;
+            }
+            match (x.c, y.c) {
+                (Some(cx), Some(cy)) => cx.is_finite() && (cx - cy).abs() <= tol_ppm,
+                (None, None) => true,
+                _ => false,
+            }
+        })
+    }
+
     fn maybe_detect_legacy_starter_provenance(
         &mut self,
         project_id: &str,
@@ -5918,24 +5955,35 @@ impl NmrWorkbenchApp {
             }
         }
 
-        // M1: legacy v0.23.0 untouched GB1 saved without reference_shifts/reference_origin.
-        // Require starter project_id so user GB1 projects saved without reference shifts are never
-        // overwritten with embedded BMRB 7280 shifts.
-        if project_id == "protein-gb1-idp-hn"
+        // H1 + M2: legacy v0.23.0 untouched GB1 saved without reference_shifts/reference_origin
+        // (covers both `.ferric` starter saves with `project_id == "protein-gb1-idp-hn"` and `.nef`
+        // saves which carry no project_id and pass `""`). Require an EXACT match against the
+        // deterministic regenerated GB1 starter peak list at rounding tolerance (1e-4 ppm) so a
+        // user GB1 study saved over the starter in v0.23.0 (even with the same project_id and
+        // shifts within 0.02 H / 0.2 N / 0.3 C) is NEVER overwritten with BMRB 7280 shifts.
+        if (project_id == "protein-gb1-idp-hn" || project_id.is_empty())
             && self.session.state.reference_shifts.is_empty()
             && saved_reference_origin.is_none()
             && eff_shifts_origin.as_deref() != Some("demo")
             && eff_peaks_origin.as_deref() == Some("simulated")
         {
             if let Ok(gb1_ref) = read_star_str(GB1_BMR7280_STR, None) {
-                if self.sequence == gb1_ref.sequence
-                    && self.seq_ids == gb1_ref.seq_ids
-                    && Self::peaks_match_reference_hsqc(&self.peaks, &gb1_ref, 0.05, 0.50)
-                {
-                    self.reference = Some(gb1_ref);
-                    self.reference_origin = DataOrigin::User;
-                    self.session.state.reference_origin = None;
-                    restored_legacy_gb1_ref = true;
+                if self.sequence == gb1_ref.sequence && self.seq_ids == gb1_ref.seq_ids {
+                    let (starter_peaks, _) = simulate(
+                        &gb1_ref,
+                        &SimConfig {
+                            p_missing_peak: 0.06,
+                            spurious_rate: 0.04,
+                            seed: 0,
+                            ..SimConfig::default()
+                        },
+                    );
+                    if Self::peaks_match_exact_list(&self.peaks, &starter_peaks, 1e-4) {
+                        self.reference = Some(gb1_ref);
+                        self.reference_origin = DataOrigin::User;
+                        self.session.state.reference_origin = None;
+                        restored_legacy_gb1_ref = true;
+                    }
                 }
             }
         }
@@ -20660,6 +20708,9 @@ impl NmrWorkbenchApp {
     }
 
     fn poll_web_models(&mut self, ctx: &egui::Context) {
+        if self.web_models.take_dismissed_flag() && is_web_model_failure_status(&self.status_msg) {
+            self.status_msg.clear();
+        }
         // S2: Consume badge retry & load requests in the common update path on EVERY page.
         if std::mem::take(&mut self.stack1d_panel.pending_model_retry_request) {
             self.web_models
@@ -20762,7 +20813,42 @@ impl NmrWorkbenchApp {
         ctx.request_repaint();
     }
 
+    fn try_apply_validated_view_bounds_ppm(&mut self, bounds: [f64; 4]) -> bool {
+        if !bounds.iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        let hl = bounds[0] as f32;
+        let hr = bounds[1] as f32;
+        let nt = bounds[2] as f32;
+        let nb = bounds[3] as f32;
+        if ![hl, hr, nt, nb].iter().all(|v| v.is_finite()) {
+            return false;
+        }
+        // Standard 2D NMR axis order: F2 (1H) descending (left > right), F1 (15N/13C) ascending
+        // (top < bottom), both with strictly positive non-degenerate span.
+        if hl <= hr || (hl - hr) <= 1e-4 || nt >= nb || (nb - nt) <= 1e-4 {
+            return false;
+        }
+        let limits = self.view_limits_for_active_2d();
+        let (x_lo, x_hi) = (hr, hl);
+        let (y_lo, y_hi) = (nt, nb);
+        let x_overlaps = x_hi > limits.x_min_ppm && x_lo < limits.x_max_ppm;
+        let y_overlaps = y_hi > limits.y_min_ppm && y_lo < limits.y_max_ppm;
+        if !x_overlaps || !y_overlaps {
+            return false;
+        }
+        let clamped = clamp_view_ppm_2d([hl, hr, nt, nb], limits);
+        self.view_h_left = clamped[0];
+        self.view_h_right = clamped[1];
+        self.view_n_top = clamped[2];
+        self.view_n_bottom = clamped[3];
+        true
+    }
+
     fn web_model_notice_context(&self) -> WebModelNoticeContext {
+        if !self.web_models.has_any_dismissed_hetero() {
+            return WebModelNoticeContext::default();
+        }
         let is_small_molecule_view =
             self.workbench_mode == WorkbenchMode::SmallMolecule || self.is_1d_studio_active();
         let mut active_hetero_nuclei = Vec::new();
@@ -20806,7 +20892,7 @@ impl NmrWorkbenchApp {
     }
 
     fn draw_web_model_loading_overlay_anchored(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         bottom_nav_rect: Option<egui::Rect>,
     ) {
@@ -20817,6 +20903,9 @@ impl NmrWorkbenchApp {
             bottom_nav_rect,
             Some(&notice_ctx),
         );
+        if self.web_models.take_dismissed_flag() && is_web_model_failure_status(&self.status_msg) {
+            self.status_msg.clear();
+        }
     }
 
     fn dispatch_workbench_action(&mut self, ctx: &egui::Context, action: WorkbenchAction) {
@@ -23021,6 +23110,9 @@ impl NmrWorkbenchApp {
 
     fn draw_bottom_status_bar(&mut self, ui: &mut egui::Ui, now_ms: u64) {
         self.web_model_notice_rendered_inline = false;
+        if self.web_models.take_dismissed_flag() && is_web_model_failure_status(&self.status_msg) {
+            self.status_msg.clear();
+        }
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 6.0;
             self.chord_dispatcher.draw_status_bar_indicator(ui, now_ms);
@@ -23239,26 +23331,52 @@ impl NmrWorkbenchApp {
             );
 
             // Reserve space on the right for the shortcuts hint (and desktop-only MCP status pill)
-            // so status_msg NEVER collides (`UI-B5`, `#1326`)
+            // so status_msg NEVER collides (`UI-B5`, `#1326`). When a web-model notice is active,
+            // hide the shortcut hint and reserve only for the compact right-side pills so Retry /
+            // Dismiss never overlap `"Cmd/Ctrl+K Palette"` at 900–1100 px.
+            let notice_ctx = self.web_model_notice_context();
+            let notice_visible = has_visible_web_model_notice(&self.web_models, &notice_ctx);
+            let needed_notice_w = required_inline_notice_width(&self.web_models, &notice_ctx);
             #[cfg(not(target_arch = "wasm32"))]
-            let right_reserve = 380.0_f32;
+            let base_right_reserve = if notice_visible {
+                if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+                    260.0_f32
+                } else {
+                    148.0_f32
+                }
+            } else {
+                380.0_f32
+            };
             #[cfg(target_arch = "wasm32")]
-            let right_reserve = if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+            let base_right_reserve = if notice_visible {
+                if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+                    112.0_f32
+                } else {
+                    0.0_f32
+                }
+            } else if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
                 336.0_f32
             } else {
                 228.0_f32
             };
-            let notice_ctx = self.web_model_notice_context();
-            let notice_visible = has_visible_web_model_notice(&self.web_models, &notice_ctx);
-            let avail_before_status = (ui.available_width() - right_reserve).max(0.0);
-            if notice_visible && avail_before_status >= 150.0 {
+            let avail_for_notice = (ui.available_width() - base_right_reserve).max(0.0);
+            if notice_visible && avail_for_notice >= needed_notice_w {
                 ui.separator();
                 if render_web_model_status_bar_inline(ui, &self.web_models, &notice_ctx) {
                     self.web_model_notice_rendered_inline = true;
                 }
+                if self.web_models.take_dismissed_flag()
+                    && is_web_model_failure_status(&self.status_msg)
+                {
+                    self.status_msg.clear();
+                }
             }
+            let hide_shortcut_hint = self.web_model_notice_rendered_inline;
+            let right_reserve = base_right_reserve;
+            let suppress_dup_status =
+                self.web_model_notice_rendered_inline && is_web_model_failure_status(&self.status_msg);
             let status_max_w = (ui.available_width() - right_reserve).max(0.0);
-            if status_max_w >= 80.0 && !self.status_msg.is_empty() {
+            if status_max_w >= 80.0 && !self.status_msg.is_empty() && !suppress_dup_status {
                 ui.separator();
                 ui.add_sized(
                     [status_max_w - 14.0, 18.0],
@@ -23272,12 +23390,14 @@ impl NmrWorkbenchApp {
             }
 
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(
-                    egui::RichText::new("Cmd/Ctrl+K Palette | ? Shortcuts")
-                        .size(11.0)
-                        .monospace()
-                        .weak(),
-                );
+                if !hide_shortcut_hint {
+                    ui.label(
+                        egui::RichText::new("Cmd/Ctrl+K Palette | ? Shortcuts")
+                            .size(11.0)
+                            .monospace()
+                            .weak(),
+                    );
+                }
                 if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
                     ui.separator();
                     let dark_mode = ui.visuals().dark_mode;
@@ -23979,11 +24099,8 @@ impl NmrWorkbenchApp {
                 {
                     self.sync_app_from_session();
                 }
-                if let Some([hl, hr, nt, nb]) = saved_view_bounds {
-                    self.view_h_left = hl as f32;
-                    self.view_h_right = hr as f32;
-                    self.view_n_top = nt as f32;
-                    self.view_n_bottom = nb as f32;
+                if let Some(bounds) = saved_view_bounds {
+                    let _ = self.try_apply_validated_view_bounds_ppm(bounds);
                 }
             } else if summary.restored_small_molecule {
                 self.clear_stale_protein_and_2d_state();
@@ -42028,17 +42145,59 @@ save_\n";
             "S4: user peaks remain User"
         );
 
-        // === 5. M2: Share link with 1D spectra + protein data ===
+        // === 5. M2 + L5: Share link with 1D spectra + protein data ===
         let mut app_sh = super::NmrWorkbenchApp::default();
         app_sh.load_text_in_memory(
             "experiment\tH\tN\tC\tsign\nHSQC\t8.110\t120.500\t.\t1\n",
             "u.tsv",
         );
         app_sh.load_text_in_memory(star_only, "u.str");
-        // Ensure 1D trace is present too (default web state)
+        // Visiting Small Molecule tab once without edits (demo trace / 3-zone flag only)
+        // must NOT trigger a false "small-molecule work was omitted" warning.
         app_sh.stack1d_panel.small_mol_3zone_mode = true;
+        let demo_ax = nmr_core::spectrum::AxisPpm::from_bounds("1H", 16, 10.0, 0.0, 600.0);
+        let demo_spec = nmr_core::nmr1d::Spectrum1D::new(
+            "Demo 1H".to_string(),
+            nmr_core::nmr1d::Experiment1DKind::Proton1D,
+            demo_ax,
+            vec![0.1; 16],
+            None,
+        );
+        app_sh.stack1d_panel.traces.push(
+            nmr_gui::stack1d_panel::Trace1d::from_spectrum1d("octet_live_1h", 0.0, demo_spec)
+                .with_demo(true),
+        );
         app_sh.sync_session_state_from_workbench();
-        // Assign view -> keeps protein data
+        let out_assign_demo_only = create_share_link_from_workbench_with_view(
+            "https://ferric.nmr/",
+            &app_sh.session.state,
+            &app_sh.stack1d_panel,
+            &app_sh.octet_app,
+            "Share Assign Demo Tab",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!out_assign_demo_only.protein_data_omitted);
+        assert!(
+            !out_assign_demo_only.small_molecule_data_omitted,
+            "L5: untouched demo trace / visiting Small Molecule tab must not warn"
+        );
+        assert!(out_assign_demo_only.warning.is_none());
+
+        // Add real user 1D trace -> Assign view keeps protein data and warns small-mol omitted.
+        let user_ax = nmr_core::spectrum::AxisPpm::from_bounds("1H", 16, 10.0, 0.0, 600.0);
+        let user_spec = nmr_core::nmr1d::Spectrum1D::new(
+            "User 1H".to_string(),
+            nmr_core::nmr1d::Experiment1DKind::Proton1D,
+            user_ax,
+            vec![0.5; 16],
+            None,
+        );
+        app_sh.stack1d_panel.traces.push(
+            nmr_gui::stack1d_panel::Trace1d::from_spectrum1d("user_1h", 0.0, user_spec)
+                .with_demo(false),
+        );
         let out_assign = create_share_link_from_workbench_with_view(
             "https://ferric.nmr/",
             &app_sh.session.state,
@@ -42052,7 +42211,7 @@ save_\n";
         assert!(!out_assign.protein_data_omitted);
         assert!(
             out_assign.small_molecule_data_omitted,
-            "F4: Assign-view share link with 1D/small-mol work must flag small_molecule_data_omitted"
+            "F4: Assign-view share link with user 1D work must flag small_molecule_data_omitted"
         );
         assert!(
             out_assign
@@ -42143,57 +42302,84 @@ save_\n";
     }
 
     #[test]
-    fn test_legacy_gb1_guard_requires_starter_project_id() {
+    fn test_legacy_gb1_guard_exact_content_ferric_and_nef() {
         use nmr_core::project::{
             load_project_bytes, save_project_bytes, FerricProject, ProjectKind,
         };
         use nmr_core::session::WorkbenchSessionState;
 
+        let fx_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+
+        // (a) Genuine v0.23.0 untouched GB1 .ferric restores all 216 BMRB 7280 shifts.
+        let gb1_fx = load_project_bytes(
+            &std::fs::read(fx_dir.join("v0230_gb1_untouched.ferric")).expect("gb1 fixture"),
+        )
+        .unwrap();
+        let mut app_fx = super::NmrWorkbenchApp::default();
+        app_fx
+            .apply_loaded_ferric_project(&gb1_fx, None, false)
+            .unwrap();
+        assert_eq!(app_fx.reference.as_ref().map(|r| r.shifts.len()), Some(216));
+        assert_eq!(app_fx.reference_origin, super::DataOrigin::User);
+
+        // (b) M2: Genuine v0.23.0 untouched GB1 .nef restores all 216 BMRB 7280 shifts.
+        let gb1_nef = std::fs::read_to_string(fx_dir.join("v0230_gb1_untouched.nef"))
+            .expect("gb1 nef fixture");
+        let mut app_nef = super::NmrWorkbenchApp::default();
+        app_nef.load_text_in_memory(&gb1_nef, "v0230_gb1_untouched.nef");
+        assert_eq!(
+            app_nef.reference.as_ref().map(|r| r.shifts.len()),
+            Some(216),
+            "M2: legacy v0.23.0 untouched GB1 .nef must restore all 216 shifts"
+        );
+        assert_eq!(app_nef.reference_origin, super::DataOrigin::User);
+
+        // (c) H1: Genuine v0.23.0 user GB1 mutant loaded OVER starter (keeps project_id ==
+        // "protein-gb1-idp-hn", peaks shifted +0.02 H / +0.2 N / +0.3 C) must leave reference == None.
+        let user_over_starter = load_project_bytes(
+            &std::fs::read(fx_dir.join("v0230_gb1_user_over_starter.ferric"))
+                .expect("user over starter fixture"),
+        )
+        .unwrap();
+        assert_eq!(user_over_starter.project_id, "protein-gb1-idp-hn");
+        let mut app_h1 = super::NmrWorkbenchApp::default();
+        app_h1
+            .apply_loaded_ferric_project(&user_over_starter, None, false)
+            .unwrap();
+        assert!(
+            app_h1.reference.is_none(),
+            "H1: user GB1 study saved over starter in v0.23.0 must NOT receive BMRB 7280 shifts"
+        );
+
+        // (d) User project with a non-starter project_id and exact starter peaks must NOT overwrite.
         let gb1 = nmr_core::nmrstar::read_star_str(super::GB1_BMR7280_STR, None).unwrap();
         let (peaks, _truth) = super::simulate(
             &gb1,
             &super::SimConfig {
                 p_missing_peak: 0.06,
                 spurious_rate: 0.04,
-                seed: 42,
+                seed: 0,
                 ..super::SimConfig::default()
             },
         );
-        let make_proj = |id: &str| {
-            let mut st = WorkbenchSessionState::new("GB1 Project", gb1.sequence.clone());
-            st.seq_ids = gb1.seq_ids.clone();
-            st.peaks = peaks.clone();
-            st.peaks_origin = Some("simulated".to_string());
-            st.shifts_origin = None;
-            st.reference_origin = None;
-            st.reference_shifts.clear();
-            let mut p = FerricProject::new(id, "GB1 Project", st);
-            p.kind = ProjectKind::Project;
-            p.sync_manifest();
-            load_project_bytes(&save_project_bytes(&p).unwrap()).unwrap()
-        };
-
-        // (a) Genuine starter project_id restores all 216 measured BMRB 7280 shifts.
-        let starter_proj = make_proj("protein-gb1-idp-hn");
-        let mut app_starter = super::NmrWorkbenchApp::default();
-        app_starter
-            .apply_loaded_ferric_project(&starter_proj, None, false)
-            .unwrap();
-        assert_eq!(
-            app_starter.reference.as_ref().map(|r| r.shifts.len()),
-            Some(216)
-        );
-        assert_eq!(app_starter.reference_origin, super::DataOrigin::User);
-
-        // (b) User project with same GB1 sequence & simulated peaks must NOT be overwritten.
-        let user_proj = make_proj("my-custom-gb1-titration");
+        let mut st = WorkbenchSessionState::new("GB1 Project", gb1.sequence.clone());
+        st.seq_ids = gb1.seq_ids.clone();
+        st.peaks = peaks;
+        st.peaks_origin = Some("simulated".to_string());
+        st.shifts_origin = None;
+        st.reference_origin = None;
+        st.reference_shifts.clear();
+        let mut p = FerricProject::new("my-custom-gb1-titration", "GB1 Project", st);
+        p.kind = ProjectKind::Project;
+        p.sync_manifest();
+        let user_proj = load_project_bytes(&save_project_bytes(&p).unwrap()).unwrap();
         let mut app_user = super::NmrWorkbenchApp::default();
         app_user
             .apply_loaded_ferric_project(&user_proj, None, false)
             .unwrap();
         assert!(
             app_user.reference.is_none(),
-            "user GB1 project without reference shifts must not get BMRB 7280 shifts injected"
+            "user GB1 project without starter id must not get BMRB 7280 shifts injected"
         );
     }
 
@@ -42425,5 +42611,159 @@ save_\n";
             assert_eq!(cls_c, base_c, "{label}: Closed central_h shifted");
             assert_eq!(cls_s, base_s, "{label}: Closed status_h shifted");
         }
+    }
+
+    #[test]
+    fn test_reopen_ferric_view_bounds_validation_and_clamp() {
+        let mut app = super::NmrWorkbenchApp::default();
+        app.load_text_in_memory(
+            "experiment\tH\tN\tC\tsign\nHSQC\t8.110\t120.500\t.\t1\nHSQC\t8.450\t118.200\t.\t1\n",
+            "bounds.tsv",
+        );
+        let default_bounds = (
+            app.view_h_left,
+            app.view_h_right,
+            app.view_n_top,
+            app.view_n_bottom,
+        );
+
+        // Non-overlapping 1H-13C / CON bounds must be rejected so drawn 1H-15N stays visible.
+        assert!(!app.try_apply_validated_view_bounds_ppm([6.0, -0.5, 5.0, 75.0]));
+        assert!(!app.try_apply_validated_view_bounds_ppm([182.0, 168.0, 100.0, 140.0]));
+        // Damaged bounds: huge, NaN, zero-width, reversed X, reversed Y.
+        assert!(!app.try_apply_validated_view_bounds_ppm([1e300, -1e300, 100.0, 130.0]));
+        assert!(!app.try_apply_validated_view_bounds_ppm([f64::NAN, 7.0, 110.0, 125.0]));
+        assert!(!app.try_apply_validated_view_bounds_ppm([8.0, 8.0, 110.0, 125.0]));
+        assert!(!app.try_apply_validated_view_bounds_ppm([7.0, 9.0, 110.0, 125.0]));
+        assert!(!app.try_apply_validated_view_bounds_ppm([9.0, 7.0, 125.0, 110.0]));
+        assert_eq!(
+            (
+                app.view_h_left,
+                app.view_h_right,
+                app.view_n_top,
+                app.view_n_bottom
+            ),
+            default_bounds
+        );
+
+        // Valid overlapping zoom is applied & clamped cleanly.
+        assert!(app.try_apply_validated_view_bounds_ppm([9.12, 7.48, 112.35, 126.75]));
+        assert!((app.view_h_left - 9.12).abs() < 1e-4);
+        assert!((app.view_h_right - 7.48).abs() < 1e-4);
+        assert!((app.view_n_top - 112.35).abs() < 1e-4);
+        assert!((app.view_n_bottom - 126.75).abs() < 1e-4);
+    }
+
+    #[test]
+    fn test_status_bar_web_model_notice_non_overlap_and_dedup() {
+        use eframe::egui;
+        use nmr_gui::web_models::{WebModelKey, WebModelLoadState};
+
+        fn find_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+            fn walk(s: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+                match s {
+                    egui::Shape::Text(ts) if ts.galley.text().contains(needle) => {
+                        Some(ts.galley.rect.translate(ts.pos.to_vec2()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        let ctx = egui::Context::default();
+        for width in [1100.0_f32, 900.0_f32] {
+            let mut app = super::NmrWorkbenchApp {
+                workbench_mode: super::WorkbenchMode::SmallMolecule,
+                ..Default::default()
+            };
+            let fail_msg =
+                super::short_failure_summary(WebModelKey::SmallMoleculeSuite, "HTTP 404");
+            app.status_msg = fail_msg.clone();
+            app.web_models.inject_test_state_for_layout(
+                WebModelKey::SmallMoleculeSuite,
+                WebModelLoadState::Failed(fail_msg.clone()),
+            );
+            let vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 700.0));
+            let mut out = egui::FullOutput::default();
+            for _ in 0..2 {
+                out = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::Panel::bottom("test_sb").show(ui, |ui| {
+                            app.draw_bottom_status_bar(ui, 0);
+                        });
+                    },
+                );
+                out.textures_delta.clear();
+            }
+            assert!(
+                app.web_model_notice_rendered_inline,
+                "width={width}: failure notice must render inline (no floating overlap)"
+            );
+            // L1: shortcut hint is hidden while notice is inline so Dismiss never collides.
+            assert!(
+                find_rect(&out.shapes, "Cmd/Ctrl+K Palette").is_none(),
+                "width={width}: shortcut hint must hide while inline web-model notice is shown"
+            );
+            assert!(find_rect(&out.shapes, "Dismiss").is_some());
+            // L3: failure message must appear exactly once (not duplicated in status_msg).
+            let mut count = 0usize;
+            fn count_needle(s: &egui::Shape, needle: &str, c: &mut usize) {
+                match s {
+                    egui::Shape::Text(ts) if ts.galley.text().contains(needle) => *c += 1,
+                    egui::Shape::Vec(v) => v.iter().for_each(|x| count_needle(x, needle, c)),
+                    _ => {}
+                }
+            }
+            for cs in &out.shapes {
+                count_needle(&cs.shape, &fail_msg, &mut count);
+            }
+            assert_eq!(
+                count, 1,
+                "width={width}: failure text must not be duplicated"
+            );
+
+            // L3: Dismiss clears stale failure message from status_msg.
+            app.web_models
+                .dismiss_failure(WebModelKey::SmallMoleculeSuite);
+            for _ in 0..2 {
+                let mut out2 = ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(vp),
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::Panel::bottom("test_sb").show(ui, |ui| {
+                            app.draw_bottom_status_bar(ui, 0);
+                        });
+                    },
+                );
+                out2.textures_delta.clear();
+            }
+            assert!(
+                app.status_msg.is_empty(),
+                "L3: Dismiss must clear stale failure text from status_msg, got: {:?}",
+                app.status_msg
+            );
+        }
+    }
+
+    #[test]
+    fn test_web_model_notice_context_fast_path_skips_smiles_parse() {
+        let mut app = super::NmrWorkbenchApp {
+            workbench_mode: super::WorkbenchMode::SmallMolecule,
+            ..Default::default()
+        };
+        // Huge 5,000-character SMILES must NOT be parsed when no dismissed hetero notice exists.
+        app.elucidation_panel.hetero_smiles = "C".repeat(5000);
+        assert!(!app.web_models.has_any_dismissed_hetero());
+        let nctx = app.web_model_notice_context();
+        assert!(!nctx.is_small_molecule_view);
+        assert!(nctx.active_hetero_nuclei.is_empty());
     }
 }

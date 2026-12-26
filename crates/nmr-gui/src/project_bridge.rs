@@ -2413,12 +2413,18 @@ pub fn create_share_link_from_workbench_with_view(
         || !session.peaks.is_empty()
         || !session.assignments.is_empty()
         || !session.reference_shifts.is_empty();
-    let has_small_mol_work = !stack1d.traces.is_empty()
+    let has_user_1d_traces = stack1d.traces.iter().any(|t| !t.is_demo);
+    let has_user_1d_annotations = stack1d.traces.is_empty()
+        && (!stack1d.picked_peaks.is_empty() || !stack1d.roi_regions.is_empty());
+    let has_small_mol_work = has_user_1d_traces || has_user_1d_annotations;
+    let has_any_small_mol_for_share = has_small_mol_work
+        || !stack1d.traces.is_empty()
         || !stack1d.picked_peaks.is_empty()
         || !stack1d.roi_regions.is_empty()
         || stack1d.small_mol_3zone_mode;
-    let keep_protein = has_protein_data && (prefer_protein || !has_small_mol_work);
-    let is_small_mol_share = !keep_protein && (has_small_mol_work || !octet.scene.is_empty());
+    let keep_protein = has_protein_data && (prefer_protein || !has_any_small_mol_for_share);
+    let is_small_mol_share =
+        !keep_protein && (has_any_small_mol_for_share || !octet.scene.is_empty());
     let protein_data_omitted = has_protein_data && is_small_mol_share;
     let small_molecule_data_omitted = keep_protein && has_small_mol_work;
     let share_session = if is_small_mol_share {
@@ -2435,7 +2441,7 @@ pub fn create_share_link_from_workbench_with_view(
     project.kind = ProjectKind::StartingPoint;
     project.storage_mode = StorageMode::Compact;
 
-    if keep_protein && has_small_mol_work {
+    if keep_protein && has_any_small_mol_for_share {
         // When sharing from Assign view with protein data + 1D traces, omit heavy small-mol
         // payloads so the protein session fits within the URL fragment budget.
         let empty_stack = Stack1dState::default();

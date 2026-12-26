@@ -329,6 +329,7 @@ pub struct WebModelNoticeContext {
 pub struct WebModelManager {
     states: Arc<Mutex<BTreeMap<WebModelKey, WebModelLoadState>>>,
     hidden_dismissed_chips: Arc<Mutex<BTreeSet<WebModelKey>>>,
+    dismissed_recently: Arc<AtomicBool>,
     completions: Arc<Mutex<Vec<WebModelCompletionEvent>>>,
     active_attempts: Arc<Mutex<BTreeMap<WebModelKey, AttemptHandle>>>,
     #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
@@ -470,6 +471,25 @@ impl WebModelManager {
         }
     }
 
+    /// Fast-path check: returns `true` only if at least one non-closed dismissed heteronucleus
+    /// notice exists. Allows hosts to skip SMILES parsing on every frame when false.
+    pub fn has_any_dismissed_hetero(&self) -> bool {
+        let Ok(map) = self.states.lock() else {
+            return false;
+        };
+        let hidden = self.hidden_dismissed_chips.lock().ok();
+        map.iter().any(|(&key, st)| {
+            !matches!(key, WebModelKey::SmallMoleculeSuite)
+                && matches!(st, WebModelLoadState::Dismissed)
+                && !hidden.as_ref().is_some_and(|h| h.contains(&key))
+        })
+    }
+
+    /// Returns `true` and resets the flag if a failure notice was dismissed since the last check.
+    pub fn take_dismissed_flag(&self) -> bool {
+        self.dismissed_recently.swap(false, Ordering::Relaxed)
+    }
+
     /// Dismiss a failed/cancelled notice permanently for this session until the user explicitly
     /// clicks Retry or the `"Rule-based (approx.)"` badge.
     pub fn dismiss_failure(&self, key: WebModelKey) {
@@ -479,6 +499,7 @@ impl WebModelManager {
                 if let Ok(mut hidden) = self.hidden_dismissed_chips.lock() {
                     hidden.remove(&key);
                 }
+                self.dismissed_recently.store(true, Ordering::Relaxed);
             }
         }
     }
@@ -767,6 +788,43 @@ pub fn has_visible_web_model_notice(
     mgr.active_download().is_some()
         || !mgr.failed_models().is_empty()
         || !mgr.visible_dismissed_hetero_models(notice_ctx).is_empty()
+}
+
+/// Minimum inline horizontal width (in logical pixels) needed to render the current web-model
+/// notice inside the fixed-height Desktop/Tablet status bar without clipping or overlapping.
+pub fn required_inline_notice_width(
+    mgr: &WebModelManager,
+    notice_ctx: &WebModelNoticeContext,
+) -> f32 {
+    if mgr.active_download().is_some() || !mgr.failed_models().is_empty() {
+        360.0
+    } else {
+        let n = mgr.visible_dismissed_hetero_models(notice_ctx).len();
+        if n == 0 {
+            0.0
+        } else {
+            200.0 * (n.min(2) as f32)
+        }
+    }
+}
+
+/// Returns `true` if `msg` matches a generated web-model download failure/cancellation summary.
+pub fn is_web_model_failure_status(msg: &str) -> bool {
+    let trimmed = msg.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    const ALL_KEYS: [WebModelKey; 5] = [
+        WebModelKey::SmallMoleculeSuite,
+        WebModelKey::HeteroF19,
+        WebModelKey::HeteroP31,
+        WebModelKey::HeteroB11,
+        WebModelKey::HeteroSi29,
+    ];
+    ALL_KEYS.iter().any(|&k| {
+        trimmed == short_failure_summary(k, "failed")
+            || trimmed == short_failure_summary(k, "cancelled")
+    })
 }
 
 /// Render a compact single-line model notice inline inside the fixed-height Desktop/Tablet bottom
