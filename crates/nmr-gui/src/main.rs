@@ -204,9 +204,8 @@ use nmr_gui::{
     p22_tools_panel::{P22ToolTab, P22ToolsPanel},
     project_bridge::{
         apply_project_to_workbench, capture_project_from_workbench_with_retained,
-        collect_non_snapshot_assets, create_share_link_from_workbench,
-        hydrate_builtin_starting_point, is_dosy_project, project_from_share_fragment,
-        WorkbenchCaptureOptions,
+        collect_non_snapshot_assets, hydrate_builtin_starting_point, is_dosy_project,
+        project_from_share_fragment, WorkbenchCaptureOptions,
     },
     project_hub_modal::{
         validate_remote_url_pair, CrashRecoveryModal, ProjectHubModalState, ProjectHubTab,
@@ -5675,6 +5674,7 @@ impl NmrWorkbenchApp {
     }
 
     fn regenerate_synthetic_spectra(&mut self) {
+        const DRAWN_HSQC_LABEL: &str = "15N-HSQC (drawn from peak list)";
         let rcfg = SpectrumRenderConfig {
             nx_h: 512,
             ny_n: 256,
@@ -5683,14 +5683,18 @@ impl NmrWorkbenchApp {
             ..SpectrumRenderConfig::default()
         };
         let hsqc = render_hsqc_2d(&self.peaks, &rcfg);
-        let spec_origin = self.peaks_origin;
+        let spec_origin = if self.peaks_origin == DataOrigin::Demo {
+            DataOrigin::Demo
+        } else {
+            DataOrigin::Simulated
+        };
         self.hsqc_arc = Arc::new(hsqc.data.clone());
         self.hsqc_gen = self.hsqc_gen.wrapping_add(1);
         self.workbook
-            .set_single_2d_page("15N-HSQC", hsqc.clone(), true);
+            .set_single_2d_page(DRAWN_HSQC_LABEL, hsqc.clone(), true);
         if let Some(pg) = self.workbook.pages_2d.get_mut(0) {
             pg.spec_origin = spec_origin;
-            pg.peaks_origin = spec_origin;
+            pg.peaks_origin = self.peaks_origin;
         }
         self.hsqc_origin = spec_origin;
         self.cubes_3d_origin = spec_origin;
@@ -5704,38 +5708,262 @@ impl NmrWorkbenchApp {
         }
         self.extra_3d_count = 0;
         self.overlay_layers.clear();
-        self.primary_2d_label = "15N-HSQC".to_string();
+        self.primary_2d_label = DRAWN_HSQC_LABEL.to_string();
         self.primary_2d_visible = true;
         self.primary_ppm_nudge = [0.0, 0.0];
         self.reset_view_to_spec();
     }
 
-    fn seed_session_assignments_from_reference_if_empty(&mut self) {
-        if !self.session.state.assignments.is_empty() {
-            return;
-        }
-        let Some(ref r) = self.reference else {
-            return;
-        };
-        if r.shifts.is_empty() {
-            return;
-        }
-        let mut map: BTreeMap<usize, ResidueAssignmentState> = BTreeMap::new();
-        for (&(res_idx, ref atom), &val) in &r.shifts {
-            if res_idx < self.sequence.len() {
-                let entry = map
-                    .entry(res_idx)
-                    .or_insert_with(|| ResidueAssignmentState {
-                        spin_system: None,
-                        shifts: BTreeMap::new(),
-                        confidence: 1.0,
-                    });
-                entry.shifts.insert(atom.clone(), val);
+    fn sync_session_reference_and_systems(&mut self) {
+        self.session.state.spin_system_coords = self
+            .systems
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, [s.h, s.n]))
+            .collect();
+        let mut ref_map: BTreeMap<usize, BTreeMap<String, f64>> = BTreeMap::new();
+        if let Some(ref r) = self.reference {
+            for (&(res_idx, ref atom), &val) in &r.shifts {
+                if res_idx < self.sequence.len() {
+                    ref_map
+                        .entry(res_idx)
+                        .or_default()
+                        .insert(atom.clone(), val);
+                }
             }
         }
-        if !map.is_empty() {
-            self.session.state.assignments = map;
+        self.session.state.reference_shifts = ref_map;
+        self.session.state.reference_origin = if self.reference.is_some() {
+            Self::data_origin_to_opt(self.reference_origin)
+        } else {
+            None
+        };
+    }
+
+    fn restore_reference_from_session(&mut self) {
+        if self.session.state.reference_shifts.is_empty() {
+            self.reference = None;
+            return;
         }
+        let mut r = Reference::new(self.sequence.clone(), self.seq_ids.clone());
+        for (&res_idx, atoms) in &self.session.state.reference_shifts {
+            if res_idx < self.sequence.len() {
+                for (atom, &val) in atoms {
+                    r.shifts.insert((res_idx, atom.clone()), val);
+                }
+            }
+        }
+        if r.shifts.is_empty() {
+            self.reference = None;
+            return;
+        }
+        self.reference = Some(r);
+        self.reference_origin =
+            Self::data_origin_from_opt(self.session.state.reference_origin.as_deref());
+    }
+
+    fn peaks_match_reference_hsqc(
+        peaks: &[Peak],
+        ref_data: &Reference,
+        h_tol: f64,
+        n_tol: f64,
+    ) -> bool {
+        let hsqc: Vec<&Peak> = peaks
+            .iter()
+            .filter(|p| p.exp.to_ascii_uppercase().contains("HSQC"))
+            .collect();
+        if hsqc.is_empty() {
+            return false;
+        }
+        let mut ref_pairs: Vec<(f64, f64)> = Vec::new();
+        for k in 0..ref_data.sequence.len() {
+            let h = ref_data
+                .shifts
+                .get(&(k, "H".to_string()))
+                .or_else(|| ref_data.shifts.get(&(k, "HN".to_string())));
+            let n = ref_data.shifts.get(&(k, "N".to_string()));
+            if let (Some(&hv), Some(&nv)) = (h, n) {
+                ref_pairs.push((hv, nv));
+            }
+        }
+        if ref_pairs.is_empty() {
+            return false;
+        }
+        let matched_hsqc = hsqc
+            .iter()
+            .filter(|p| {
+                ref_pairs
+                    .iter()
+                    .any(|&(hv, nv)| (p.h - hv).abs() <= h_tol && (p.n - nv).abs() <= n_tol)
+            })
+            .count();
+        // Also measure reference-pair coverage because `simulate()` adds spurious HSQC peaks
+        // that dilute `matched_hsqc / hsqc.len()` (~80%) while preserving ~94% of reference pairs.
+        let matched_ref = ref_pairs
+            .iter()
+            .filter(|&&(hv, nv)| {
+                hsqc.iter()
+                    .any(|p| (p.h - hv).abs() <= h_tol && (p.n - nv).abs() <= n_tol)
+            })
+            .count();
+        matched_hsqc * 100 >= hsqc.len() * 90 || matched_ref * 100 >= ref_pairs.len() * 85
+    }
+
+    fn assignments_match_reference_shifts(
+        assignments: &BTreeMap<usize, ResidueAssignmentState>,
+        ref_data: &Reference,
+        h_tol: f64,
+        n_tol: f64,
+    ) -> bool {
+        let mut total = 0usize;
+        let mut matched = 0usize;
+        for (&res_idx, st) in assignments {
+            let h = st.shifts.get("H").or_else(|| st.shifts.get("HN"));
+            let n = st.shifts.get("N");
+            if let (Some(&hv), Some(&nv)) = (h, n) {
+                total += 1;
+                let rh = ref_data
+                    .shifts
+                    .get(&(res_idx, "H".to_string()))
+                    .or_else(|| ref_data.shifts.get(&(res_idx, "HN".to_string())));
+                let rn = ref_data.shifts.get(&(res_idx, "N".to_string()));
+                if let (Some(&rhv), Some(&rnv)) = (rh, rn) {
+                    if (hv - rhv).abs() <= h_tol && (nv - rnv).abs() <= n_tol {
+                        matched += 1;
+                    }
+                }
+            }
+        }
+        total >= 5 && matched * 10 >= total * 9
+    }
+
+    fn maybe_detect_legacy_starter_provenance(
+        &mut self,
+        saved_shifts_origin: Option<&str>,
+        saved_reference_origin: Option<&str>,
+        saved_peaks_origin: Option<&str>,
+    ) -> (Option<String>, Option<String>, bool) {
+        let mut eff_shifts_origin = saved_shifts_origin.map(str::to_string);
+        let mut eff_peaks_origin = saved_peaks_origin.map(str::to_string);
+        let mut restored_legacy_gb1_ref = false;
+
+        // S3: legacy v0.23.0 untouched ubiquitin saved without shifts_origin/reference_origin
+        if saved_shifts_origin.is_none() && saved_reference_origin.is_none() {
+            let ubq = build_synthetic_ubiquitin();
+            if self.sequence == ubq.sequence
+                && self.seq_ids == ubq.seq_ids
+                && (Self::peaks_match_reference_hsqc(&self.peaks, &ubq, 0.02, 0.20)
+                    || (self.peaks.is_empty()
+                        && Self::assignments_match_reference_shifts(
+                            &self.session.state.assignments,
+                            &ubq,
+                            0.02,
+                            0.20,
+                        )))
+            {
+                eff_shifts_origin = Some("demo".to_string());
+                eff_peaks_origin = Some("demo".to_string());
+                self.session.state.shifts_origin = Some("demo".to_string());
+                self.session.state.peaks_origin = Some("demo".to_string());
+                self.session.state.reference_origin = Some("demo".to_string());
+            }
+        }
+
+        // M1: legacy v0.23.0 untouched GB1 saved without reference_shifts/reference_origin
+        if self.session.state.reference_shifts.is_empty()
+            && saved_reference_origin.is_none()
+            && eff_shifts_origin.as_deref() != Some("demo")
+            && eff_peaks_origin.as_deref() == Some("simulated")
+        {
+            if let Ok(gb1_ref) = read_star_str(GB1_BMR7280_STR, None) {
+                if self.sequence == gb1_ref.sequence
+                    && self.seq_ids == gb1_ref.seq_ids
+                    && Self::peaks_match_reference_hsqc(&self.peaks, &gb1_ref, 0.05, 0.50)
+                {
+                    self.reference = Some(gb1_ref);
+                    self.reference_origin = DataOrigin::User;
+                    self.session.state.reference_origin = None;
+                    restored_legacy_gb1_ref = true;
+                }
+            }
+        }
+
+        (eff_shifts_origin, eff_peaks_origin, restored_legacy_gb1_ref)
+    }
+
+    fn remap_session_systems_by_coords(&mut self) {
+        let mut saved_coords = self.session.state.spin_system_coords.clone();
+        if saved_coords.is_empty() {
+            for st in self.session.state.assignments.values() {
+                if let Some(old_ss) = st.spin_system {
+                    if let (Some(&h), Some(&n)) = (
+                        st.shifts.get("H").or_else(|| st.shifts.get("HN")),
+                        st.shifts.get("N"),
+                    ) {
+                        saved_coords.entry(old_ss).or_insert([h, n]);
+                    }
+                }
+            }
+        }
+
+        let mut old_ss_ids: Vec<usize> = Vec::with_capacity(saved_coords.len());
+        let mut old_sys: Vec<SpinSystem> = Vec::with_capacity(saved_coords.len());
+        for (&old_ss, &[h, n]) in &saved_coords {
+            old_ss_ids.push(old_ss);
+            old_sys.push(SpinSystem {
+                h,
+                n,
+                cands: BTreeMap::new(),
+                root_height: None,
+                rel_root_height: None,
+                rel_root_intensity: None,
+            });
+        }
+
+        let matches = Self::match_spin_systems_hungarian(&old_sys, &self.systems);
+        let mut old_to_new: BTreeMap<usize, usize> = BTreeMap::new();
+        for (i, new_opt) in matches.into_iter().enumerate() {
+            if let Some(new_ss) = new_opt {
+                old_to_new.insert(old_ss_ids[i], new_ss);
+            }
+        }
+
+        for st in self.session.state.assignments.values_mut() {
+            if let Some(old_ss) = st.spin_system {
+                st.spin_system = old_to_new.get(&old_ss).copied();
+            }
+        }
+
+        let mut new_locks: BTreeMap<usize, usize> = BTreeMap::new();
+        for (&old_ss, &res_idx) in &self.session.state.locked_residues {
+            if let Some(&new_ss) = old_to_new.get(&old_ss) {
+                if self
+                    .session
+                    .state
+                    .assignments
+                    .get(&res_idx)
+                    .is_some_and(|st| st.spin_system == Some(new_ss))
+                {
+                    new_locks.insert(new_ss, res_idx);
+                }
+            }
+        }
+        self.session.state.locked_residues = new_locks;
+
+        self.session.state.confirmed_links = self
+            .session
+            .state
+            .confirmed_links
+            .iter()
+            .filter_map(|&(a, b)| Some((*old_to_new.get(&a)?, *old_to_new.get(&b)?)))
+            .collect();
+
+        self.session.state.spin_system_coords = self
+            .systems
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i, [s.h, s.n]))
+            .collect();
     }
 
     fn sync_session_from_app_fresh(&mut self, protein_name: &str) {
@@ -5754,7 +5982,7 @@ impl NmrWorkbenchApp {
         hsqc_layer.ppm_nudge = self.primary_ppm_nudge;
         st.contour_layers = vec![hsqc_layer];
         self.session = WorkbenchSessionController::new(st);
-        self.seed_session_assignments_from_reference_if_empty();
+        self.sync_session_reference_and_systems();
     }
 
     fn sync_session_assignments_from_solver(&mut self) {
@@ -5807,7 +6035,7 @@ impl NmrWorkbenchApp {
                 .is_some_and(|st| st.spin_system == Some(ss))
         });
         self.session.state.assignments = new_assign;
-        self.seed_session_assignments_from_reference_if_empty();
+        self.sync_session_reference_and_systems();
         self.sync_mol3d_from_app();
     }
 
@@ -5907,7 +6135,7 @@ impl NmrWorkbenchApp {
         }
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&pred);
-        self.pred_ref = Some(pred);
+        self.pred_ref = (!pred.shifts.is_empty()).then_some(pred);
         self.pred_ref_origin = self.current_shift_origin();
         self.pred_conf = conf;
         self.refresh_propensity_report();
@@ -7333,7 +7561,7 @@ impl NmrWorkbenchApp {
         let spec_orig = if shift_orig == DataOrigin::Demo || peak_orig == DataOrigin::Demo {
             DataOrigin::Demo
         } else {
-            DataOrigin::User
+            DataOrigin::Simulated
         };
         self.hsqc_origin = spec_orig;
         self.cubes_3d_origin = spec_orig;
@@ -9910,42 +10138,49 @@ impl NmrWorkbenchApp {
                     .load_from_nef_str(trimmed, Some(source_label.to_string()))
                 {
                     Ok(summary) => {
-                        self.reference = None;
-                        self.reference_origin = DataOrigin::User;
-                        self.pred_ref = None;
-                        self.pred_ref_origin = DataOrigin::User;
-                        self.pred_conf.clear();
-                        self.pred_ambiguity_codes.clear();
-                        self.assign_res = None;
-                        self.truth = None;
-                        self.metrics = None;
-                        self.set_c13_picked(None, DataOrigin::User);
+                        let restored_session = self.session.state.clone();
+                        self.clear_stale_protein_and_2d_state();
+                        self.session = WorkbenchSessionController::new(restored_session);
+                        self.loaded_xeasy_prot = None;
+                        self.loaded_xeasy_peak_lists.clear();
                         let restored_peaks_origin =
                             Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
                         self.set_peaks(self.session.state.peaks.clone(), restored_peaks_origin);
                         self.sequence = self.session.state.sequence.clone();
                         self.seq_ids = self.session.state.seq_ids.clone();
-                        self.loaded_xeasy_prot = None;
-                        self.loaded_xeasy_peak_lists.clear();
                         let saved_shifts_origin = self.session.state.shifts_origin.clone();
                         let saved_peaks_origin = self.session.state.peaks_origin.clone();
+                        let saved_reference_origin = self.session.state.reference_origin.clone();
+                        let (eff_shifts_origin, eff_peaks_origin, restored_legacy_gb1_ref) = self
+                            .maybe_detect_legacy_starter_provenance(
+                                saved_shifts_origin.as_deref(),
+                                saved_reference_origin.as_deref(),
+                                saved_peaks_origin.as_deref(),
+                            );
                         if !self.peaks.is_empty() {
+                            let saved_locks = self.session.state.locked_residues.clone();
                             self.regenerate_synthetic_spectra();
+                            self.rebuild_systems_and_matrices();
+                            self.session.state.locked_residues = saved_locks;
+                            self.remap_session_systems_by_coords();
+                        }
+                        if !restored_legacy_gb1_ref {
+                            self.restore_reference_from_session();
                         }
                         self.apply_restored_session_origins(
-                            saved_shifts_origin.as_deref(),
-                            saved_peaks_origin.as_deref(),
+                            eff_shifts_origin.as_deref(),
+                            eff_peaks_origin.as_deref(),
                         );
-                        self.rebuild_systems_and_matrices();
-                        self.sync_app_from_session();
-                        if self.reference.is_none() {
-                            if let Some(ref pred) = self.pred_ref {
-                                if !pred.shifts.is_empty() {
-                                    self.reference = Some(pred.clone());
-                                    self.reference_origin = self.pred_ref_origin;
-                                }
-                            }
+                        if eff_shifts_origin.as_deref() == Some("demo") {
+                            self.reference_origin = DataOrigin::Demo;
+                        } else if !self.session.state.reference_shifts.is_empty() {
+                            self.reference_origin = Self::data_origin_from_opt(
+                                self.session.state.reference_origin.as_deref(),
+                            );
+                        } else if restored_legacy_gb1_ref {
+                            self.reference_origin = DataOrigin::User;
                         }
+                        self.sync_app_from_session();
                         self.sync_mcp_xeasy_guard();
                         self.workspace_mode = WorkspaceMode::ProteinNmr;
                         self.status_msg = summary;
@@ -19293,7 +19528,7 @@ impl NmrWorkbenchApp {
         hsqc_params.show_negative = self.show_negative;
         hsqc_params.ppm_nudge = self.primary_ppm_nudge;
         self.session.state.contour_layers = vec![hsqc_params];
-        self.seed_session_assignments_from_reference_if_empty();
+        self.sync_session_reference_and_systems();
     }
 
     fn save_session_nef_action(&mut self, ctx: &egui::Context) {
@@ -23290,7 +23525,9 @@ impl NmrWorkbenchApp {
             .as_ref()
             .filter(|v| !nmr_gui::project_bridge::SmallMolSnapshot::is_snapshot_value(v))
             .cloned();
-        let effective_title = if project.project_id == "protein-gb1-idp-hn" {
+        let effective_title = if project.project_id == "protein-gb1-idp-hn"
+            && project.kind == ProjectKind::StartingPoint
+        {
             "GB1 Backbone (56 aa)".to_string()
         } else {
             project.title.clone()
@@ -23449,20 +23686,28 @@ impl NmrWorkbenchApp {
             let has_protein_data = !is_small_mol_starter
                 && (!self.session.state.sequence.is_empty()
                     || !self.session.state.peaks.is_empty()
-                    || !self.session.state.assignments.is_empty());
+                    || !self.session.state.assignments.is_empty()
+                    || !self.session.state.reference_shifts.is_empty());
             if has_protein_data {
-                self.reference = None;
-                self.pred_ref = None;
+                let restored_session = self.session.state.clone();
+                self.clear_stale_protein_and_2d_state();
+                self.session = WorkbenchSessionController::new(restored_session);
                 self.loaded_xeasy_prot = None;
                 self.loaded_xeasy_peak_lists.clear();
                 self.sequence = self.session.state.sequence.clone();
                 self.seq_ids = self.session.state.seq_ids.clone();
-                self.set_c13_picked(None, DataOrigin::User);
                 let restored_peaks_origin =
                     Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
                 self.set_peaks(self.session.state.peaks.clone(), restored_peaks_origin);
                 let saved_shifts_origin = self.session.state.shifts_origin.clone();
                 let saved_peaks_origin = self.session.state.peaks_origin.clone();
+                let saved_reference_origin = self.session.state.reference_origin.clone();
+                let (eff_shifts_origin, eff_peaks_origin, restored_legacy_gb1_ref) = self
+                    .maybe_detect_legacy_starter_provenance(
+                        saved_shifts_origin.as_deref(),
+                        saved_reference_origin.as_deref(),
+                        saved_peaks_origin.as_deref(),
+                    );
                 if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
                     self.view_h_left = hl as f32;
                     self.view_h_right = hr as f32;
@@ -23477,25 +23722,32 @@ impl NmrWorkbenchApp {
                     self.primary_ppm_nudge = layer.ppm_nudge;
                 }
                 if !self.peaks.is_empty() {
+                    let saved_locks = self.session.state.locked_residues.clone();
                     self.regenerate_synthetic_spectra();
                     self.rebuild_systems_and_matrices();
+                    self.session.state.locked_residues = saved_locks;
+                    self.remap_session_systems_by_coords();
+                }
+                if !restored_legacy_gb1_ref {
+                    self.restore_reference_from_session();
                 }
                 self.apply_restored_session_origins(
-                    saved_shifts_origin.as_deref(),
-                    saved_peaks_origin.as_deref(),
+                    eff_shifts_origin.as_deref(),
+                    eff_peaks_origin.as_deref(),
                 );
+                if eff_shifts_origin.as_deref() == Some("demo") {
+                    self.reference_origin = DataOrigin::Demo;
+                } else if !self.session.state.reference_shifts.is_empty() {
+                    self.reference_origin =
+                        Self::data_origin_from_opt(self.session.state.reference_origin.as_deref());
+                } else if restored_legacy_gb1_ref {
+                    self.reference_origin = DataOrigin::User;
+                }
                 if !self.session.state.assignments.is_empty()
-                    || self.session.state.shifts_origin.is_some()
+                    || eff_shifts_origin.is_some()
+                    || !self.session.state.reference_shifts.is_empty()
                 {
                     self.sync_app_from_session();
-                    if self.reference.is_none() {
-                        if let Some(ref pred) = self.pred_ref {
-                            if !pred.shifts.is_empty() {
-                                self.reference = Some(pred.clone());
-                                self.reference_origin = self.pred_ref_origin;
-                            }
-                        }
-                    }
                 }
             } else if summary.restored_small_molecule {
                 self.clear_stale_protein_and_2d_state();
@@ -23625,7 +23877,10 @@ impl NmrWorkbenchApp {
                 summary.missing_or_linked_spectra.len()
             )
         };
-        let no_co_note = if project.project_id == "protein-gb1-idp-hn" && self.hnco_3d.is_none() {
+        let no_co_note = if project.project_id == "protein-gb1-idp-hn"
+            && project.kind == ProjectKind::StartingPoint
+            && self.hnco_3d.is_none()
+        {
             self.strip_tiler.co_empty_note = Some("No HNCO (0 C' in BMRB 7280)".to_string());
             " — BMRB 7280 has no backbone C' shifts (synthetic HNCO omitted)"
         } else {
@@ -23683,13 +23938,15 @@ impl NmrWorkbenchApp {
         self.sync_session_state_from_workbench();
         let base_url = self.share_link_modal.base_url.clone();
         let sanitize = self.share_link_modal.sanitize;
-        match create_share_link_from_workbench(
+        let prefer_protein = self.workbench_mode == WorkbenchMode::Assign;
+        match nmr_gui::project_bridge::create_share_link_from_workbench_with_view(
             &base_url,
             &self.session.state,
             &self.stack1d_panel,
             &self.octet_app,
             &self.active_project_title,
             sanitize,
+            prefer_protein,
         ) {
             Ok(out) => {
                 self.share_link_modal.open_with_fragment(
@@ -23947,8 +24204,16 @@ impl NmrWorkbenchApp {
                     } else {
                         ""
                     };
+                    let has_measured_2d_or_3d = (self.hsqc_spec.is_some()
+                        && self.hsqc_origin == DataOrigin::User)
+                        || (!self.cubes_3d.is_empty() && self.cubes_3d_origin == DataOrigin::User);
+                    let spec_2d_note = if has_measured_2d_or_3d {
+                        " — note: measured 2D/3D spectrum data is not stored in the .ferric file (peaks and assignments were saved)"
+                    } else {
+                        ""
+                    };
                     self.status_msg = format!(
-                        "Saved {} '{}' ({} bytes) to {}{warn_suffix}",
+                        "Saved {} '{}' ({} bytes) to {}{warn_suffix}{spec_2d_note}",
                         if is_template { "template" } else { "project" },
                         project.title,
                         bytes.len(),
@@ -23979,8 +24244,16 @@ impl NmrWorkbenchApp {
                         spectra_count: project.spectra.len(),
                         pinned: false,
                     });
+                    let has_measured_2d_or_3d = (self.hsqc_spec.is_some()
+                        && self.hsqc_origin == DataOrigin::User)
+                        || (!self.cubes_3d.is_empty() && self.cubes_3d_origin == DataOrigin::User);
+                    let spec_2d_note = if has_measured_2d_or_3d {
+                        " — note: measured 2D/3D spectrum data is not stored in the .ferric file (peaks and assignments were saved)"
+                    } else {
+                        ""
+                    };
                     self.status_msg = format!(
-                        "Downloaded '{}' ({} bytes)",
+                        "Downloaded '{}' ({} bytes){spec_2d_note}",
                         req.suggested_filename,
                         bytes.len()
                     );
@@ -24002,13 +24275,15 @@ impl NmrWorkbenchApp {
             }
             ProjectHubUiCommand::RefreshSharePreview { base_url, sanitize } => {
                 self.sync_session_state_from_workbench();
-                match create_share_link_from_workbench(
+                let prefer_protein = self.workbench_mode == WorkbenchMode::Assign;
+                match nmr_gui::project_bridge::create_share_link_from_workbench_with_view(
                     &base_url,
                     &self.session.state,
                     &self.stack1d_panel,
                     &self.octet_app,
                     &self.active_project_title,
                     sanitize,
+                    prefer_protein,
                 ) {
                     Ok(out) => {
                         self.share_link_modal.open_with_fragment(
@@ -24018,7 +24293,10 @@ impl NmrWorkbenchApp {
                             sanitize,
                         );
                         if let Some(warn) = out.warning {
-                            self.share_link_modal.status_message = Some(warn);
+                            self.share_link_modal.status_message = Some(warn.clone());
+                            if out.protein_data_omitted {
+                                self.status_msg = warn;
+                            }
                         }
                     }
                     Err(e) => {
@@ -24034,13 +24312,15 @@ impl NmrWorkbenchApp {
             }
             ProjectHubUiCommand::CopyShareLink { base_url, sanitize } => {
                 self.sync_session_state_from_workbench();
-                match create_share_link_from_workbench(
+                let prefer_protein = self.workbench_mode == WorkbenchMode::Assign;
+                match nmr_gui::project_bridge::create_share_link_from_workbench_with_view(
                     &base_url,
                     &self.session.state,
                     &self.stack1d_panel,
                     &self.octet_app,
                     &self.active_project_title,
                     sanitize,
+                    prefer_protein,
                 ) {
                     Ok(out) => {
                         ctx.copy_text(out.url.clone());
@@ -40790,14 +41070,7 @@ save_\n";
         let orig_seq2 = app2.sequence.clone();
         let orig_ids2 = app2.seq_ids.clone();
         let orig_asn2 = app2.session.state.assignments.clone();
-        let orig_ref2 = app2
-            .pred_ref
-            .as_ref()
-            .filter(|p| !p.shifts.is_empty())
-            .or(app2.reference.as_ref())
-            .unwrap()
-            .shifts
-            .clone();
+        let orig_ref2 = app2.reference.as_ref().unwrap().shifts.clone();
         let p2 = dir.join("r7_star_only.ferric");
         let (_, mut r2) = save_and_reopen(&mut app2, &p2, "STAR Only", "r7_star_only.ferric");
         assert_eq!(r2.workbench_mode, super::WorkbenchMode::Assign);
@@ -40830,14 +41103,7 @@ save_\n";
         app3.load_text_in_memory(user_star, "user.str");
         assert_eq!(app3.peaks.len(), 2);
         assert_eq!(app3.sequence.len(), 2);
-        let orig_ref3 = app3
-            .pred_ref
-            .as_ref()
-            .filter(|p| !p.shifts.is_empty())
-            .or(app3.reference.as_ref())
-            .unwrap()
-            .shifts
-            .clone();
+        let orig_ref3 = app3.reference.as_ref().unwrap().shifts.clone();
         let orig_asn3 = app3.session.state.assignments.clone();
         let p3 = dir.join("r7_both.ferric");
         let (_, mut r3) = save_and_reopen(&mut app3, &p3, "Both", "r7_both.ferric");
@@ -40867,14 +41133,7 @@ save_\n";
             ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
         );
         app4.load_text_in_memory(user_star, "user_over_ubq.str");
-        let orig_ref4 = app4
-            .pred_ref
-            .as_ref()
-            .filter(|p| !p.shifts.is_empty())
-            .or(app4.reference.as_ref())
-            .unwrap()
-            .shifts
-            .clone();
+        let orig_ref4 = app4.reference.as_ref().unwrap().shifts.clone();
         let p4 = dir.join("r7_user_over_ubq.ferric");
         let (_, mut r4) =
             save_and_reopen(&mut app4, &p4, "User Over Ubq", "r7_user_over_ubq.ferric");
@@ -40911,14 +41170,7 @@ save_\n";
         assert_eq!(app5.sequence.len(), 56);
         app5.load_text_in_memory(user_star, "user_over_gb1.str");
         app5.load_text_in_memory(user_peaks_tsv, "user_over_gb1.tsv");
-        let orig_ref5 = app5
-            .pred_ref
-            .as_ref()
-            .filter(|p| !p.shifts.is_empty())
-            .or(app5.reference.as_ref())
-            .unwrap()
-            .shifts
-            .clone();
+        let orig_ref5 = app5.reference.as_ref().unwrap().shifts.clone();
         let p5 = dir.join("r7_user_over_gb1.ferric");
         let (_, mut r5) =
             save_and_reopen(&mut app5, &p5, "User Over GB1", "r7_user_over_gb1.ferric");
@@ -41068,6 +41320,485 @@ save_\n";
         assert!(app_share.can_export_xeasy());
 
         clear_dir(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[ignore]
+    fn generate_v0230_untouched_starter_fixtures() {
+        use super::{simulate, SimConfig};
+        use nmr_core::project::{
+            save_project_bytes, FerricProject, ProjectKind, StorageMode,
+            DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+        };
+        use nmr_core::session::WorkbenchSessionState;
+
+        let out_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        std::fs::create_dir_all(&out_dir).unwrap();
+
+        let make_legacy_proj =
+            |id: &str, title: &str, ref_data: &nmr_core::nmrstar::Reference, seed: u64| {
+                let (peaks, _truth) = simulate(
+                    ref_data,
+                    &SimConfig {
+                        p_missing_peak: 0.06,
+                        spurious_rate: 0.04,
+                        seed,
+                        ..SimConfig::default()
+                    },
+                );
+                let mut st = WorkbenchSessionState::new(title, ref_data.sequence.clone());
+                st.seq_ids = ref_data.seq_ids.clone();
+                st.peaks = peaks;
+                st.peaks_origin = Some("simulated".to_string());
+                // Strictly v0.23.0 schema: NO shifts_origin, NO reference_origin,
+                // NO reference_shifts, NO spin_system_coords, kind = Project.
+                st.shifts_origin = None;
+                st.reference_origin = None;
+                st.reference_shifts.clear();
+                st.spin_system_coords.clear();
+                let mut proj = FerricProject::new(id, title, st);
+                proj.kind = ProjectKind::Project;
+                proj.storage_mode = StorageMode::AutoHybrid {
+                    max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+                };
+                proj.sync_manifest();
+                proj
+            };
+
+        let ubq = super::build_synthetic_ubiquitin();
+        let ubq_proj = make_legacy_proj(
+            "protein-ubiquitin-backbone",
+            "Ubiquitin Backbone (76 aa)",
+            &ubq,
+            42,
+        );
+        std::fs::write(
+            out_dir.join("v0230_ubiquitin_untouched.ferric"),
+            save_project_bytes(&ubq_proj).unwrap(),
+        )
+        .unwrap();
+
+        let gb1 = nmr_core::nmrstar::read_star_str(super::GB1_BMR7280_STR, None).unwrap();
+        let gb1_proj = make_legacy_proj("protein-gb1-idp-hn", "GB1 Backbone (56 aa)", &gb1, 42);
+        std::fs::write(
+            out_dir.join("v0230_gb1_untouched.ferric"),
+            save_project_bytes(&gb1_proj).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn test_r8_s1_s2_s3_s4_m1_m2_and_minor() {
+        use eframe::egui;
+        use nmr_core::project::{
+            load_project_bytes, ProjectKind, StorageMode, DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+        };
+        use nmr_gui::project_bridge::{
+            create_share_link_from_workbench_with_view, project_from_share_fragment,
+        };
+        use nmr_gui::project_hub_modal::{ProjectHubUiCommand, SaveProjectRequest};
+
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("ferric_r8_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_save_req = |title: &str, fname: &str| SaveProjectRequest {
+            title: title.to_string(),
+            description: String::new(),
+            authors: vec![],
+            tags: vec![],
+            kind: ProjectKind::Project,
+            storage_mode: StorageMode::AutoHybrid {
+                max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+            },
+            lossy_bit_grooming: false,
+            keep_mantissa_bits: nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+            sanitize_for_blind_review: false,
+            suggested_filename: fname.to_string(),
+        };
+        let save_proj = |app: &mut super::NmrWorkbenchApp,
+                         path: &std::path::Path,
+                         title: &str,
+                         fname: &str|
+         -> nmr_core::project::FerricProject {
+            app.save_target_override = Some(path.to_path_buf());
+            app.handle_project_hub_command(
+                &ctx,
+                ProjectHubUiCommand::SaveNow(make_save_req(title, fname)),
+            );
+            load_project_bytes(&std::fs::read(path).unwrap()).unwrap()
+        };
+        let placed_coords =
+            |app: &super::NmrWorkbenchApp| -> std::collections::BTreeMap<usize, [u64; 2]> {
+                let mut m = std::collections::BTreeMap::new();
+                for (&res_idx, st) in &app.session.state.assignments {
+                    if let Some(ss) = st.spin_system {
+                        if let Some(sys) = app.systems.get(ss) {
+                            m.insert(res_idx, [sys.h.to_bits(), sys.n.to_bits()]);
+                        }
+                    }
+                }
+                m
+            };
+        let lock_coords =
+            |app: &super::NmrWorkbenchApp| -> std::collections::BTreeMap<usize, [u64; 2]> {
+                let mut m = std::collections::BTreeMap::new();
+                for (&ss, &res_idx) in &app.session.state.locked_residues {
+                    if let Some(sys) = app.systems.get(ss) {
+                        m.insert(res_idx, [sys.h.to_bits(), sys.n.to_bits()]);
+                    }
+                }
+                m
+            };
+        let ref_bits =
+            |app: &super::NmrWorkbenchApp| -> std::collections::BTreeMap<(usize, String), u64> {
+                app.reference
+                    .as_ref()
+                    .map(|r| {
+                        r.shifts
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.to_bits()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+
+        // === 1. S1 + S2: Full-size protein (GB1 BMRB 7280 loaded as user file mine.str) ===
+        let mut app_full = super::NmrWorkbenchApp::default();
+        app_full.load_text_in_memory(super::GB1_BMR7280_STR, "mine.str");
+        let placed_before = placed_coords(&app_full);
+        let ref_before = ref_bits(&app_full);
+        assert!(
+            placed_before.len() >= 40,
+            "expected >=40 placed residues, got {}",
+            placed_before.len()
+        );
+        assert!(
+            ref_before.len() >= 200,
+            "expected >=200 measured reference shifts, got {}",
+            ref_before.len()
+        );
+        // Set 1 lock on the first placed residue
+        let (&lock_ss, &lock_res) = app_full
+            .session
+            .state
+            .assignments
+            .iter()
+            .find_map(|(ri, st)| st.spin_system.map(|ss| (ss, *ri)))
+            .map(|(ss, ri)| {
+                app_full.session.state.locked_residues.insert(ss, ri);
+                app_full
+                    .session
+                    .state
+                    .locked_residues
+                    .iter()
+                    .next()
+                    .unwrap()
+            })
+            .unwrap();
+        let _ = (lock_ss, lock_res);
+        let locks_before = lock_coords(&app_full);
+        assert_eq!(locks_before.len(), 1);
+
+        let full_path = dir.join("r8_full_gb1_user.ferric");
+        let full_proj = save_proj(
+            &mut app_full,
+            &full_path,
+            "My Custom GB1",
+            "r8_full_gb1_user.ferric",
+        );
+
+        // Reopen in fresh app (+ 2nd save & reopen), over demo suite (+ 2nd save), and over GB1 starter (+ 2nd save)
+        for mode in ["fresh", "over_demo", "over_gb1"] {
+            let mut target = super::NmrWorkbenchApp::default();
+            match mode {
+                "over_demo" => target.load_builtin_demo_suite(),
+                "over_gb1" => target.handle_project_hub_command(
+                    &ctx,
+                    ProjectHubUiCommand::OpenStarter("protein-gb1-idp-hn".to_string()),
+                ),
+                _ => {}
+            }
+            target
+                .apply_loaded_ferric_project(&full_proj, Some(full_path.clone()), false)
+                .unwrap();
+            assert_eq!(
+                placed_coords(&target),
+                placed_before,
+                "S1 ({mode}): every placed residue must sit on the exact same (H, N) peak"
+            );
+            assert_eq!(
+                lock_coords(&target),
+                locks_before,
+                "S1 ({mode}): lock must stay on the exact same (H, N) peak & residue"
+            );
+            assert_eq!(
+                ref_bits(&target),
+                ref_before,
+                "S2 ({mode}): all measured reference shifts must match bit-for-bit"
+            );
+
+            // Second save & reopen
+            let p2 = dir.join(format!("r8_second_{mode}.ferric"));
+            let proj2 = save_proj(
+                &mut target,
+                &p2,
+                "My Custom GB1",
+                &format!("r8_second_{mode}.ferric"),
+            );
+            let mut target2 = super::NmrWorkbenchApp::default();
+            target2
+                .apply_loaded_ferric_project(&proj2, Some(p2), false)
+                .unwrap();
+            assert_eq!(
+                placed_coords(&target2),
+                placed_before,
+                "S1 ({mode} 2nd save)"
+            );
+            assert_eq!(
+                lock_coords(&target2),
+                locks_before,
+                "S1 ({mode} 2nd save locks)"
+            );
+            assert_eq!(ref_bits(&target2), ref_before, "S2 ({mode} 2nd save ref)");
+        }
+
+        // === 2. STAR-only project opened over assigned protein project AND over demo suite ===
+        let star_only = "\
+data_star_only_r8\n\
+save_assigned_chem_shift_list_1\n\
+loop_\n\
+_Atom_chem_shift.ID\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 10 GLY N N 109.5\n\
+2 10 GLY H H 8.35\n\
+3 10 GLY CA C 45.1\n\
+stop_\n\
+save_\n";
+        let mut app_star = super::NmrWorkbenchApp::default();
+        app_star.load_text_in_memory(star_only, "only.str");
+        app_star.clear_peaks();
+        app_star.systems.clear();
+        app_star.assign_res = None;
+        app_star.pred_ref = None;
+        app_star.session.state.assignments.clear();
+        app_star.session.state.peaks.clear();
+        let star_ref_before = ref_bits(&app_star);
+        let star_path = dir.join("r8_star_only.ferric");
+        let star_proj = save_proj(
+            &mut app_star,
+            &star_path,
+            "STAR Only R8",
+            "r8_star_only.ferric",
+        );
+
+        let mut app_over_asn = super::NmrWorkbenchApp::default();
+        app_over_asn.load_text_in_memory(super::GB1_BMR7280_STR, "prior.str");
+        app_over_asn
+            .apply_loaded_ferric_project(&star_proj, Some(star_path.clone()), false)
+            .unwrap();
+        assert_eq!(ref_bits(&app_over_asn), star_ref_before);
+        assert!(app_over_asn.session.state.assignments.is_empty());
+        assert!(app_over_asn.peaks.is_empty());
+
+        let mut app_over_demo = super::NmrWorkbenchApp::default();
+        app_over_demo.load_builtin_demo_suite();
+        app_over_demo
+            .apply_loaded_ferric_project(&star_proj, Some(star_path), false)
+            .unwrap();
+        assert_eq!(ref_bits(&app_over_demo), star_ref_before);
+        assert!(app_over_demo.session.state.assignments.is_empty());
+        assert!(app_over_demo.peaks.is_empty());
+
+        // === 3. S3 + M1: Real v0.23.0 untouched ubiquitin & GB1 fixture tests ===
+        let fx_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+        let ubq_fx_bytes = std::fs::read(fx_dir.join("v0230_ubiquitin_untouched.ferric"))
+            .expect("v0230_ubiquitin_untouched.ferric fixture must exist");
+        let ubq_fx = load_project_bytes(&ubq_fx_bytes).unwrap();
+        assert!(ubq_fx.session.shifts_origin.is_none());
+        assert!(ubq_fx.session.reference_origin.is_none());
+        assert!(ubq_fx.session.reference_shifts.is_empty());
+        assert!(ubq_fx.session.spin_system_coords.is_empty());
+        let mut app_v23_ubq = super::NmrWorkbenchApp {
+            export_prefix: dir.join("v23_ubq").display().to_string(),
+            ..Default::default()
+        };
+        app_v23_ubq
+            .apply_loaded_ferric_project(&ubq_fx, None, false)
+            .unwrap();
+        assert_eq!(
+            app_v23_ubq.sequence_origin,
+            super::DataOrigin::Demo,
+            "S3: legacy ubq must be Demo"
+        );
+        assert_eq!(
+            app_v23_ubq.peaks_origin,
+            super::DataOrigin::Demo,
+            "S3: legacy ubq peaks must be Demo"
+        );
+        app_v23_ubq.run_assignment();
+        assert!(
+            !app_v23_ubq.can_export_xeasy(),
+            "S3: legacy ubq export must stay blocked after Run Assignment"
+        );
+        app_v23_ubq.export_xeasy_action(&ctx);
+        assert_eq!(
+            app_v23_ubq.status_msg,
+            super::NmrWorkbenchApp::XEASY_DEMO_BLOCK_MSG
+        );
+
+        let gb1_fx_bytes = std::fs::read(fx_dir.join("v0230_gb1_untouched.ferric"))
+            .expect("v0230_gb1_untouched.ferric fixture must exist");
+        let gb1_fx = load_project_bytes(&gb1_fx_bytes).unwrap();
+        assert!(gb1_fx.session.reference_shifts.is_empty());
+        let out_gb1 = dir.join("v23_gb1_exp");
+        std::fs::create_dir_all(&out_gb1).unwrap();
+        let mut app_v23_gb1 = super::NmrWorkbenchApp {
+            export_prefix: out_gb1.join("gb1").display().to_string(),
+            ..Default::default()
+        };
+        app_v23_gb1
+            .apply_loaded_ferric_project(&gb1_fx, None, false)
+            .unwrap();
+        assert_eq!(
+            app_v23_gb1.reference.as_ref().map(|r| r.shifts.len()),
+            Some(216),
+            "M1: legacy untouched GB1 must restore all 216 measured reference shifts"
+        );
+        assert_eq!(app_v23_gb1.reference_origin, super::DataOrigin::User);
+        assert_eq!(app_v23_gb1.peaks_origin, super::DataOrigin::Simulated);
+        assert!(app_v23_gb1.can_export_xeasy());
+        app_v23_gb1.export_xeasy_action(&ctx);
+        let prot_cnt = std::fs::read_dir(&out_gb1)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("prot"))
+            .count();
+        let peak_cnt = std::fs::read_dir(&out_gb1)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("peaks"))
+            .count();
+        assert_eq!(prot_cnt, 1);
+        assert_eq!(peak_cnt, 0);
+
+        // === 4. S4: Measured 2D HSQC spectrum save warning + drawn spectrum marked Simulated ===
+        let mut app_2d = super::NmrWorkbenchApp::default();
+        app_2d.load_text_in_memory(
+            "experiment\tH\tN\tC\tsign\nHSQC\t8.110\t120.500\t.\t1\n",
+            "user.tsv",
+        );
+        // Mark the loaded 2D spectrum as measured user data differing from drawn
+        app_2d.hsqc_origin = super::DataOrigin::User;
+        if let Some(pg) = app_2d.workbook.pages_2d.get_mut(0) {
+            pg.spec_origin = super::DataOrigin::User;
+        }
+        let p2d = dir.join("r8_measured_2d.ferric");
+        let proj2d = save_proj(&mut app_2d, &p2d, "Measured 2D", "r8_measured_2d.ferric");
+        assert!(
+            app_2d
+                .status_msg
+                .contains("measured 2D/3D spectrum data is not stored"),
+            "S4: save must warn measured 2D spectrum is not stored, got: {}",
+            app_2d.status_msg
+        );
+        let mut app_2d_re = super::NmrWorkbenchApp::default();
+        app_2d_re
+            .apply_loaded_ferric_project(&proj2d, Some(p2d), false)
+            .unwrap();
+        assert_eq!(
+            app_2d_re.hsqc_origin,
+            super::DataOrigin::Simulated,
+            "S4: drawn spectrum must be Simulated"
+        );
+        assert!(
+            app_2d_re.primary_2d_label.contains("drawn from peak list"),
+            "S4: label must note drawn from peak list, got: {}",
+            app_2d_re.primary_2d_label
+        );
+        assert_eq!(
+            app_2d_re.peaks_origin,
+            super::DataOrigin::User,
+            "S4: user peaks remain User"
+        );
+
+        // === 5. M2: Share link with 1D spectra + protein data ===
+        let mut app_sh = super::NmrWorkbenchApp::default();
+        app_sh.load_text_in_memory(
+            "experiment\tH\tN\tC\tsign\nHSQC\t8.110\t120.500\t.\t1\n",
+            "u.tsv",
+        );
+        app_sh.load_text_in_memory(star_only, "u.str");
+        // Ensure 1D trace is present too (default web state)
+        app_sh.stack1d_panel.small_mol_3zone_mode = true;
+        app_sh.sync_session_state_from_workbench();
+        // Assign view -> keeps protein data
+        let out_assign = create_share_link_from_workbench_with_view(
+            "https://ferric.nmr/",
+            &app_sh.session.state,
+            &app_sh.stack1d_panel,
+            &app_sh.octet_app,
+            "Share Assign",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(!out_assign.protein_data_omitted);
+        let dec_assign = project_from_share_fragment(&out_assign.fragment).unwrap();
+        assert_eq!(dec_assign.session.sequence, vec!["GLY"]);
+        assert_eq!(dec_assign.session.peaks.len(), 1);
+        assert!(!dec_assign.session.reference_shifts.is_empty());
+        // Small Molecule view -> omits protein data & warns explicitly
+        let out_sm = create_share_link_from_workbench_with_view(
+            "https://ferric.nmr/",
+            &app_sh.session.state,
+            &app_sh.stack1d_panel,
+            &app_sh.octet_app,
+            "Share SM",
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(out_sm.protein_data_omitted);
+        assert!(
+            out_sm
+                .warning
+                .as_deref()
+                .is_some_and(|w| w.contains("Protein data was omitted")),
+            "M2: expected omission warning, got: {:?}",
+            out_sm.warning
+        );
+
+        // === 6. Minor: Custom-titled project started from GB1 keeps user title & omits BMRB 7280 note ===
+        let mut app_title = super::NmrWorkbenchApp::default();
+        app_title.handle_project_hub_command(
+            &ctx,
+            ProjectHubUiCommand::OpenStarter("protein-gb1-idp-hn".to_string()),
+        );
+        let pt_path = dir.join("r8_custom_gb1.ferric");
+        let pt_proj = save_proj(
+            &mut app_title,
+            &pt_path,
+            "My Ligand Titration",
+            "r8_custom_gb1.ferric",
+        );
+        let mut app_title_re = super::NmrWorkbenchApp::default();
+        app_title_re
+            .apply_loaded_ferric_project(&pt_proj, Some(pt_path), false)
+            .unwrap();
+        assert_eq!(app_title_re.active_project_title, "My Ligand Titration");
+        assert!(
+            !app_title_re.status_msg.contains("BMRB 7280"),
+            "Minor: custom project started from GB1 must omit BMRB 7280 note, got: {}",
+            app_title_re.status_msg
+        );
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

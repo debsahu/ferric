@@ -128,6 +128,7 @@ pub struct ShareLinkOutput {
     pub byte_len: usize,
     pub exceeds_warn_threshold: bool,
     pub warning: Option<String>,
+    pub protein_data_omitted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2386,18 +2387,38 @@ pub fn create_share_link_from_workbench(
     title: &str,
     sanitize: bool,
 ) -> Result<ShareLinkOutput, String> {
+    create_share_link_from_workbench_with_view(
+        base_url, session, stack1d, octet, title, sanitize, false,
+    )
+}
+
+/// Build a `#p=v1:` share link, keeping protein `session` data when `prefer_protein` is `true`
+/// and explicitly flagging [`ShareLinkOutput::protein_data_omitted`] whenever protein data is
+/// omitted from a small-molecule link.
+pub fn create_share_link_from_workbench_with_view(
+    base_url: &str,
+    session: &WorkbenchSessionState,
+    stack1d: &Stack1dState,
+    octet: &ChemDrawPanel,
+    title: &str,
+    sanitize: bool,
+    prefer_protein: bool,
+) -> Result<ShareLinkOutput, String> {
     session
         .validate_invariants()
         .map_err(|e| format!("invalid workbench session state: {e}"))?;
 
     let has_protein_data = !session.sequence.is_empty()
         || !session.peaks.is_empty()
-        || !session.assignments.is_empty();
+        || !session.assignments.is_empty()
+        || !session.reference_shifts.is_empty();
     let has_small_mol_work = !stack1d.traces.is_empty()
         || !stack1d.picked_peaks.is_empty()
         || !stack1d.roi_regions.is_empty()
         || stack1d.small_mol_3zone_mode;
-    let is_small_mol_share = has_small_mol_work || (!octet.scene.is_empty() && !has_protein_data);
+    let keep_protein = has_protein_data && (prefer_protein || !has_small_mol_work);
+    let is_small_mol_share = !keep_protein && (has_small_mol_work || !octet.scene.is_empty());
+    let protein_data_omitted = has_protein_data && is_small_mol_share;
     let share_session = if is_small_mol_share {
         // Strip unrelated protein peak/assignment tables so default small-molecule demo links stay < 8 KiB.
         WorkbenchSessionState {
@@ -2412,11 +2433,24 @@ pub fn create_share_link_from_workbench(
     project.kind = ProjectKind::StartingPoint;
     project.storage_mode = StorageMode::Compact;
 
-    let (snap, recipe_assets) = SmallMolSnapshot::compact_for_share_link(stack1d, octet);
-    let mut snap_val = snap.to_json_value()?;
-    compact_snapshot_json_for_share(&mut snap_val);
-    project.small_molecule = Some(snap_val);
-    project.spectra = recipe_assets;
+    if keep_protein && has_small_mol_work {
+        // When sharing from Assign view with protein data + 1D traces, omit heavy small-mol
+        // payloads so the protein session fits within the URL fragment budget.
+        let empty_stack = Stack1dState::default();
+        let empty_octet = ChemDrawPanel::new();
+        let (snap, recipe_assets) =
+            SmallMolSnapshot::compact_for_share_link(&empty_stack, &empty_octet);
+        let mut snap_val = snap.to_json_value()?;
+        compact_snapshot_json_for_share(&mut snap_val);
+        project.small_molecule = Some(snap_val);
+        project.spectra = recipe_assets;
+    } else {
+        let (snap, recipe_assets) = SmallMolSnapshot::compact_for_share_link(stack1d, octet);
+        let mut snap_val = snap.to_json_value()?;
+        compact_snapshot_json_for_share(&mut snap_val);
+        project.small_molecule = Some(snap_val);
+        project.spectra = recipe_assets;
+    }
     project.sync_manifest();
 
     let encoded =
@@ -2431,12 +2465,22 @@ pub fn create_share_link_from_workbench(
         base_url.trim().trim_end_matches('#'),
         formatted.fragment
     );
+    let warning = if protein_data_omitted {
+        let note = "Protein data was omitted from this small-molecule share link; switch to Assign view to share protein data.";
+        Some(match formatted.warning {
+            Some(existing) => format!("{existing} {note}"),
+            None => note.to_string(),
+        })
+    } else {
+        formatted.warning
+    };
     Ok(ShareLinkOutput {
         url,
         fragment: formatted.fragment,
         byte_len: encoded.byte_len,
         exceeds_warn_threshold: encoded.exceeds_warn_threshold,
-        warning: formatted.warning,
+        warning,
+        protein_data_omitted,
     })
 }
 

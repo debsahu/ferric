@@ -937,6 +937,22 @@ pub struct NefWorkbenchPeakRow {
     pub h2: Option<f64>,
 }
 
+/// Lossless spin-system `(H, N)` coordinate row in `_nmrassign_spin_system` within `save_nmrassign_workbench`.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NefWorkbenchSpinSystemRow {
+    pub spin_system_id: usize,
+    pub h_ppm: f64,
+    pub n_ppm: f64,
+}
+
+/// Lossless measured reference shift row in `_nmrassign_reference_shift` within `save_nmrassign_workbench`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NefWorkbenchReferenceShiftRow {
+    pub residue_seq_idx: usize,
+    pub atom_name: String,
+    pub value: f64,
+}
+
 /// Lossless residue assignment row in `_nmrassign_assignment` within `save_nmrassign_workbench`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct NefWorkbenchAssignmentRow {
@@ -1004,10 +1020,16 @@ pub struct NefWorkbenchSaveframe {
     pub peaks_origin: Option<String>,
     #[serde(default)]
     pub shifts_origin: Option<String>,
+    #[serde(default)]
+    pub reference_origin: Option<String>,
     pub residues: Vec<NefWorkbenchResidueRow>,
     pub peaks: Vec<NefWorkbenchPeakRow>,
     pub assignments: Vec<NefWorkbenchAssignmentRow>,
     pub assignment_shifts: Vec<NefWorkbenchShiftRow>,
+    #[serde(default)]
+    pub spin_system_coords: Vec<NefWorkbenchSpinSystemRow>,
+    #[serde(default)]
+    pub reference_shifts: Vec<NefWorkbenchReferenceShiftRow>,
     pub locks: Vec<NefWorkbenchLockRow>,
     pub confirmed_links: Vec<NefWorkbenchLinkRow>,
     pub contour_layers: Vec<NefWorkbenchContourLayerRow>,
@@ -2698,6 +2720,10 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
         Some(v) if v != "." && v != "?" && !v.is_empty() => Some(decode_lossless_star_token(v)?),
         _ => None,
     };
+    let reference_origin = match sf.tags.get("_nmrassign_workbench.reference_origin") {
+        Some(v) if v != "." && v != "?" && !v.is_empty() => Some(decode_lossless_star_token(v)?),
+        _ => None,
+    };
     let view_bounds_ppm = match (
         sf.tags
             .get("_nmrassign_workbench.view_h_left")
@@ -2729,6 +2755,8 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
     let mut peaks = Vec::new();
     let mut assignments = Vec::new();
     let mut assignment_shifts = Vec::new();
+    let mut spin_system_coords = Vec::new();
+    let mut reference_shifts = Vec::new();
     let mut locks = Vec::new();
     let mut confirmed_links = Vec::new();
     let mut contour_layers = Vec::new();
@@ -2944,6 +2972,57 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
             }
         } else if ltags
             .iter()
+            .any(|t| t.starts_with("_nmrassign_spin_system."))
+        {
+            let c_ss = col_idx(ltags, "spin_system_id")
+                .ok_or_else(|| "missing _nmrassign_spin_system.spin_system_id".to_string())?;
+            let c_h = col_idx(ltags, "h_ppm")
+                .ok_or_else(|| "missing _nmrassign_spin_system.h_ppm".to_string())?;
+            let c_n = col_idx(ltags, "n_ppm")
+                .ok_or_else(|| "missing _nmrassign_spin_system.n_ppm".to_string())?;
+            for r in rows {
+                let spin_system_id = r[c_ss]
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid _nmrassign_spin_system.spin_system_id: {e}"))?;
+                let h_ppm = r[c_h]
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid _nmrassign_spin_system.h_ppm: {e}"))?;
+                let n_ppm = r[c_n]
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid _nmrassign_spin_system.n_ppm: {e}"))?;
+                spin_system_coords.push(NefWorkbenchSpinSystemRow {
+                    spin_system_id,
+                    h_ppm,
+                    n_ppm,
+                });
+            }
+        } else if ltags
+            .iter()
+            .any(|t| t.starts_with("_nmrassign_reference_shift."))
+        {
+            let c_res = col_idx(ltags, "residue_seq_idx")
+                .ok_or_else(|| "missing _nmrassign_reference_shift.residue_seq_idx".to_string())?;
+            let c_atom = col_idx(ltags, "atom_name")
+                .ok_or_else(|| "missing _nmrassign_reference_shift.atom_name".to_string())?;
+            let c_val = col_idx(ltags, "value")
+                .or_else(|| col_idx(ltags, "val"))
+                .ok_or_else(|| "missing _nmrassign_reference_shift.value".to_string())?;
+            for r in rows {
+                let residue_seq_idx = r[c_res].parse::<usize>().map_err(|e| {
+                    format!("invalid _nmrassign_reference_shift.residue_seq_idx: {e}")
+                })?;
+                let atom_name = decode_lossless_star_token(&r[c_atom])?;
+                let value = r[c_val]
+                    .parse::<f64>()
+                    .map_err(|e| format!("invalid _nmrassign_reference_shift.value: {e}"))?;
+                reference_shifts.push(NefWorkbenchReferenceShiftRow {
+                    residue_seq_idx,
+                    atom_name,
+                    value,
+                });
+            }
+        } else if ltags
+            .iter()
             .any(|t| t.starts_with("_nmrassign_processing_recipe."))
         {
             let c_sid = col_idx(ltags, "spectrum_id")
@@ -2971,10 +3050,13 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
         shift_list_crc32,
         peaks_origin,
         shifts_origin,
+        reference_origin,
         residues,
         peaks,
         assignments,
         assignment_shifts,
+        spin_system_coords,
+        reference_shifts,
         locks,
         confirmed_links,
         contour_layers,
@@ -3895,6 +3977,12 @@ fn write_workbench_saveframe(out: &mut String, wb: &NefWorkbenchSaveframe) {
             encode_lossless_star_token(orig)
         ));
     }
+    if let Some(ref orig) = wb.reference_origin {
+        out.push_str(&format!(
+            "   _nmrassign_workbench.reference_origin {}\n",
+            encode_lossless_star_token(orig)
+        ));
+    }
     if let Some([hl, hr, nt, nb]) = wb.view_bounds_ppm {
         out.push_str(&format!(
             "   _nmrassign_workbench.view_h_left     {}\n",
@@ -4003,6 +4091,50 @@ fn write_workbench_saveframe(out: &mut String, wb: &NefWorkbenchSaveframe) {
         }
         out.push('\n');
         for (i, s) in wb.assignment_shifts.iter().enumerate() {
+            out.push_str(&format!(
+                "      {} {} {} {}\n",
+                i + 1,
+                s.residue_seq_idx,
+                encode_lossless_star_token(&s.atom_name),
+                fmt_exact_f64(s.value),
+            ));
+        }
+        out.push_str("   stop_\n");
+    }
+
+    if !wb.spin_system_coords.is_empty() {
+        out.push_str("\n   loop_\n");
+        for tag in [
+            "_nmrassign_spin_system.spin_system_id",
+            "_nmrassign_spin_system.h_ppm",
+            "_nmrassign_spin_system.n_ppm",
+        ] {
+            out.push_str(&format!("      {tag}\n"));
+        }
+        out.push('\n');
+        for ss in &wb.spin_system_coords {
+            out.push_str(&format!(
+                "      {} {} {}\n",
+                ss.spin_system_id,
+                fmt_exact_f64(ss.h_ppm),
+                fmt_exact_f64(ss.n_ppm),
+            ));
+        }
+        out.push_str("   stop_\n");
+    }
+
+    if !wb.reference_shifts.is_empty() {
+        out.push_str("\n   loop_\n");
+        for tag in [
+            "_nmrassign_reference_shift.index",
+            "_nmrassign_reference_shift.residue_seq_idx",
+            "_nmrassign_reference_shift.atom_name",
+            "_nmrassign_reference_shift.value",
+        ] {
+            out.push_str(&format!("      {tag}\n"));
+        }
+        out.push('\n');
+        for (i, s) in wb.reference_shifts.iter().enumerate() {
             out.push_str(&format!(
                 "      {} {} {} {}\n",
                 i + 1,
