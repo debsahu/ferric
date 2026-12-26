@@ -11745,9 +11745,10 @@ fn canonical_template_order(name: &str, mol: &AnalytMol) -> Option<Vec<usize>> {
                 }
             };
             // Standard IUPAC P-25.3.3 anthracene numbering: 1..4 (outer 0), 5..8 (outer 1),
-            // 9 (m0), 10 (m1), followed by bridgeheads 4a, 8a, 9a, 10a.
-            let (p0, bh9a, bh10a) = walk_outer(&r0s, m0, m1)?;
-            let (p1, bh4a, bh8a) = walk_outer(&r1s, m1, m0)?;
+            // 9 (m0), 10 (m1), followed by bridgeheads 4a (adj c4,m1), 8a (adj c8,m0),
+            // 9a (adj c1,m0), 10a (adj c5,m1).
+            let (p0, bh9a, bh4a) = walk_outer(&r0s, m0, m1)?;
+            let (p1, bh10a, bh8a) = walk_outer(&r1s, m1, m0)?;
             let mut ord = Vec::with_capacity(14);
             ord.extend_from_slice(&p0);
             ord.extend_from_slice(&p1);
@@ -11986,9 +11987,8 @@ fn try_name_r8b_fused_general(
         .iter()
         .flat_map(|s| s.skip_atoms.iter().copied())
         .collect();
-    // For symmetric naphthalene, try all 4 canonical alpha-start orientations (1..4, 5..8, bh4a, bh8a)
-    // so substituents/FGs get strictly lowest IUPAC locants (e.g. 2-methylnaphthalene,
-    // 8-amino-7-methoxynaphthalene-2-sulfonic acid).
+    // Enumerate all canonical symmetry orientations for symmetric fused parents so
+    // substituents/FGs always receive strictly lowest IUPAC locants regardless of atom order.
     let candidate_orders: Vec<Vec<usize>> = if tname == "naphthalene" && order.len() == 10 {
         let (a0, a1, a2, a3, b0, b1, b2, b3, bh0, bh1) = (
             order[0], order[1], order[2], order[3], order[4], order[5], order[6], order[7],
@@ -12000,6 +12000,40 @@ fn try_name_r8b_fused_general(
             vec![b0, b1, b2, b3, a0, a1, a2, a3, bh1, bh0],
             vec![b3, b2, b1, b0, a3, a2, a1, a0, bh0, bh1],
         ]
+    } else if tname == "anthracene" && order.len() == 14 {
+        let (a0, a1, a2, a3, b0, b1, b2, b3, m9, m10, bh4a, bh8a, bh9a, bh10a) = (
+            order[0], order[1], order[2], order[3], order[4], order[5], order[6], order[7],
+            order[8], order[9], order[10], order[11], order[12], order[13],
+        );
+        vec![
+            vec![
+                a0, a1, a2, a3, b0, b1, b2, b3, m9, m10, bh4a, bh8a, bh9a, bh10a,
+            ],
+            vec![
+                a3, a2, a1, a0, b3, b2, b1, b0, m10, m9, bh9a, bh10a, bh4a, bh8a,
+            ],
+            vec![
+                b3, b2, b1, b0, a3, a2, a1, a0, m9, m10, bh10a, bh9a, bh8a, bh4a,
+            ],
+            vec![
+                b0, b1, b2, b3, a0, a1, a2, a3, m10, m9, bh8a, bh4a, bh10a, bh9a,
+            ],
+        ]
+    } else if tname == "9H-carbazole" && order.len() == 13 {
+        let (c1, c2, c3, c4, c5, c6, c7, c8, n9, bh4a, bh4b, bh8a, bh9a) = (
+            order[0], order[1], order[2], order[3], order[4], order[5], order[6], order[7],
+            order[8], order[9], order[10], order[11], order[12],
+        );
+        vec![
+            order,
+            vec![c8, c7, c6, c5, c4, c3, c2, c1, n9, bh4b, bh4a, bh9a, bh8a],
+        ]
+    } else if tname == "quinoxaline" && order.len() == 10 {
+        let (n1, c2, c3, n4, c5, c6, c7, c8, bh4a, bh8a) = (
+            order[0], order[1], order[2], order[3], order[4], order[5], order[6], order[7],
+            order[8], order[9],
+        );
+        vec![order, vec![n4, c3, c2, n1, c8, c7, c6, c5, bh8a, bh4a]]
     } else {
         vec![order]
     };
@@ -16446,6 +16480,63 @@ mod v0241_fused_radical_tests {
                 assert!(
                     name.contains(expected_frag),
                     "smiles={smiles} perm={pi}: expected {expected_frag:?} in {name:?}"
+                );
+                verify_iupac_round_trip(&pm, &name)
+                    .unwrap_or_else(|e| panic!("round-trip failed for {name:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_symmetric_fused_parents_40_permutations_and_anthracene_bridgeheads() {
+        // L3: Verify anthracene bridgehead order positions 11..=14 match IUPAC P-25.3.3.
+        let mut ant = AnalytMol::from_smiles("c1ccc2cc3ccccc3cc2c1").expect("parse anthracene");
+        ant.perceive_aromaticity();
+        let ord = canonical_template_order("anthracene", &ant).expect("anthracene order");
+        assert_eq!(ord.len(), 14);
+        assert!(ant.bond_between(ord[3], ord[10]).is_some(), "4a adj to C4");
+        assert!(ant.bond_between(ord[9], ord[10]).is_some(), "4a adj to C10");
+        assert!(ant.bond_between(ord[7], ord[11]).is_some(), "8a adj to C8");
+        assert!(ant.bond_between(ord[8], ord[11]).is_some(), "8a adj to C9");
+        assert!(ant.bond_between(ord[0], ord[12]).is_some(), "9a adj to C1");
+        assert!(ant.bond_between(ord[8], ord[12]).is_some(), "9a adj to C9");
+        assert!(ant.bond_between(ord[4], ord[13]).is_some(), "10a adj to C5");
+        assert!(
+            ant.bond_between(ord[9], ord[13]).is_some(),
+            "10a adj to C10"
+        );
+
+        // M1: Deterministic 40-permutation invariance for symmetric fused parents.
+        let cases: &[(&str, &str)] = &[
+            ("Cc1ccc2cc3ccccc3cc2c1", "2-methylanthracene"),
+            ("Cc1c2ccccc2cc2ccccc12", "9-methylanthracene"),
+            ("O=C(O)c1c2ccccc2cc2ccccc12", "anthracene-9-carboxylic acid"),
+            ("Oc1ccc2cc3ccccc3cc2c1", "anthracen-2-ol"),
+            ("Cc1ccc2c(c1)[nH]c1ccccc21", "2-methyl-9H-carbazole"),
+            ("Oc1ccc2c(c1)[nH]c1ccccc21", "9H-carbazol-2-ol"),
+            ("Cc1cnc2ccccc2n1", "2-methylquinoxaline"),
+            ("Cc1ccc2nccnc2c1", "6-methylquinoxaline"),
+            ("Oc1cnc2ccccc2n1", "quinoxalin-2-ol"),
+        ];
+        for &(smiles, expected_name) in cases {
+            let base = AnalytMol::from_smiles(smiles).expect("parse smiles");
+            let n = base.atoms.len();
+            let mut rng: u64 = 0x9e37_79b9_7f4a_7c15;
+            for pi in 0..40usize {
+                let mut perm: Vec<usize> = (0..n).collect();
+                for i in (1..n).rev() {
+                    rng = rng
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add(1442695040888963407);
+                    let j = (rng as usize) % (i + 1);
+                    perm.swap(i, j);
+                }
+                let pm = permute_mol(&base, &perm);
+                let name = mol_to_iupac_name(&pm)
+                    .unwrap_or_else(|e| panic!("smiles={smiles} perm={pi} failed: {e}"));
+                assert_eq!(
+                    name, expected_name,
+                    "smiles={smiles} perm={pi}: got {name:?}, expected {expected_name:?}"
                 );
                 verify_iupac_round_trip(&pm, &name)
                     .unwrap_or_else(|e| panic!("round-trip failed for {name:?}: {e}"));

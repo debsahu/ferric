@@ -30,7 +30,7 @@ use crate::report::{generate_quality_report_html, predict_csi_dihedrals, ReportI
 use crate::simulate::{render_hsqc_2d, simulate, SimConfig, SpectrumRenderConfig};
 use crate::solver::{assign, AnnealConfig, ScoreConfig};
 use crate::spectrum::{read_bruker_pdata_2d, read_nmrpipe_2d, read_ucsf_2d, AxisPpm, Spectrum2D};
-use crate::spinsystems::{build_spin_systems, Tolerances};
+use crate::spinsystems::{root_hsqc_priority, Tolerances};
 use crate::torsion_db::sha256_hex;
 
 const EMBEDDED_DAG_DEMO_UBIQUITIN_STAR: &str =
@@ -947,6 +947,7 @@ pub struct DagManifest {
 /// Cached stage output metadata and optional serialized stage artifact payload,
 /// keyed by a composite SHA-256 over `(node_sha256, input_fingerprint, dry_run, upstream_digests)`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CachedArtifact {
     /// Composite content-addressed lookup key from [`compute_stage_cache_key`].
     #[serde(default)]
@@ -2745,10 +2746,6 @@ pub fn write_safe_output_file(
     Ok(rel_path.to_string())
 }
 
-/// Fingerprint a sandboxed `data_root` path, returning `true` when the fingerprint covers
-/// every file's actual contents (including in-sandbox symlink targets) and `false` when caching
-/// must be bypassed (escaping/dangling/cyclic symlink, unreadable entry, depth >
-/// `MAX_FINGERPRINT_DEPTH`, or file count > `MAX_FINGERPRINT_FILES`; Round 2 `B1` & `S1`).
 fn push_unique_warning(warnings: &mut Vec<String>, msg: String) {
     if !warnings.contains(&msg) {
         warnings.push(msg);
@@ -2781,6 +2778,10 @@ fn format_cache_bypass_warning(rel_path: &str, reason: &str) -> String {
     format!("DAG cache bypassed for '{rel_path}': {detail} ({reason})")
 }
 
+/// Fingerprint a sandboxed `data_root` path, returning `true` when the fingerprint covers
+/// every file's actual contents (including in-sandbox symlink targets) and `false` when caching
+/// must be bypassed (escaping/dangling/cyclic symlink, unreadable entry, depth >
+/// `MAX_FINGERPRINT_DEPTH`, or file count > `MAX_FINGERPRINT_FILES`; Round 2 `B1` & `S1`).
 fn fingerprint_sandboxed_data_path(
     root: &Path,
     rel_path: &str,
@@ -3107,7 +3108,6 @@ struct DagRealRuntime {
     nef_text: Option<String>,
     report_html: Option<String>,
     metrics_json: Option<serde_json::Value>,
-    cache_bypassed: bool,
     warnings: Vec<String>,
 }
 
@@ -3136,7 +3136,6 @@ impl DagRealRuntime {
             nef_text: None,
             report_html: None,
             metrics_json: None,
-            cache_bypassed: false,
             warnings: Vec::new(),
         }
     }
@@ -3441,26 +3440,20 @@ impl DagRealRuntime {
                     // Also scan known NMR-STAR / NEF / TSV / 2D spectrum files inside the directory.
                     if let Ok(entries) = std::fs::read_dir(&path) {
                         let mut paths: Vec<PathBuf> = Vec::new();
-                        let mut scan_ok = true;
                         for entry in entries {
                             match entry {
                                 Ok(e) => paths.push(e.path()),
-                                Err(_) => {
-                                    scan_ok = false;
-                                    self.cache_bypassed = true;
-                                    push_unique_warning(
-                                        &mut self.warnings,
-                                        format_cache_bypass_warning(rel, "unreadable_dir_entry"),
-                                    );
-                                    break;
+                                Err(e) => {
+                                    return Err(DagError::ExecutionFailed {
+                                        node_id: node_id.to_string(),
+                                        reason: format!(
+                                            "unreadable directory entry while scanning dataset '{rel}': {e}"
+                                        ),
+                                    });
                                 }
                             }
                         }
-                        if scan_ok {
-                            paths.sort();
-                        } else {
-                            paths.clear();
-                        }
+                        paths.sort();
                         for fpath in paths {
                             if !fpath.is_file() {
                                 continue;
@@ -3777,7 +3770,10 @@ impl DagRealRuntime {
                     self.peaks.extend(picked_hsqc);
                     count
                 } else if !self.peaks.is_empty() {
-                    self.peaks.iter().filter(|p| p.exp == "HSQC").count()
+                    self.peaks
+                        .iter()
+                        .filter(|p| root_hsqc_priority(&p.exp).is_some())
+                        .count()
                 } else {
                     return Err(DagError::ExecutionFailed {
                         node_id: node.id.clone(),
@@ -3827,11 +3823,21 @@ impl DagRealRuntime {
                     ..ScoreConfig::default()
                 };
                 let (systems, assign_res) = if solver_name == "standard" {
-                    let systems = build_spin_systems(&self.peaks, &Tolerances::default(), 3, false)
-                        .map_err(|e| DagError::ExecutionFailed {
-                            node_id: node.id.clone(),
-                            reason: format!("spin-system assembly failed: {e}"),
-                        })?;
+                    let rep = crate::spinsystems::build_spin_systems_with_options(
+                        &self.peaks,
+                        &Tolerances::default(),
+                        3,
+                        false,
+                        crate::spinsystems::SpinSystemBuildOptions::default(),
+                    )
+                    .map_err(|e| DagError::ExecutionFailed {
+                        node_id: node.id.clone(),
+                        reason: format!("spin-system assembly failed: {e}"),
+                    })?;
+                    for w in rep.warnings {
+                        push_unique_warning(&mut self.warnings, w);
+                    }
+                    let systems = rep.systems;
                     let anneal_cfg = AnnealConfig {
                         runs,
                         steps_per_system: steps,
@@ -3856,10 +3862,22 @@ impl DagRealRuntime {
                         seed: opts.seed,
                         ..EvoGraphConfig::default()
                     };
-                    let (systems, res, _) =
+                    let (systems, res, evo_report) =
                         assign_evo_graph_from_peaks(&self.peaks, &self.sequence, &priors, &evo_cfg);
+                    for w in evo_report.warnings {
+                        push_unique_warning(&mut self.warnings, w);
+                    }
                     (systems, res)
                 };
+                if systems.is_empty() && !self.peaks.is_empty() {
+                    push_unique_warning(
+                        &mut self.warnings,
+                        format!(
+                            "BackboneAssign produced 0 spin systems from {} input peak(s)",
+                            self.peaks.len()
+                        ),
+                    );
+                }
 
                 let (pred_ref, conf) = to_reference(
                     &assign_res,
@@ -4199,7 +4217,7 @@ pub fn execute_dag_manifest_real(
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned);
 
-    let (input_fingerprint, mut cacheable, mut warnings) =
+    let (input_fingerprint, cacheable, mut warnings) =
         compute_real_input_fingerprint_with_warnings(manifest, opts);
     let mut rt = DagRealRuntime::new();
     let mut node_output_digests: BTreeMap<String, String> = BTreeMap::new();
@@ -4275,9 +4293,6 @@ pub fn execute_dag_manifest_real(
             ingest_dataset_path.as_deref(),
             opts,
         )?;
-        if rt.cache_bypassed {
-            cacheable = false;
-        }
         for w in rt.warnings.drain(..) {
             push_unique_warning(&mut warnings, w);
         }

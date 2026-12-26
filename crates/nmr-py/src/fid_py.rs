@@ -148,9 +148,11 @@ fn validate_vendor_for_stored_phases(
         return Ok(());
     }
     for (idx, ax) in axes.iter().enumerate() {
-        if ax.stored_proc.p0_deg.is_some() || ax.stored_proc.p1_deg.is_some() {
+        let p0_nz = ax.stored_proc.p0_deg.is_some_and(|v| v != 0.0);
+        let p1_nz = ax.stored_proc.p1_deg.is_some_and(|v| v != 0.0);
+        if p0_nz || p1_nz {
             return Err(PyValueError::new_err(format!(
-                "axes[{idx}]['stored_proc'] specifies stored phases (p0_deg/p1_deg), which are vendor-dependent; pass vendor='Bruker' or vendor='Varian' (or set axes[{idx}]['vendor'])"
+                "axes[{idx}]['stored_proc'] specifies non-zero stored phases (p0_deg/p1_deg), which are vendor-dependent; pass vendor='Bruker' or vendor='Varian' (or set axes[{idx}]['vendor'])"
             )));
         }
     }

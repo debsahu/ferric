@@ -83,9 +83,9 @@ first-order phase roll. For **non-uniformly sampled (NUS)** 2D/3D arrays, pass
 `nus_schedule=raw["nus_schedule"]`.
 
 For **Varian/Agilent hand-built `axes`**, set `vendor="Varian"` on the call or
-`"vendor": "Varian"` inside each axis dict. Stored phases (`stored_proc` with
-`p0_deg`/`p1_deg`) are vendor-dependent, so omitting both `vendor=` and
-`axes[*]["vendor"]` when stored phases are present raises `ValueError`, and
+`"vendor": "Varian"` inside each axis dict. Non-zero stored phases (`stored_proc` with
+`p0_deg != 0.0` or `p1_deg != 0.0`) are vendor-dependent, so omitting both `vendor=` and
+`axes[*]["vendor"]` when non-zero stored phases are present raises `ValueError`, and
 contradicting `vendor=` vs `axes[*]["vendor"]` also raises `ValueError`:
 
 ```python
@@ -118,11 +118,12 @@ peaks = ferric_nmr.pick_peaks_2d(
 
 ## HSQC Root Selection Rule
 
-When multiple HSQC root labels appear in a single `assign_backbone` call (for example
+When multiple HSQC/TROSY root labels appear in a single `assign_backbone` call (for example
 `HSQC` alongside `15N-HSQC` or `TROSY`), `ferric_nmr` keeps **only one** winning root list
-using the priority order:
+using the shared core rule: **highest peak count** first, breaking ties by priority order:
 
 `HSQC` > `15N-HSQC` / `N15-HSQC` > `TROSY` / `15N-TROSY` / `N15-TROSY` / `HSQC-TROSY`
 
-(first-seen tie-break within a tier). The winning label is returned under
+(then exact `HSQC`, then alphabetical order). Any dropped duplicate/secondary root list emits a
+`UserWarning` and is included in `result["warnings"]`. The winning label is returned under
 `result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).

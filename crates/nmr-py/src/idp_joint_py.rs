@@ -18,7 +18,8 @@ use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList};
 
 use crate::{
-    json_to_py, require_finite, root_label_priority, run_released, select_single_hsqc_root_list,
+    emit_python_warnings, json_to_py, require_finite, root_label_priority, run_released,
+    select_single_hsqc_root_list,
 };
 
 const ALLOWED_IDP_PEAK_KEYS: &[&str] = &[
@@ -363,15 +364,16 @@ pub fn run_assign_idp_joint(
 
     let cas_spectra = parse_cas_spectra(cas_spectra_py)?;
 
-    let (hn_peaks, root_used) = if hn_peaks_raw
+    let (hn_peaks, root_used, root_warnings) = if hn_peaks_raw
         .iter()
         .any(|p| root_label_priority(&p.exp).is_some())
     {
-        let (filtered, winner) = select_single_hsqc_root_list(hn_peaks_raw)?;
-        (filtered, Some(winner))
+        let (filtered, winner, warns) = select_single_hsqc_root_list(hn_peaks_raw)?;
+        (filtered, Some(winner), warns)
     } else {
-        (hn_peaks_raw, None)
+        (hn_peaks_raw, None, Vec::new())
     };
+    emit_python_warnings(py, &root_warnings)?;
 
     if hn_peaks.is_empty()
         && c13_ds.con_roots.is_empty()
@@ -489,5 +491,6 @@ pub fn run_assign_idp_joint(
     out.set_item("proline_bridge_recovery", best_res.proline_bridge_recovery)?;
     out.set_item("route_support", route_support)?;
     out.set_item("residue_assignments", json_to_py(py, &res_assign_json)?)?;
+    out.set_item("warnings", root_warnings)?;
     Ok(out.into_any().unbind())
 }

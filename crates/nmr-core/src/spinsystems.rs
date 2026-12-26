@@ -451,6 +451,7 @@ pub struct SpinSystemBuildReport {
     pub n_roots_dropped_hnco: usize,
     pub n_nh2_pairs_merged: usize,
     pub kept_hsqc_indices: Vec<usize>,
+    pub warnings: Vec<String>,
 }
 
 fn non_gly_median(vals: &[f64]) -> Option<f64> {
@@ -769,17 +770,108 @@ pub(crate) fn is_root_hsqc_exp(exp: &str) -> bool {
     )
 }
 
+/// Return the priority tier for an HSQC/TROSY root experiment label, or `None` if not a root.
 #[inline]
-fn root_hsqc_priority(exp: &str) -> Option<u8> {
+pub fn root_hsqc_priority(exp: &str) -> Option<u8> {
     let norm = exp
         .trim()
         .to_ascii_uppercase()
         .replace(['-', '_', ' ', '(', ')', '[', ']', ','], "");
     match norm.as_str() {
         "HSQC" => Some(0),
-        "15NHSQC" | "1H15NHSQC" | "15N1HHSQC" | "NHHSQC" => Some(1),
-        "TROSY" | "15NTROSY" | "1H15NTROSY" | "15N1HTROSY" | "TROSYHSQC" | "HSQCTROSY" => Some(2),
+        "15NHSQC" | "N15HSQC" | "1H15NHSQC" | "15N1HHSQC" | "NHHSQC" => Some(1),
+        "TROSY" | "15NTROSY" | "N15TROSY" | "1H15NTROSY" | "15N1HTROSY" | "TROSYHSQC"
+        | "HSQCTROSY" => Some(2),
         _ => None,
+    }
+}
+
+/// Output of [`select_canonical_root_peaks`].
+#[derive(Clone, Debug)]
+pub struct CanonicalRootSelection {
+    /// Peaks with only the winning root list retained (relabelled to `"HSQC"`), plus all non-root peaks.
+    pub peaks: Vec<Peak>,
+    /// Winning trimmed raw root experiment label (`None` if no root peaks were present).
+    pub winner_label: Option<String>,
+    /// Number of root peaks kept from the winning list.
+    pub kept_count: usize,
+    /// Human-readable warnings for any dropped duplicate/secondary root lists.
+    pub warnings: Vec<String>,
+}
+
+/// Select a single canonical HSQC/TROSY root peak list across all root aliases.
+///
+/// Picks the trimmed raw label with the **highest peak count**, breaking ties by:
+/// 1. root family priority (`HSQC` > `15N-HSQC`/`N15-HSQC` > `TROSY`/`15N-TROSY`/`N15-TROSY`/`HSQC-TROSY`),
+/// 2. exact `"HSQC"` label,
+/// 3. alphabetical order.
+///
+/// Whenever any other root list is dropped, appends a warning naming the kept label and count
+/// along with every dropped label and count.
+pub fn select_canonical_root_peaks(raw_peaks: &[Peak]) -> CanonicalRootSelection {
+    let mut counts: std::collections::BTreeMap<&str, (usize, u8)> =
+        std::collections::BTreeMap::new();
+    for p in raw_peaks {
+        if let Some(prio) = root_hsqc_priority(&p.exp) {
+            let entry = counts.entry(p.exp.trim()).or_insert((0, prio));
+            entry.0 += 1;
+            entry.1 = entry.1.min(prio);
+        }
+    }
+    let winner = counts
+        .iter()
+        .min_by(|(la, (ca, pa)), (lb, (cb, pb))| {
+            cb.cmp(ca)
+                .then_with(|| pa.cmp(pb))
+                .then_with(|| usize::from(**la != "HSQC").cmp(&usize::from(**lb != "HSQC")))
+                .then_with(|| la.cmp(lb))
+        })
+        .map(|(&lbl, &(cnt, _))| (lbl, cnt));
+    let Some((chosen_label, kept_count)) = winner else {
+        return CanonicalRootSelection {
+            peaks: raw_peaks.to_vec(),
+            winner_label: None,
+            kept_count: 0,
+            warnings: Vec::new(),
+        };
+    };
+    let mut dropped_counts: std::collections::BTreeMap<&str, usize> =
+        std::collections::BTreeMap::new();
+    let mut out_peaks = Vec::with_capacity(raw_peaks.len());
+    for p in raw_peaks {
+        if root_hsqc_priority(&p.exp).is_some() {
+            let lbl = p.exp.trim();
+            if lbl == chosen_label {
+                if p.exp != "HSQC" {
+                    let mut cloned = p.clone();
+                    cloned.exp = "HSQC".to_string();
+                    out_peaks.push(cloned);
+                } else {
+                    out_peaks.push(p.clone());
+                }
+            } else {
+                *dropped_counts.entry(lbl).or_insert(0) += 1;
+            }
+        } else {
+            out_peaks.push(p.clone());
+        }
+    }
+    let mut warnings = Vec::new();
+    if !dropped_counts.is_empty() {
+        let dropped_desc: Vec<String> = dropped_counts
+            .iter()
+            .map(|(lbl, cnt)| format!("{lbl} ({cnt} peaks)"))
+            .collect();
+        warnings.push(format!(
+            "Kept root peak list '{chosen_label}' ({kept_count} peaks) and dropped duplicate/secondary root peak list(s): {}",
+            dropped_desc.join(", ")
+        ));
+    }
+    CanonicalRootSelection {
+        peaks: out_peaks,
+        winner_label: Some(chosen_label.to_string()),
+        kept_count,
+        warnings,
     }
 }
 
@@ -980,82 +1072,13 @@ pub fn preprocess_peaks_with_options(
     tol: &Tolerances,
     options: SpinSystemBuildOptions,
 ) -> Result<PreprocessedPeaks, String> {
-    // Select a single canonical raw root experiment list so neither cross-family aliases
-    // (`HSQC` + `15N-HSQC` / `TROSY`) nor intra-family duplicates (`15N-HSQC` + `[15N,1H]-HSQC`,
-    // `TROSY` + `15N-TROSY`, `HSQC-TROSY` + `TROSY`, `hsqc` + `HSQC`) double the spin systems.
-    // Prefer plain `HSQC`, then `15N-HSQC` aliases, then `TROSY`; within the winning family,
-    // pick the trimmed raw label with the highest peak count (tie-breaking in favor of exact
-    // `"HSQC"`, then alphabetically first) and record a warning for any dropped root lists.
-    let mut warnings: Vec<String> = Vec::new();
-    let best_root_prio = raw_peaks
-        .iter()
-        .filter_map(|p| root_hsqc_priority(&p.exp))
-        .min();
-    let chosen_raw_label: Option<&str> = best_root_prio.and_then(|prio| {
-        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for p in raw_peaks {
-            if root_hsqc_priority(&p.exp) == Some(prio) {
-                *counts.entry(p.exp.trim()).or_insert(0) += 1;
-            }
-        }
-        counts
-            .into_iter()
-            .min_by(|(la, ca), (lb, cb)| {
-                cb.cmp(ca)
-                    .then_with(|| usize::from(*la != "HSQC").cmp(&usize::from(*lb != "HSQC")))
-                    .then_with(|| la.cmp(lb))
-            })
-            .map(|(label, _)| label)
-    });
-    if let Some(chosen_label) = chosen_raw_label {
-        let mut kept_count = 0usize;
-        let mut dropped_counts: std::collections::BTreeMap<&str, usize> =
-            std::collections::BTreeMap::new();
-        for p in raw_peaks {
-            if root_hsqc_priority(&p.exp).is_some() {
-                let lbl = p.exp.trim();
-                if lbl == chosen_label {
-                    kept_count += 1;
-                } else {
-                    *dropped_counts.entry(lbl).or_insert(0) += 1;
-                }
-            }
-        }
-        if !dropped_counts.is_empty() {
-            let dropped_desc: Vec<String> = dropped_counts
-                .iter()
-                .map(|(lbl, cnt)| format!("{lbl} ({cnt} peaks)"))
-                .collect();
-            warnings.push(format!(
-                "Kept root peak list '{chosen_label}' ({kept_count} peaks) and dropped duplicate/secondary root peak list(s): {}",
-                dropped_desc.join(", ")
-            ));
-        }
-    }
-    let normalized_raw: Vec<Peak> = match chosen_raw_label {
-        Some(chosen_label) => raw_peaks
-            .iter()
-            .filter_map(|p| {
-                if root_hsqc_priority(&p.exp).is_some() {
-                    if p.exp.trim() == chosen_label {
-                        if p.exp != "HSQC" {
-                            let mut cloned = p.clone();
-                            cloned.exp = "HSQC".to_string();
-                            Some(cloned)
-                        } else {
-                            Some(p.clone())
-                        }
-                    } else {
-                        None
-                    }
-                } else {
-                    Some(p.clone())
-                }
-            })
-            .collect(),
-        None => Vec::new(),
-    };
-    let raw_hsqc_count = normalized_raw.iter().filter(|p| p.exp == "HSQC").count();
+    // Select a single canonical raw root experiment list using the shared helper so neither
+    // cross-family aliases nor intra-family duplicates double spin systems or let a tiny
+    // fragment override a full root list.
+    let root_sel = select_canonical_root_peaks(raw_peaks);
+    let warnings = root_sel.warnings;
+    let normalized_raw = root_sel.peaks;
+    let raw_hsqc_count = root_sel.kept_count;
     if raw_hsqc_count == 0 {
         return Err("an HSQC peak list is required to define spin system roots".to_string());
     }
@@ -1369,6 +1392,7 @@ pub fn build_spin_systems_with_options(
         n_roots_dropped_hnco,
         n_nh2_pairs_merged,
         kept_hsqc_indices,
+        warnings: prep.warnings,
     })
 }
 
@@ -2404,5 +2428,41 @@ mod tests {
             "unexpected warning: {:?}",
             prep.warnings
         );
+
+        // Cross-family: a 3-peak `HSQC` fragment must NOT beat a 20-peak `15N-HSQC` list, regardless of order.
+        let mut hsqc_frag = Vec::new();
+        for i in 0..3 {
+            let mut p = Peak::hsqc(7.4 + 0.05 * i as f64, 114.0 + i as f64);
+            p.exp = "HSQC".to_string();
+            hsqc_frag.push(p);
+        }
+        let mut n15_full = Vec::new();
+        for i in 0..20 {
+            let mut p = Peak::hsqc(7.8 + 0.05 * i as f64, 118.0 + 0.4 * i as f64);
+            p.exp = "15N-HSQC".to_string();
+            n15_full.push(p);
+        }
+        for rev in [false, true] {
+            let mut combined = Vec::new();
+            if rev {
+                combined.extend(n15_full.clone());
+                combined.extend(hsqc_frag.clone());
+            } else {
+                combined.extend(hsqc_frag.clone());
+                combined.extend(n15_full.clone());
+            }
+            let sel = select_canonical_root_peaks(&combined);
+            assert_eq!(sel.winner_label.as_deref(), Some("15N-HSQC"));
+            assert_eq!(sel.kept_count, 20);
+            assert_eq!(sel.warnings.len(), 1);
+            assert!(
+                sel.warnings[0].contains("15N-HSQC")
+                    && sel.warnings[0].contains("20 peaks")
+                    && sel.warnings[0].contains("HSQC")
+                    && sel.warnings[0].contains("3 peaks"),
+                "unexpected cross-family warning: {:?}",
+                sel.warnings
+            );
+        }
     }
 }
