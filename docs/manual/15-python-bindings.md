@@ -91,7 +91,7 @@ for sig in pred["h1"]:
 ```
 
 > [!TIP]
-> Pass real arrays produced by `nmrglue` directly into `pick_peaks_2d`, `fit_dosy_1d`, or `fit_1d_multiplets` without intermediate text files. `float64`, `float32`, and integer NumPy arrays are accepted; complex arrays are rejected explicitly for peak/1D fitting (pass `.real` after phasing) and accepted by `process_fid_1d`/`2d`/`3d`.
+> Pass real arrays produced by `nmrglue` directly into `pick_peaks_2d`, `fit_dosy_1d`, or `fit_1d_multiplets` without intermediate text files. `float64`, `float32`, and integer NumPy arrays are accepted; complex arrays are rejected explicitly for peak/1D fitting (pass `.real` after phasing) and accepted by `process_fid_1d`/`2d`/`3d`. When passing raw **Bruker 1D FIDs** from `nmrglue.bruker.read` into `process_fid_1d`, always forward `group_delay` (or load via `ferric_nmr.read_fid` and pass `axes=raw["axes"]`) so the digital-filter delay is removed before FFT. For **NUS 2D/3D** NumPy arrays, pass `nus_schedule=raw["nus_schedule"]`.
 
 ---
 

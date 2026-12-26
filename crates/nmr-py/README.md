@@ -76,6 +76,12 @@ print("19F shift (ppm):", f19[0]["shift_ppm"], "±", f19[0]["sigma_ppm"])
 
 ## Interoperability with `nmrglue`
 
+For **raw 1D Bruker FIDs** loaded via `nmrglue.bruker.read`, pass the digital-filter
+`group_delay` (or use `ferric_nmr.read_fid(dir)` and pass `axes=raw["axes"]`) so the
+causal group delay is removed before FFT — otherwise a raw Bruker FID shows severe
+first-order phase roll. For **non-uniformly sampled (NUS)** 2D/3D arrays, pass
+`nus_schedule=raw["nus_schedule"]`.
+
 ```python
 import nmrglue as ng
 import numpy as np

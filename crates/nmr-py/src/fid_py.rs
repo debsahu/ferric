@@ -4,6 +4,7 @@
 //! Provenance: Original clean-room thin wrapper around `nmr-core` public APIs, matching
 //! `ferric process` CLI defaults (`crates/nmr-cli/src/main.rs`).
 
+use std::io::Read;
 use std::path::Path;
 
 use nmr_core::fid::{
@@ -22,6 +23,31 @@ use pyo3::types::{PyDict, PyList};
 use serde_json::Value;
 
 use crate::{extract_path, json_to_py, require_finite, run_released};
+
+const MAX_ZEROFILL_1D: usize = 1 << 20;
+const MAX_ZEROFILL_2D_AXIS: usize = 1 << 16;
+const MAX_ZEROFILL_2D_TOTAL: u64 = 1 << 26;
+const MAX_ZEROFILL_3D_AXIS: usize = 1 << 14;
+const MAX_ZEROFILL_3D_TOTAL: u64 = 1 << 27;
+
+const ALLOWED_AXIS_KEYS: &[&str] = &[
+    "label",
+    "nucleus",
+    "n_points",
+    "td_raw",
+    "sw_hz",
+    "obs_mhz",
+    "carrier_mhz",
+    "carrier_ppm",
+    "first_ppm",
+    "quadrature",
+    "group_delay",
+    "states_recombined",
+    "conjugate_for_fft",
+    "nus_schedule",
+    "si",
+    "stored_proc",
+];
 
 // ============================================================================
 // Internal metadata & array conversion helpers
@@ -86,6 +112,8 @@ fn fid_axis_to_pydict(
     } else {
         ax.first_ppm - 0.5 * (ax.sw_hz / ax.obs_mhz.max(1.0))
     };
+    let sp_val = serde_json::to_value(&ax.stored_proc)
+        .map_err(|e| PyValueError::new_err(format!("stored_proc serialization error: {e}")))?;
     d.set_item("label", &ax.label)?;
     d.set_item("nucleus", infer_nucleus_from_meta(ax))?;
     d.set_item("n_points", ax.complex_points)?;
@@ -99,6 +127,8 @@ fn fid_axis_to_pydict(
     d.set_item("group_delay", ax.group_delay)?;
     d.set_item("states_recombined", ax.states_recombined)?;
     d.set_item("conjugate_for_fft", ax.conjugate_for_fft)?;
+    d.set_item("si", ax.stored_proc.si)?;
+    d.set_item("stored_proc", json_to_py(py, &sp_val)?)?;
     d.set_item("nus_schedule", nus_schedule.unwrap_or_else(|| py.None()))?;
     Ok(d.into_any().unbind())
 }
@@ -137,6 +167,7 @@ fn default_stored_proc() -> StoredDimProc {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_axis_meta(
     label: &str,
     complex_points: usize,
@@ -145,6 +176,7 @@ fn build_axis_meta(
     carrier_ppm: f64,
     quad_mode: QuadMode,
     group_delay: f64,
+    conjugate_for_fft: bool,
 ) -> PyResult<FidAxisMeta> {
     if complex_points < 2 {
         return Err(PyValueError::new_err(format!(
@@ -186,18 +218,41 @@ fn build_axis_meta(
         quad_mode,
         states_recombined: true,
         group_delay,
-        conjugate_for_fft: true,
+        conjugate_for_fft,
         stored_proc: default_stored_proc(),
     })
 }
 
+fn validate_axis_keys(obj: &Bound<'_, PyDict>, idx: usize) -> PyResult<()> {
+    let mut unknown = Vec::new();
+    for k_obj in obj.keys().iter() {
+        let k: String = k_obj
+            .extract()
+            .map_err(|_| PyTypeError::new_err(format!("axes[{idx}] keys must be strings")))?;
+        if !ALLOWED_AXIS_KEYS.contains(&k.as_str()) {
+            unknown.push(k);
+        }
+    }
+    if !unknown.is_empty() {
+        unknown.sort();
+        return Err(PyValueError::new_err(format!(
+            "unknown key(s) in axes[{idx}]: {}; allowed keys are {:?}",
+            unknown.join(", "),
+            ALLOWED_AXIS_KEYS
+        )));
+    }
+    Ok(())
+}
+
 fn axis_meta_from_dict(
+    py: Python<'_>,
     obj: &Bound<'_, PyDict>,
     idx: usize,
     complex_points: usize,
     default_label: &str,
     default_quad: QuadMode,
 ) -> PyResult<FidAxisMeta> {
+    validate_axis_keys(obj, idx)?;
     let sw_hz: f64 = obj
         .get_item("sw_hz")?
         .ok_or_else(|| PyValueError::new_err(format!("axes[{idx}] missing required key 'sw_hz'")))?
@@ -240,6 +295,10 @@ fn axis_meta_from_dict(
         Some(v) if !v.is_none() => v.extract()?,
         _ => 0.0,
     };
+    let conjugate_for_fft: bool = match obj.get_item("conjugate_for_fft")? {
+        Some(v) if !v.is_none() => v.extract()?,
+        _ => true,
+    };
     let mut meta = build_axis_meta(
         &label,
         complex_points,
@@ -248,10 +307,36 @@ fn axis_meta_from_dict(
         carrier_ppm,
         quad_mode,
         group_delay,
+        conjugate_for_fft,
     )?;
-    if let Some(v) = obj.get_item("conjugate_for_fft")? {
+    if let Some(v) = obj.get_item("first_ppm")? {
         if !v.is_none() {
-            meta.conjugate_for_fft = v.extract()?;
+            let fp: f64 = v.extract()?;
+            meta.first_ppm = require_finite(fp, &format!("first_ppm for axes[{idx}]"))?;
+        }
+    }
+    if let Some(v) = obj.get_item("states_recombined")? {
+        if !v.is_none() {
+            meta.states_recombined = v.extract()?;
+        }
+    }
+    if let Some(v) = obj.get_item("stored_proc")? {
+        if !v.is_none() {
+            let json_mod = py.import_bound("json")?;
+            let dumped: String = json_mod.call_method1("dumps", (v,))?.extract()?;
+            meta.stored_proc = serde_json::from_str(&dumped)
+                .map_err(|e| PyValueError::new_err(format!("invalid stored_proc dict: {e}")))?;
+        }
+    }
+    if let Some(v) = obj.get_item("si")? {
+        if !v.is_none() {
+            let si: usize = v.extract()?;
+            if si < 2 {
+                return Err(PyValueError::new_err(format!(
+                    "si for axes[{idx}] must be >= 2, got {si}"
+                )));
+            }
+            meta.stored_proc.si = Some(si);
         }
     }
     Ok(meta)
@@ -263,150 +348,213 @@ fn c64_to_numpy_c128(data: &[Complex64]) -> Vec<numpy::Complex64> {
         .collect()
 }
 
-fn extract_complex_vec_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Complex64>> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, numpy::Complex64>>() {
-        return Ok(arr.as_array().iter().map(|c| [c.re, c.im]).collect());
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, numpy::Complex32>>() {
-        return Ok(arr
-            .as_array()
-            .iter()
-            .map(|c| [c.re as f64, c.im as f64])
-            .collect());
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
-        return Ok(arr.as_array().iter().map(|&r| [r, 0.0]).collect());
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
-        return Ok(arr.as_array().iter().map(|&r| [r as f64, 0.0]).collect());
-    }
-    if obj.hasattr("astype")? {
-        if let Ok(casted) = obj.call_method1("astype", ("complex128",)) {
-            if let Ok(arr) = casted.extract::<PyReadonlyArray1<'_, numpy::Complex64>>() {
-                return Ok(arr.as_array().iter().map(|c| [c.re, c.im]).collect());
-            }
+fn ensure_all_finite_complex(data: &[Complex64], name: &str) -> PyResult<()> {
+    for (i, &[re, im]) in data.iter().enumerate() {
+        if !re.is_finite() || !im.is_finite() {
+            return Err(PyValueError::new_err(format!(
+                "{name} contains non-finite (NaN/Inf) value at index {i}"
+            )));
         }
     }
-    Err(PyTypeError::new_err(format!(
-        "{name} must be a 1D complex or real NumPy array"
-    )))
+    Ok(())
+}
+
+fn extract_complex_vec_1d(obj: &Bound<'_, PyAny>, name: &str) -> PyResult<Vec<Complex64>> {
+    let out: Vec<Complex64> =
+        if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, numpy::Complex64>>() {
+            arr.as_array().iter().map(|c| [c.re, c.im]).collect()
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, numpy::Complex32>>() {
+            arr.as_array()
+                .iter()
+                .map(|c| [c.re as f64, c.im as f64])
+                .collect()
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f64>>() {
+            arr.as_array().iter().map(|&r| [r, 0.0]).collect()
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, f32>>() {
+            arr.as_array().iter().map(|&r| [r as f64, 0.0]).collect()
+        } else if obj.hasattr("astype")? {
+            let casted = obj.call_method1("astype", ("complex128",)).map_err(|_| {
+                PyTypeError::new_err(format!("{name} must be a 1D complex or real NumPy array"))
+            })?;
+            let arr = casted.extract::<PyReadonlyArray1<'_, numpy::Complex64>>()?;
+            arr.as_array().iter().map(|c| [c.re, c.im]).collect()
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "{name} must be a 1D complex or real NumPy array"
+            )));
+        };
+    ensure_all_finite_complex(&out, name)?;
+    Ok(out)
 }
 
 fn extract_complex_arr_2d(
     obj: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<(Vec<Complex64>, usize, usize)> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, numpy::Complex64>>() {
-        let shape = arr.shape();
-        return Ok((
-            arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
-            shape[0],
-            shape[1],
-        ));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, numpy::Complex32>>() {
-        let shape = arr.shape();
-        return Ok((
-            arr.as_array()
-                .iter()
-                .map(|c| [c.re as f64, c.im as f64])
-                .collect(),
-            shape[0],
-            shape[1],
-        ));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
-        let shape = arr.shape();
-        return Ok((
-            arr.as_array().iter().map(|&r| [r, 0.0]).collect(),
-            shape[0],
-            shape[1],
-        ));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f32>>() {
-        let shape = arr.shape();
-        return Ok((
-            arr.as_array().iter().map(|&r| [r as f64, 0.0]).collect(),
-            shape[0],
-            shape[1],
-        ));
-    }
-    if obj.hasattr("astype")? {
-        if let Ok(casted) = obj.call_method1("astype", ("complex128",)) {
-            if let Ok(arr) = casted.extract::<PyReadonlyArray2<'_, numpy::Complex64>>() {
-                let shape = arr.shape();
-                return Ok((
-                    arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
-                    shape[0],
-                    shape[1],
-                ));
-            }
-        }
-    }
-    Err(PyTypeError::new_err(format!(
-        "{name} must be a 2D complex or real NumPy array"
-    )))
+    let (out, r, c): (Vec<Complex64>, usize, usize) =
+        if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, numpy::Complex64>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
+                shape[0],
+                shape[1],
+            )
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, numpy::Complex32>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array()
+                    .iter()
+                    .map(|c| [c.re as f64, c.im as f64])
+                    .collect(),
+                shape[0],
+                shape[1],
+            )
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f64>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|&r| [r, 0.0]).collect(),
+                shape[0],
+                shape[1],
+            )
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, f32>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|&r| [r as f64, 0.0]).collect(),
+                shape[0],
+                shape[1],
+            )
+        } else if obj.hasattr("astype")? {
+            let casted = obj.call_method1("astype", ("complex128",)).map_err(|_| {
+                PyTypeError::new_err(format!("{name} must be a 2D complex or real NumPy array"))
+            })?;
+            let arr = casted.extract::<PyReadonlyArray2<'_, numpy::Complex64>>()?;
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
+                shape[0],
+                shape[1],
+            )
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "{name} must be a 2D complex or real NumPy array"
+            )));
+        };
+    ensure_all_finite_complex(&out, name)?;
+    Ok((out, r, c))
 }
 
 fn extract_complex_arr_3d(
     obj: &Bound<'_, PyAny>,
     name: &str,
 ) -> PyResult<(Vec<Complex64>, usize, usize, usize)> {
-    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, numpy::Complex64>>() {
+    let (out, z, y, x): (Vec<Complex64>, usize, usize, usize) =
+        if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, numpy::Complex64>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
+                shape[0],
+                shape[1],
+                shape[2],
+            )
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, numpy::Complex32>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array()
+                    .iter()
+                    .map(|c| [c.re as f64, c.im as f64])
+                    .collect(),
+                shape[0],
+                shape[1],
+                shape[2],
+            )
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f64>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|&r| [r, 0.0]).collect(),
+                shape[0],
+                shape[1],
+                shape[2],
+            )
+        } else if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f32>>() {
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|&r| [r as f64, 0.0]).collect(),
+                shape[0],
+                shape[1],
+                shape[2],
+            )
+        } else if obj.hasattr("astype")? {
+            let casted = obj.call_method1("astype", ("complex128",)).map_err(|_| {
+                PyTypeError::new_err(format!("{name} must be a 3D complex or real NumPy array"))
+            })?;
+            let arr = casted.extract::<PyReadonlyArray3<'_, numpy::Complex64>>()?;
+            let shape = arr.shape();
+            (
+                arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
+                shape[0],
+                shape[1],
+                shape[2],
+            )
+        } else {
+            return Err(PyTypeError::new_err(format!(
+                "{name} must be a 3D complex or real NumPy array"
+            )));
+        };
+    ensure_all_finite_complex(&out, name)?;
+    Ok((out, z, y, x))
+}
+
+fn extract_nus_mask_2d(obj: &Bound<'_, PyAny>, n1_cplx: usize) -> PyResult<Vec<bool>> {
+    let mask = if let Ok(arr) = obj.extract::<PyReadonlyArray1<'_, bool>>() {
+        arr.as_array().iter().copied().collect::<Vec<_>>()
+    } else if let Ok(v) = obj.extract::<Vec<bool>>() {
+        v
+    } else {
+        return Err(PyTypeError::new_err(
+            "nus_schedule for 2D FID must be a 1D boolean NumPy array or list of bools",
+        ));
+    };
+    if mask.len() != n1_cplx {
+        return Err(PyValueError::new_err(format!(
+            "2D nus_schedule length ({}) must match indirect complex points ({n1_cplx})",
+            mask.len()
+        )));
+    }
+    Ok(mask)
+}
+
+fn extract_nus_mask_3d(
+    obj: &Bound<'_, PyAny>,
+    n2_cplx: usize,
+    n1_cplx: usize,
+) -> PyResult<Vec<bool>> {
+    let (mask, r, c) = if let Ok(arr) = obj.extract::<PyReadonlyArray2<'_, bool>>() {
         let shape = arr.shape();
-        return Ok((
-            arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
+        (
+            arr.as_array().iter().copied().collect::<Vec<_>>(),
             shape[0],
             shape[1],
-            shape[2],
-        ));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, numpy::Complex32>>() {
-        let shape = arr.shape();
-        return Ok((
-            arr.as_array()
-                .iter()
-                .map(|c| [c.re as f64, c.im as f64])
-                .collect(),
-            shape[0],
-            shape[1],
-            shape[2],
-        ));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f64>>() {
-        let shape = arr.shape();
-        return Ok((
-            arr.as_array().iter().map(|&r| [r, 0.0]).collect(),
-            shape[0],
-            shape[1],
-            shape[2],
-        ));
-    }
-    if let Ok(arr) = obj.extract::<PyReadonlyArray3<'_, f32>>() {
-        let shape = arr.shape();
-        return Ok((
-            arr.as_array().iter().map(|&r| [r as f64, 0.0]).collect(),
-            shape[0],
-            shape[1],
-            shape[2],
-        ));
-    }
-    if obj.hasattr("astype")? {
-        if let Ok(casted) = obj.call_method1("astype", ("complex128",)) {
-            if let Ok(arr) = casted.extract::<PyReadonlyArray3<'_, numpy::Complex64>>() {
-                let shape = arr.shape();
-                return Ok((
-                    arr.as_array().iter().map(|c| [c.re, c.im]).collect(),
-                    shape[0],
-                    shape[1],
-                    shape[2],
-                ));
-            }
+        )
+    } else if let Ok(rows) = obj.extract::<Vec<Vec<bool>>>() {
+        let r = rows.len();
+        let c = rows.first().map_or(0, Vec::len);
+        if rows.iter().any(|row| row.len() != c) {
+            return Err(PyValueError::new_err(
+                "3D nus_schedule rows must all have equal length",
+            ));
         }
+        (rows.into_iter().flatten().collect::<Vec<_>>(), r, c)
+    } else {
+        return Err(PyTypeError::new_err(
+            "nus_schedule for 3D FID must be a 2D boolean NumPy array or nested list of bools",
+        ));
+    };
+    if r != n2_cplx || c != n1_cplx {
+        return Err(PyValueError::new_err(format!(
+            "3D nus_schedule shape ({r}, {c}) must match indirect complex shape ({n2_cplx}, {n1_cplx})"
+        )));
     }
-    Err(PyTypeError::new_err(format!(
-        "{name} must be a 3D complex or real NumPy array"
-    )))
+    Ok(mask)
 }
 
 fn is_path_like(py: Python<'_>, obj: &Bound<'_, PyAny>) -> bool {
@@ -427,13 +575,74 @@ fn is_ucsf_file(path: &Path) -> bool {
         return true;
     }
     if let Ok(mut f) = std::fs::File::open(path) {
-        use std::io::Read;
         let mut magic = [0u8; 8];
         if f.read_exact(&mut magic).is_ok() {
             return &magic == b"UCSF NMR";
         }
     }
     false
+}
+
+fn detect_spectrum_ndim(path: &Path) -> PyResult<Option<usize>> {
+    if path.is_dir() {
+        let has_3 = path.join("proc3s").is_file() || path.join("3rrr").is_file();
+        let has_2 = path.join("proc2s").is_file() || path.join("2rr").is_file();
+        return Ok(Some(if has_3 {
+            3
+        } else if has_2 {
+            2
+        } else {
+            1
+        }));
+    }
+    if let Some(fname) = path.file_name().and_then(|s| s.to_str()) {
+        if fname == "2rr" {
+            return Ok(Some(2));
+        }
+        if fname == "3rrr" {
+            return Ok(Some(3));
+        }
+    }
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| PyIOError::new_err(format!("failed to open {}: {e}", path.display())))?;
+    let mut head = [0u8; 2048];
+    let n = f
+        .read(&mut head)
+        .map_err(|e| PyIOError::new_err(format!("failed to read {}: {e}", path.display())))?;
+    let buf = &head[..n];
+    if buf.len() >= 11 && &buf[..8] == b"UCSF NMR" {
+        return Ok(Some(buf[10] as usize));
+    }
+    if buf.len() >= 40 {
+        let read_f32_le = |off: usize| f32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+        let read_f32_be = |off: usize| f32::from_be_bytes(buf[off..off + 4].try_into().unwrap());
+        let order_le = read_f32_le(8);
+        let order_be = read_f32_be(8);
+        let dim = if (order_le - 2.3456789).abs() < 0.01 {
+            read_f32_le(36).round() as usize
+        } else if (order_be - 2.3456789).abs() < 0.01 {
+            read_f32_be(36).round() as usize
+        } else {
+            0
+        };
+        if dim == 2 || dim == 3 {
+            return Ok(Some(dim));
+        }
+    }
+    Ok(None)
+}
+
+fn infer_3d_exp_from_path(path: &Path) -> Option<String> {
+    let hay = path.to_string_lossy().to_ascii_uppercase();
+    for label in [
+        "CBCACONH", "HNCOCA", "HNCACO", "HNCACB", "HNCAHA", "HBHACONH", "CBCACON", "CCCOCON",
+        "CCCON", "CANCO", "NCACO", "HNCO", "HNCA",
+    ] {
+        if hay.contains(label) {
+            return Some(label.to_string());
+        }
+    }
+    None
 }
 
 fn load_recipe_override(
@@ -481,11 +690,15 @@ fn apply_nus_method(recipe: &mut ProcessingRecipe, nus_method: &str) -> PyResult
     }
 }
 
-fn validate_zerofill_arg(zf: Option<usize>, dim_name: &str) -> PyResult<Option<usize>> {
+fn validate_zerofill_arg(
+    zf: Option<usize>,
+    dim_name: &str,
+    max_dim: usize,
+) -> PyResult<Option<usize>> {
     if let Some(n) = zf {
-        if n < 2 {
+        if n < 2 || n > max_dim {
             return Err(PyValueError::new_err(format!(
-                "zerofill for {dim_name} must be >= 2, got {n}"
+                "zerofill for {dim_name} must be in 2..={max_dim}, got {n}"
             )));
         }
         Ok(Some(n))
@@ -542,13 +755,8 @@ fn read_fid_title(path: &Path) -> String {
 
 /// Read a raw 1D, 2D, or 3D Bruker or Varian FID directory into NumPy arrays and metadata.
 ///
-/// Args:
-///     path: Path (`str` or `os.PathLike`) to the FID directory.
-///     allow_truncated: If `True`, zero-fill missing indirect traces instead of failing.
-///
-/// Returns:
-///     Dict with `ndim`, `vendor`, `name`, `pulprog`, `title`, `data` (`complex128`
-///     NumPy array), `axes`, `nus_schedule`, and `truncated_traces`.
+/// The returned `axes` dicts include `group_delay`, `conjugate_for_fft`, `si`, and
+/// `stored_proc` so they can be passed directly into `process_fid_1d`/`2d`/`3d`.
 #[pyfunction]
 #[pyo3(signature = (path, *, allow_truncated=false))]
 pub fn read_fid(
@@ -641,16 +849,26 @@ pub fn read_fid(
 }
 
 /// Process a 1D FID directory or 1D NumPy array into `(ppm, intensity)`.
+///
+/// For raw NumPy arrays, pass either `axes=raw["axes"]` (preserving Bruker digital-filter
+/// `group_delay`, `conjugate_for_fft`, `nucleus`, and stored `si`) or explicit `sw_hz`,
+/// `obs_mhz`, `carrier_ppm`, and optional `group_delay` / `conjugate_for_fft` / `nucleus`.
+/// When `recipe` is supplied, `auto_phase=None` and `baseline=None` preserve the recipe's
+/// phase and baseline settings; explicit `True`/`False` values always override.
 #[pyfunction]
 #[pyo3(signature = (
     fid_or_path,
     *,
+    axes=None,
     sw_hz=None,
     obs_mhz=None,
     carrier_ppm=None,
+    group_delay=None,
+    conjugate_for_fft=None,
+    nucleus=None,
     zerofill=None,
-    auto_phase=true,
-    baseline=true,
+    auto_phase=None,
+    baseline=None,
     ph0_deg=None,
     ph1_deg=None,
     recipe=None,
@@ -660,12 +878,16 @@ pub fn read_fid(
 pub fn process_fid_1d(
     py: Python<'_>,
     fid_or_path: &Bound<'_, PyAny>,
+    axes: Option<&Bound<'_, PyList>>,
     sw_hz: Option<f64>,
     obs_mhz: Option<f64>,
     carrier_ppm: Option<f64>,
+    group_delay: Option<f64>,
+    conjugate_for_fft: Option<bool>,
+    nucleus: Option<&str>,
     zerofill: Option<usize>,
-    auto_phase: bool,
-    baseline: bool,
+    auto_phase: Option<bool>,
+    baseline: Option<bool>,
     ph0_deg: Option<f64>,
     ph1_deg: Option<f64>,
     recipe: Option<&Bound<'_, PyAny>>,
@@ -677,14 +899,29 @@ pub fn process_fid_1d(
     if let Some(p1) = ph1_deg {
         require_finite(p1, "ph1_deg")?;
     }
-    let zf = validate_zerofill_arg(zerofill, "1D FID")?;
+    let zf = validate_zerofill_arg(zerofill, "1D FID", MAX_ZEROFILL_1D)?;
     let recipe_override = load_recipe_override(py, recipe)?;
 
     let fid1: Fid1D = if is_path_like(py, fid_or_path) {
+        if axes.is_some()
+            || sw_hz.is_some()
+            || obs_mhz.is_some()
+            || carrier_ppm.is_some()
+            || group_delay.is_some()
+            || conjugate_for_fft.is_some()
+            || nucleus.is_some()
+        {
+            return Err(PyValueError::new_err(
+                "axes, sw_hz, obs_mhz, carrier_ppm, group_delay, conjugate_for_fft, and nucleus cannot be passed with a FID directory path",
+            ));
+        }
         let path_str = extract_path(py, fid_or_path, "fid_or_path")?;
         run_released(py, move || {
             match fid::read_fid_auto_opts(&path_str, allow_truncated).map_err(PyIOError::new_err)? {
-                RawFid::Dim1(f) => Ok(f),
+                RawFid::Dim1(f) => {
+                    ensure_all_finite_complex(&f.data, "1D FID")?;
+                    Ok(f)
+                }
                 RawFid::Dim2(_) => Err(PyValueError::new_err(
                     "expected a 1D FID directory, got 2D FID (use process_fid_2d)",
                 )),
@@ -695,16 +932,59 @@ pub fn process_fid_1d(
         })?
     } else {
         let data = extract_complex_vec_1d(fid_or_path, "fid_or_path")?;
-        let sw = sw_hz.ok_or_else(|| {
-            PyValueError::new_err("sw_hz is required when passing a raw 1D NumPy FID array")
-        })?;
-        let obs = obs_mhz.ok_or_else(|| {
-            PyValueError::new_err("obs_mhz is required when passing a raw 1D NumPy FID array")
-        })?;
-        let car = carrier_ppm.ok_or_else(|| {
-            PyValueError::new_err("carrier_ppm is required when passing a raw 1D NumPy FID array")
-        })?;
-        let ax = build_axis_meta("1H", data.len(), sw, obs, car, QuadMode::Dqd, 0.0)?;
+        let ax = if let Some(ax_list) = axes {
+            if ax_list.len() != 1 {
+                return Err(PyValueError::new_err(format!(
+                    "axes must have length 1 for 1D FID, got {}",
+                    ax_list.len()
+                )));
+            }
+            let ax0 = ax_list
+                .get_item(0)?
+                .downcast_into::<PyDict>()
+                .map_err(|_| PyTypeError::new_err("axes[0] must be a dict"))?;
+            let mut m = axis_meta_from_dict(py, &ax0, 0, data.len(), "1H", QuadMode::Dqd)?;
+            if let Some(gd) = group_delay {
+                require_finite(gd, "group_delay")?;
+                if gd < 0.0 {
+                    return Err(PyValueError::new_err("group_delay must be >= 0"));
+                }
+                m.group_delay = gd;
+            }
+            if let Some(conj) = conjugate_for_fft {
+                m.conjugate_for_fft = conj;
+            }
+            if let Some(nuc) = nucleus {
+                m.label = nuc.to_string();
+            }
+            m
+        } else {
+            let sw = sw_hz.ok_or_else(|| {
+                PyValueError::new_err(
+                    "sw_hz (or axes=raw['axes']) is required when passing a raw 1D NumPy FID array",
+                )
+            })?;
+            let obs = obs_mhz.ok_or_else(|| {
+                PyValueError::new_err(
+                    "obs_mhz (or axes=raw['axes']) is required when passing a raw 1D NumPy FID array",
+                )
+            })?;
+            let car = carrier_ppm.ok_or_else(|| {
+                PyValueError::new_err(
+                    "carrier_ppm (or axes=raw['axes']) is required when passing a raw 1D NumPy FID array",
+                )
+            })?;
+            build_axis_meta(
+                nucleus.unwrap_or("1H"),
+                data.len(),
+                sw,
+                obs,
+                car,
+                QuadMode::Dqd,
+                group_delay.unwrap_or(0.0),
+                conjugate_for_fft.unwrap_or(true),
+            )?
+        };
         Fid1D {
             name: "array_1d".to_string(),
             vendor: FidVendor::Bruker,
@@ -716,6 +996,7 @@ pub fn process_fid_1d(
 
     let vendor = vendor_str(fid1.vendor).to_string();
     let pulprog = fid1.pulse_program.clone();
+    let group_delay_used = fid1.axis_x.group_delay;
     let (ax_out, vals, rec_out) = run_released(py, move || {
         let has_recipe = recipe_override.is_some();
         let mut rec = recipe_override.unwrap_or_else(|| ProcessingRecipe::from_fid_1d(&fid1));
@@ -730,22 +1011,41 @@ pub fn process_fid_1d(
         }
         if let Some(n) = zf {
             rec.dims[0].si = n;
+        } else if rec.dims[0].si > MAX_ZEROFILL_1D {
+            return Err(PyValueError::new_err(format!(
+                "recipe si ({}) exceeds maximum 1D limit ({MAX_ZEROFILL_1D})",
+                rec.dims[0].si
+            )));
         }
         match (ph0_deg, ph1_deg) {
             (Some(p0), Some(p1)) => rec.dims[0].set_explicit_phase(p0, p1),
             (Some(p0), None) => rec.dims[0].set_explicit_phase(p0, 0.0),
             (None, Some(p1)) => rec.dims[0].set_explicit_phase(0.0, p1),
             (None, None) => {
-                if auto_phase {
+                let want_auto = auto_phase.unwrap_or(!has_recipe);
+                if want_auto {
                     rec.dims[0].set_auto_phase();
+                } else if auto_phase == Some(false)
+                    && matches!(
+                        rec.dims[0].phase_source,
+                        PhaseSource::Auto | PhaseSource::AutoChen2002
+                    )
+                {
+                    rec.dims[0].phase_source = PhaseSource::DefaultZero;
+                    rec.dims[0].p0_deg = Some(0.0);
+                    rec.dims[0].p1_deg = Some(0.0);
                 }
             }
         }
-        rec.dims[0].baseline = if baseline {
-            Some(BaselineConfig::default())
-        } else {
-            None
-        };
+        match baseline {
+            Some(true) => rec.dims[0].baseline = Some(BaselineConfig::default()),
+            Some(false) => rec.dims[0].baseline = None,
+            None => {
+                if !has_recipe {
+                    rec.dims[0].baseline = Some(BaselineConfig::default());
+                }
+            }
+        }
         let (ax, y_f32) =
             process::process_fid_1d_mut(&fid1, &mut rec).map_err(PyValueError::new_err)?;
         let y_f64: Vec<f64> = y_f32.into_iter().map(f64::from).collect();
@@ -761,6 +1061,7 @@ pub fn process_fid_1d(
     meta.set_item("first_ppm", ax_out.first_ppm)?;
     meta.set_item("step_ppm", ax_out.step_ppm)?;
     meta.set_item("size", ax_out.size)?;
+    meta.set_item("group_delay", group_delay_used)?;
     meta.set_item("p0_deg", rec_out.dims[0].p0_deg)?;
     meta.set_item("p1_deg", rec_out.dims[0].p1_deg)?;
 
@@ -775,12 +1076,14 @@ pub fn process_fid_1d(
 /// Process a 2D FID directory or 2D hypercomplex NumPy array into a `Spectrum2D` dict.
 ///
 /// Defaults match `ferric process` (when `auto_phase=None`, stored/`FnMODE` phases are kept;
-/// pass `auto_phase=True` to force blind automatic phasing).
+/// pass `auto_phase=True` to force blind automatic phasing). For NUS NumPy arrays, pass
+/// `nus_schedule=raw["nus_schedule"]`.
 #[pyfunction]
 #[pyo3(signature = (
     fid_or_path,
     *,
     axes=None,
+    nus_schedule=None,
     nus_method="ist",
     zerofill=None,
     auto_phase=None,
@@ -792,22 +1095,38 @@ pub fn process_fid_2d(
     py: Python<'_>,
     fid_or_path: &Bound<'_, PyAny>,
     axes: Option<&Bound<'_, PyList>>,
+    nus_schedule: Option<&Bound<'_, PyAny>>,
     nus_method: &str,
     zerofill: Option<(usize, usize)>,
     auto_phase: Option<bool>,
     recipe: Option<&Bound<'_, PyAny>>,
     allow_truncated: bool,
 ) -> PyResult<PyObject> {
-    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "2D axis_x")?;
-    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "2D axis_y")?;
+    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "2D axis_x", MAX_ZEROFILL_2D_AXIS)?;
+    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "2D axis_y", MAX_ZEROFILL_2D_AXIS)?;
+    if let (Some(x), Some(y)) = (zf_x, zf_y) {
+        if (x as u64) * (y as u64) > MAX_ZEROFILL_2D_TOTAL {
+            return Err(PyValueError::new_err(format!(
+                "2D zerofill ({x}, {y}) exceeds total element cap ({MAX_ZEROFILL_2D_TOTAL})"
+            )));
+        }
+    }
     let nus_owned = nus_method.to_string();
     let recipe_override = load_recipe_override(py, recipe)?;
 
     let fid2: Fid2D = if is_path_like(py, fid_or_path) {
+        if axes.is_some() || nus_schedule.is_some() {
+            return Err(PyValueError::new_err(
+                "axes and nus_schedule cannot be passed with a FID directory path",
+            ));
+        }
         let path_str = extract_path(py, fid_or_path, "fid_or_path")?;
         run_released(py, move || {
             match fid::read_fid_auto_opts(&path_str, allow_truncated).map_err(PyIOError::new_err)? {
-                RawFid::Dim2(f) => Ok(f),
+                RawFid::Dim2(f) => {
+                    ensure_all_finite_complex(&f.data, "2D FID")?;
+                    Ok(f)
+                }
                 RawFid::Dim1(_) => Err(PyValueError::new_err(
                     "expected a 2D FID directory, got 1D FID (use process_fid_1d)",
                 )),
@@ -841,8 +1160,17 @@ pub fn process_fid_2d(
             .get_item(1)?
             .downcast_into::<PyDict>()
             .map_err(|_| PyTypeError::new_err("axes[1] must be a dict"))?;
-        let axis_x = axis_meta_from_dict(&ax0, 0, n0, "1H", QuadMode::Dqd)?;
-        let axis_y = axis_meta_from_dict(&ax1, 1, n1_cplx, "15N", QuadMode::States)?;
+        let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd)?;
+        let axis_y = axis_meta_from_dict(py, &ax1, 1, n1_cplx, "15N", QuadMode::States)?;
+        let nus_mask = match nus_schedule {
+            Some(ns) if !ns.is_none() => Some(extract_nus_mask_2d(ns, n1_cplx)?),
+            _ => None,
+        };
+        if nus_mask.is_none() && recipe_override.as_ref().is_some_and(|r| r.nus.is_some()) {
+            return Err(PyValueError::new_err(
+                "recipe contains a 'nus' section; nus_schedule is required for raw 2D NumPy array inputs",
+            ));
+        }
         Fid2D {
             name: "array_2d".to_string(),
             vendor: FidVendor::Bruker,
@@ -850,7 +1178,7 @@ pub fn process_fid_2d(
             axis_x,
             axis_y,
             data,
-            nus_mask: None,
+            nus_mask,
             truncated_traces: None,
         }
     };
@@ -872,6 +1200,12 @@ pub fn process_fid_2d(
         }
         if let Some(n) = zf_y {
             rec.dims[1].si = n;
+        }
+        if (rec.dims[0].si as u64) * (rec.dims[1].si as u64) > MAX_ZEROFILL_2D_TOTAL {
+            return Err(PyValueError::new_err(format!(
+                "2D recipe si ({}, {}) exceeds total element cap ({MAX_ZEROFILL_2D_TOTAL})",
+                rec.dims[0].si, rec.dims[1].si
+            )));
         }
         match auto_phase {
             Some(true) => rec.set_auto_phase(),
@@ -917,12 +1251,14 @@ pub fn process_fid_2d(
 /// Process a 3D FID directory or 3D hypercomplex NumPy array into a `Spectrum3D` dict.
 ///
 /// Defaults match `ferric process` (when `auto_phase=None`, stored/`FnMODE` phases are kept;
-/// pass `auto_phase=True` to force blind automatic phasing).
+/// pass `auto_phase=True` to force blind automatic phasing). For NUS NumPy arrays, pass
+/// `nus_schedule=raw["nus_schedule"]`.
 #[pyfunction]
 #[pyo3(signature = (
     fid_or_path,
     *,
     axes=None,
+    nus_schedule=None,
     exp_hint=None,
     nus_method="ist",
     zerofill=None,
@@ -935,6 +1271,7 @@ pub fn process_fid_3d(
     py: Python<'_>,
     fid_or_path: &Bound<'_, PyAny>,
     axes: Option<&Bound<'_, PyList>>,
+    nus_schedule: Option<&Bound<'_, PyAny>>,
     exp_hint: Option<&str>,
     nus_method: &str,
     zerofill: Option<(usize, usize, usize)>,
@@ -942,18 +1279,33 @@ pub fn process_fid_3d(
     recipe: Option<&Bound<'_, PyAny>>,
     allow_truncated: bool,
 ) -> PyResult<PyObject> {
-    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "3D axis_x")?;
-    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "3D axis_y")?;
-    let zf_z = validate_zerofill_arg(zerofill.map(|z| z.2), "3D axis_z")?;
+    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "3D axis_x", MAX_ZEROFILL_3D_AXIS)?;
+    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "3D axis_y", MAX_ZEROFILL_3D_AXIS)?;
+    let zf_z = validate_zerofill_arg(zerofill.map(|z| z.2), "3D axis_z", MAX_ZEROFILL_3D_AXIS)?;
+    if let (Some(x), Some(y), Some(z)) = (zf_x, zf_y, zf_z) {
+        if (x as u64) * (y as u64) * (z as u64) > MAX_ZEROFILL_3D_TOTAL {
+            return Err(PyValueError::new_err(format!(
+                "3D zerofill ({x}, {y}, {z}) exceeds total element cap ({MAX_ZEROFILL_3D_TOTAL})"
+            )));
+        }
+    }
     let nus_owned = nus_method.to_string();
     let exp_hint_owned = exp_hint.map(str::to_string);
     let recipe_override = load_recipe_override(py, recipe)?;
 
     let fid3: Fid3D = if is_path_like(py, fid_or_path) {
+        if axes.is_some() || nus_schedule.is_some() {
+            return Err(PyValueError::new_err(
+                "axes and nus_schedule cannot be passed with a FID directory path",
+            ));
+        }
         let path_str = extract_path(py, fid_or_path, "fid_or_path")?;
         run_released(py, move || {
             match fid::read_fid_auto_opts(&path_str, allow_truncated).map_err(PyIOError::new_err)? {
-                RawFid::Dim3(f) => Ok(f),
+                RawFid::Dim3(f) => {
+                    ensure_all_finite_complex(&f.data, "3D FID")?;
+                    Ok(f)
+                }
                 RawFid::Dim1(_) => Err(PyValueError::new_err(
                     "expected a 3D FID directory, got 1D FID (use process_fid_1d)",
                 )),
@@ -992,9 +1344,19 @@ pub fn process_fid_3d(
             .get_item(2)?
             .downcast_into::<PyDict>()
             .map_err(|_| PyTypeError::new_err("axes[2] must be a dict"))?;
-        let axis_x = axis_meta_from_dict(&ax0, 0, n0, "1H", QuadMode::Dqd)?;
-        let axis_y = axis_meta_from_dict(&ax1, 1, n1_rows / 2, "15N", QuadMode::States)?;
-        let axis_z = axis_meta_from_dict(&ax2, 2, n2_rows / 2, "13C", QuadMode::States)?;
+        let (n2_cplx, n1_cplx) = (n2_rows / 2, n1_rows / 2);
+        let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd)?;
+        let axis_y = axis_meta_from_dict(py, &ax1, 1, n1_cplx, "15N", QuadMode::States)?;
+        let axis_z = axis_meta_from_dict(py, &ax2, 2, n2_cplx, "13C", QuadMode::States)?;
+        let nus_mask = match nus_schedule {
+            Some(ns) if !ns.is_none() => Some(extract_nus_mask_3d(ns, n2_cplx, n1_cplx)?),
+            _ => None,
+        };
+        if nus_mask.is_none() && recipe_override.as_ref().is_some_and(|r| r.nus.is_some()) {
+            return Err(PyValueError::new_err(
+                "recipe contains a 'nus' section; nus_schedule is required for raw 3D NumPy array inputs",
+            ));
+        }
         Fid3D {
             name: "array_3d".to_string(),
             vendor: FidVendor::Bruker,
@@ -1003,7 +1365,7 @@ pub fn process_fid_3d(
             axis_y,
             axis_z,
             data,
-            nus_mask: None,
+            nus_mask,
             truncated_traces: None,
         }
     };
@@ -1029,6 +1391,14 @@ pub fn process_fid_3d(
         }
         if let Some(n) = zf_z {
             rec.dims[2].si = n;
+        }
+        if (rec.dims[0].si as u64) * (rec.dims[1].si as u64) * (rec.dims[2].si as u64)
+            > MAX_ZEROFILL_3D_TOTAL
+        {
+            return Err(PyValueError::new_err(format!(
+                "3D recipe si ({}, {}, {}) exceeds total element cap ({MAX_ZEROFILL_3D_TOTAL})",
+                rec.dims[0].si, rec.dims[1].si, rec.dims[2].si
+            )));
         }
         match auto_phase {
             Some(true) => rec.set_auto_phase(),
@@ -1081,6 +1451,13 @@ pub fn read_spectrum_2d(py: Python<'_>, path: &Bound<'_, PyAny>) -> PyResult<PyO
     let path_str = extract_path(py, path, "path")?;
     let spec = run_released(py, move || {
         let p = Path::new(&path_str);
+        if let Some(ndim) = detect_spectrum_ndim(p)? {
+            if ndim != 2 {
+                return Err(PyValueError::new_err(format!(
+                    "expected a 2D spectrum, got {ndim}D file/directory: {path_str}"
+                )));
+            }
+        }
         if p.is_dir() {
             spectrum::read_bruker_pdata_2d(p)
         } else if p.file_name().and_then(|s| s.to_str()) == Some("2rr") {
@@ -1104,9 +1481,23 @@ pub fn read_spectrum_3d(
     exp: Option<&str>,
 ) -> PyResult<PyObject> {
     let path_str = extract_path(py, path, "path")?;
-    let exp_owned = exp.unwrap_or("HNCO").trim().to_ascii_uppercase();
+    let exp_opt = exp.map(|s| s.trim().to_ascii_uppercase());
     let spec = run_released(py, move || {
         let p = Path::new(&path_str);
+        if let Some(ndim) = detect_spectrum_ndim(p)? {
+            if ndim != 3 {
+                return Err(PyValueError::new_err(format!(
+                    "expected a 3D spectrum, got {ndim}D file/directory: {path_str}"
+                )));
+            }
+        }
+        let exp_owned = exp_opt
+            .or_else(|| infer_3d_exp_from_path(p))
+            .ok_or_else(|| {
+                PyValueError::new_err(
+                    "could not infer 3D experiment label from path; please pass exp=...",
+                )
+            })?;
         if p.is_dir() {
             spectrum::read_bruker_pdata_3d(p, &exp_owned)
         } else if p.file_name().and_then(|s| s.to_str()) == Some("3rrr") {

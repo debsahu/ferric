@@ -11,6 +11,7 @@ use nmr_core::joint_idp_solver::{
     JointIdpDataset,
 };
 use nmr_core::peaks::{self, Peak};
+use nmr_core::sequence;
 use nmr_core::spinsystems::HncacbPolarity;
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
@@ -89,10 +90,19 @@ fn parse_cas_spectra(obj_opt: Option<&Bound<'_, PyList>>) -> PyResult<Vec<CasSpe
                 )));
             }
         };
-        let residues: Vec<String> = d
+        let raw_residues: Vec<String> = d
             .get_item("residues")?
             .ok_or_else(|| PyValueError::new_err(format!("cas_spectra[{idx}] missing 'residues'")))?
             .extract()?;
+        let mut residues = Vec::with_capacity(raw_residues.len());
+        for r in &raw_residues {
+            let norm = sequence::normalize_three_letter_residue(r).ok_or_else(|| {
+                PyValueError::new_err(format!(
+                    "cas_spectra[{idx}] contains unknown residue name {r:?}"
+                ))
+            })?;
+            residues.push(norm.to_string());
+        }
         let peaks_obj = d
             .get_item("peaks")?
             .ok_or_else(|| PyValueError::new_err(format!("cas_spectra[{idx}] missing 'peaks'")))?;
@@ -121,10 +131,7 @@ fn parse_cas_spectra(obj_opt: Option<&Bound<'_, PyList>>) -> PyResult<Vec<CasSpe
         out.push(CasSpectrum {
             name,
             mode,
-            residues: residues
-                .into_iter()
-                .map(|r| r.trim().to_ascii_uppercase())
-                .collect(),
+            residues,
             peaks,
         });
     }
@@ -215,66 +222,77 @@ pub fn run_assign_idp_joint(
         let ht = height_opt.unwrap_or(1.0);
         let vol = volume_opt.unwrap_or(ht);
 
+        if let Some(c13_exp) = C13DetectedExp::from_name(&raw_exp) {
+            match c13_exp {
+                C13DetectedExp::Con2D => {
+                    let c_prev = c_prev_opt.or(c_opt).ok_or_else(|| {
+                        PyValueError::new_err("CON peak requires 'c' or 'c_prev' (13C' ppm)")
+                    })?;
+                    let n_curr = n_opt
+                        .ok_or_else(|| PyValueError::new_err("CON peak requires 'n' (15N ppm)"))?;
+                    c13_ds.con_roots.push(Con2DPeak {
+                        c_prev_ppm: c_prev,
+                        n_curr_ppm: n_curr,
+                        height: ht,
+                        volume: vol,
+                        is_proline_imino_region: n_curr >= 131.5,
+                        deconvolved_from_cluster: false,
+                    });
+                }
+                C13DetectedExp::Caco2D => {
+                    let c_curr = c_opt.or(c_prev_opt).ok_or_else(|| {
+                        PyValueError::new_err("CACO peak requires 'c' (carbonyl 13C' ppm)")
+                    })?;
+                    let ca_curr = ca_opt.ok_or_else(|| {
+                        PyValueError::new_err("CACO peak requires 'ca' (13CA ppm)")
+                    })?;
+                    c13_ds.caco_peaks.push(Caco2DPeak {
+                        c_curr_ppm: c_curr,
+                        ca_curr_ppm: ca_curr,
+                        sign,
+                        height: ht,
+                        volume: vol,
+                        kind: caco_kind_from_shift(ca_curr, sign),
+                    });
+                }
+                exp_kind => {
+                    let c_prime = c_prev_opt.or(c_opt).ok_or_else(|| {
+                        PyValueError::new_err(format!("{raw_exp} peak requires 'c_prev' or 'c'"))
+                    })?;
+                    let n_ppm = n_opt.ok_or_else(|| {
+                        PyValueError::new_err(format!("{raw_exp} peak requires 'n'"))
+                    })?;
+                    let c_ind = if exp_kind == C13DetectedExp::Canco3D {
+                        ca_opt
+                            .or(if c_prev_opt.is_some() { c_opt } else { None })
+                            .ok_or_else(|| {
+                                PyValueError::new_err(format!(
+                                    "{raw_exp} peak requires two carbon shifts: 'c_prev' (or 'c') and 'ca' (indirect 13C ppm)"
+                                ))
+                            })?
+                    } else {
+                        ca_opt.or(c_opt).ok_or_else(|| {
+                            PyValueError::new_err(format!(
+                                "{raw_exp} peak requires 'ca' (indirect 13C ppm) or 'c'"
+                            ))
+                        })?
+                    };
+                    c13_ds.strip_peaks.push(C13Strip3DPeak {
+                        exp: exp_kind,
+                        c_prime_ppm: c_prime,
+                        n_ppm,
+                        c_indirect_ppm: c_ind,
+                        sign,
+                        height: ht,
+                        volume: vol,
+                        anchor_root_idx: None,
+                    });
+                }
+            }
+            continue;
+        }
+
         match norm.as_str() {
-            "CON" | "2DCON" | "CON2D" => {
-                let c_prev = c_prev_opt.or(c_opt).ok_or_else(|| {
-                    PyValueError::new_err("CON peak requires 'c' or 'c_prev' (13C' ppm)")
-                })?;
-                let n_curr = n_opt
-                    .ok_or_else(|| PyValueError::new_err("CON peak requires 'n' (15N ppm)"))?;
-                c13_ds.con_roots.push(Con2DPeak {
-                    c_prev_ppm: c_prev,
-                    n_curr_ppm: n_curr,
-                    height: ht,
-                    volume: vol,
-                    is_proline_imino_region: n_curr >= 131.5,
-                    deconvolved_from_cluster: false,
-                });
-            }
-            "CACO" | "2DCACO" | "CACO2D" => {
-                let c_curr = c_opt.or(c_prev_opt).ok_or_else(|| {
-                    PyValueError::new_err("CACO peak requires 'c' (carbonyl 13C' ppm)")
-                })?;
-                let ca_curr = ca_opt
-                    .ok_or_else(|| PyValueError::new_err("CACO peak requires 'ca' (13CA ppm)"))?;
-                c13_ds.caco_peaks.push(Caco2DPeak {
-                    c_curr_ppm: c_curr,
-                    ca_curr_ppm: ca_curr,
-                    sign,
-                    height: ht,
-                    volume: vol,
-                    kind: caco_kind_from_shift(ca_curr, sign),
-                });
-            }
-            "CANCO" | "CBCACON" | "CBCACO" | "HCCCON" | "CCCON" | "CCCCON" | "NCACO" => {
-                let exp_kind = match norm.as_str() {
-                    "CANCO" => C13DetectedExp::Canco3D,
-                    "CBCACON" | "CBCACO" => C13DetectedExp::Cbcaco3D,
-                    "HCCCON" | "CCCON" | "CCCCON" => C13DetectedExp::Cccon3D,
-                    "NCACO" => C13DetectedExp::Ncaco3D,
-                    _ => unreachable!(),
-                };
-                let c_prime = c_prev_opt.or(c_opt).ok_or_else(|| {
-                    PyValueError::new_err(format!("{raw_exp} peak requires 'c_prev' or 'c'"))
-                })?;
-                let n_ppm = n_opt
-                    .ok_or_else(|| PyValueError::new_err(format!("{raw_exp} peak requires 'n'")))?;
-                let c_ind = ca_opt.or(c_opt).ok_or_else(|| {
-                    PyValueError::new_err(format!(
-                        "{raw_exp} peak requires 'ca' (indirect 13C ppm) or 'c'"
-                    ))
-                })?;
-                c13_ds.strip_peaks.push(C13Strip3DPeak {
-                    exp: exp_kind,
-                    c_prime_ppm: c_prime,
-                    n_ppm,
-                    c_indirect_ppm: c_ind,
-                    sign,
-                    height: ht,
-                    volume: vol,
-                    anchor_root_idx: None,
-                });
-            }
             "HNCACON" | "NCACON" | "HACANCACON" => {
                 let c_prev = c_prev_opt.or(c_opt).ok_or_else(|| {
                     PyValueError::new_err("HNCACON peak requires 'c_prev' or 'c'")
@@ -284,11 +302,12 @@ pub fn run_assign_idp_joint(
                 let n_prev = n_prev_opt.or(n_partner_opt).ok_or_else(|| {
                     PyValueError::new_err("HNCACON peak requires 'n_prev' or 'n_partner'")
                 })?;
+                // Match CLI default SNR (8.0) when height is omitted.
                 hncacon_nn_edges.push(DirectionalNnPeak {
                     c_prev_ppm: c_prev,
                     n_curr_ppm: n_curr,
                     n_prev_ppm: n_prev,
-                    snr: ht,
+                    snr: height_opt.unwrap_or(8.0),
                 });
             }
             "BTHNCACONH" | "HNCACONH" => {

@@ -909,13 +909,13 @@ fn pick_peaks_2d(
 ///     solver: ``"evo-graph"`` (default), ``"standard"``, or ``"idp-joint"``.
 ///     seeds: Number of independent random seeds (default ``3``; best-scoring seed returned).
 ///     seq_ids: Optional strictly increasing residue numbers (length must match sequence).
-///     temp_k: Sample temperature in Kelvin for ``"idp-joint"`` (default ``298.15``).
-///     ph: Sample pH for ``"idp-joint"`` (default ``6.5``).
-///     proton_mhz: Spectrometer 1H frequency in MHz for ``"idp-joint"`` (default ``800.0``).
-///     auto_reference: Enable automatic global reference-offset estimation (default ``True``).
-///     runs: Optional replica count override for ``"idp-joint"``.
-///     steps: Optional SA step count override for ``"idp-joint"``.
-///     cas_spectra: Optional list of amino-acid-selective 2D CAS subspectra dicts for ``"idp-joint"``.
+///     temp_k: Sample temperature in Kelvin (``"idp-joint"`` only; default ``298.15``).
+///     ph: Sample pH in ``[1.0, 12.0]`` (``"idp-joint"`` only; default ``6.5``).
+///     proton_mhz: Spectrometer 1H frequency in MHz (``"idp-joint"`` only; default ``800.0``).
+///     auto_reference: Automatic global reference-offset estimation (``"idp-joint"`` only; default ``True``).
+///     runs: Optional replica count for ``"idp-joint"`` (minimum ``4`` enforced by solver).
+///     steps: Optional SA step count for ``"idp-joint"`` (minimum ``200`` enforced by solver).
+///     cas_spectra: Optional list of amino-acid-selective 2D CAS subspectra dicts (``"idp-joint"`` only).
 ///
 /// Returns:
 ///     Dict with ``solver``, ``root_experiment_used``, ``score``, ``seed_scores``,
@@ -931,10 +931,10 @@ fn pick_peaks_2d(
     seeds=3,
     *,
     seq_ids=None,
-    temp_k=298.15,
-    ph=6.5,
-    proton_mhz=800.0,
-    auto_reference=true,
+    temp_k=None,
+    ph=None,
+    proton_mhz=None,
+    auto_reference=None,
     runs=None,
     steps=None,
     cas_spectra=None
@@ -947,10 +947,10 @@ fn assign_backbone(
     solver: &str,
     seeds: usize,
     seq_ids: Option<Vec<i32>>,
-    temp_k: f64,
-    ph: f64,
-    proton_mhz: f64,
-    auto_reference: bool,
+    temp_k: Option<f64>,
+    ph: Option<f64>,
+    proton_mhz: Option<f64>,
+    auto_reference: Option<bool>,
     runs: Option<usize>,
     steps: Option<usize>,
     cas_spectra: Option<&Bound<'_, PyList>>,
@@ -994,13 +994,29 @@ fn assign_backbone(
             peaks,
             cas_spectra,
             seeds,
-            temp_k,
-            ph,
-            proton_mhz,
-            auto_reference,
+            temp_k.unwrap_or(298.15),
+            ph.unwrap_or(6.5),
+            proton_mhz.unwrap_or(800.0),
+            auto_reference.unwrap_or(true),
             runs,
             steps,
         );
+    }
+
+    for (name, present) in [
+        ("temp_k", temp_k.is_some()),
+        ("ph", ph.is_some()),
+        ("proton_mhz", proton_mhz.is_some()),
+        ("auto_reference", auto_reference.is_some()),
+        ("runs", runs.is_some()),
+        ("steps", steps.is_some()),
+        ("cas_spectra", cas_spectra.is_some()),
+    ] {
+        if present {
+            return Err(PyValueError::new_err(format!(
+                "parameter '{name}' is only supported with solver='idp-joint' (got solver='{solver}')"
+            )));
+        }
     }
 
     let mut parsed_peaks = Vec::with_capacity(peaks.len());

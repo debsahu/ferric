@@ -763,3 +763,192 @@ def test_assign_backbone_idp_joint_and_seq_id_gaps():
     with pytest.raises(ValueError):
         ferric_nmr.assign_backbone("ALAG", gap_peaks, solver="idp-joint", seq_ids=[1, 2, 2, 4])
 
+    # M5: idp-joint-only args rejected on evo-graph/standard
+    for bad_kw in ({"temp_k": 300.0}, {"ph": 7.0}, {"auto_reference": False}, {"runs": 8}, {"steps": 300}):
+        with pytest.raises(ValueError):
+            ferric_nmr.assign_backbone(
+                "ALA", [{"exp": "HSQC", "h": 8.2, "n": 120.0}], solver="evo-graph", **bad_kw
+            )
+
+    # M6: CANCO with only one carbon shift rejected
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone(
+            "MALG",
+            [{"exp": "CANCO", "c": 177.8, "n": 122.6}],
+            solver="idp-joint",
+            seeds=1,
+            runs=4,
+            steps=200,
+        )
+
+    # M7: C13DetectedExp::from_name aliases (CANCO3D, HCON, HCACO) accepted
+    res_alias_c13 = ferric_nmr.assign_backbone(
+        "MALG",
+        [
+            {"exp": "HCON", "c": 177.8, "n": 122.6, "height": 100.0},
+            {"exp": "HCACO", "c": 177.8, "ca": 52.5, "height": 80.0},
+            {"exp": "CANCO3D", "c_prev": 177.8, "n": 122.6, "ca": 55.1, "height": 80.0},
+        ],
+        solver="idp-joint",
+        seeds=1,
+        runs=4,
+        steps=200,
+    )
+    assert res_alias_c13["solver"] == "idp-joint"
+
+    # M9: bogus residue names in cas_spectra rejected
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone(
+            "MALG",
+            [{"exp": "CON", "c": 177.8, "n": 122.6}],
+            solver="idp-joint",
+            cas_spectra=[
+                {
+                    "name": "bad",
+                    "mode": "cacon",
+                    "residues": ["BOGUS"],
+                    "peaks": [{"c_prev": 177.8, "n": 122.6}],
+                }
+            ],
+        )
+
+
+def test_r5_group_delay_nus_recipe_and_validation(tmp_path: Path):
+    # S1: 1D Bruker FID with non-zero GRPDLY (71.6) — dir and array+axes MUST match exactly
+    n_cplx = 256
+    sw_hz = 5000.0
+    grpdly = 71.6
+    d1 = tmp_path / "fid1d_gd"
+    d1.mkdir()
+    t = np.arange(n_cplx, dtype=np.float64) / sw_hz
+    # Shift FID causally by group_delay points to emulate Bruker digital filter
+    sig = np.exp(1j * 2.0 * np.pi * 600.0 * (t - grpdly / sw_hz)) * np.exp(-np.abs(t - grpdly / sw_hz) * 25.0)
+    inter = np.empty(n_cplx * 2, dtype="<i4")
+    inter[0::2] = np.rint(sig.real * 1_000_000.0).astype("<i4")
+    inter[1::2] = np.rint(sig.imag * 1_000_000.0).astype("<i4")
+    (d1 / "fid").write_bytes(inter.tobytes())
+    (d1 / "acqus").write_text(
+        "\n".join([
+            "##$BYTORDA= 0",
+            "##$DTYPA= 0",
+            f"##$TD= {n_cplx * 2}",
+            f"##$SW_h= {sw_hz}",
+            "##$SFO1= 500.0025",
+            "##$BF1= 500.0",
+            "##$O1= 2500.0",
+            f"##$GRPDLY= {grpdly}",
+            "##$AQ_mod= 3",
+            "##$PULPROG= <zg30>",
+            "##END=",
+        ])
+    )
+    raw1 = ferric_nmr.read_fid(d1)
+    assert abs(raw1["axes"][0]["group_delay"] - grpdly) < 1e-6
+    p1_dir = ferric_nmr.process_fid_1d(d1)
+    p1_arr = ferric_nmr.process_fid_1d(raw1["data"], axes=raw1["axes"])
+    assert np.allclose(p1_dir["intensity"], p1_arr["intensity"], atol=1e-6)
+    assert np.allclose(p1_dir["ppm"], p1_arr["ppm"], atol=1e-9)
+
+    # S3: 1D recipe round-trip preserves explicit phase & baseline=False
+    r1 = ferric_nmr.process_fid_1d(raw1["data"], axes=raw1["axes"], ph0_deg=40.0, ph1_deg=10.0, baseline=False)
+    r2 = ferric_nmr.process_fid_1d(raw1["data"], axes=raw1["axes"], recipe=r1["recipe"])
+    assert np.allclose(r1["intensity"], r2["intensity"], atol=1e-6)
+    assert abs(r2["metadata"]["p0_deg"] - 40.0) < 1e-6
+    assert abs(r2["metadata"]["p1_deg"] - 10.0) < 1e-6
+
+    # M2: absurd zerofill raises ValueError instead of aborting process
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_1d(raw1["data"], axes=raw1["axes"], zerofill=2**45)
+
+    # M3: NaN/Inf rejected in FID arrays
+    bad1 = raw1["data"].copy()
+    bad1[5] = np.nan + 0j
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_1d(bad1, axes=raw1["axes"])
+
+    # M4: axis args rejected alongside a directory path; unknown axis key rejected
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_1d(d1, sw_hz=5000.0)
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_1d(
+            raw1["data"],
+            axes=[{"sw_hz": 5000.0, "obs_mhz": 500.0, "carrier_ppm": 5.0, "bogus_key": 1}],
+        )
+
+    # S2: 2D NUS fixture — directory and array+axes+nus_schedule MUST match exactly
+    d2_nus = tmp_path / "fid2d_nus"
+    d2_nus.mkdir()
+    n0, n1_full = 128, 16
+    sampled = [0, 1, 2, 3, 5, 7, 9, 12]
+    t0 = np.arange(n0, dtype=np.float64) / 4000.0
+    t1 = np.arange(n1_full, dtype=np.float64) / 1500.0
+    rows = []
+    for k1 in sampled:
+        c1 = np.cos(2.0 * np.pi * 150.0 * t1[k1]) * np.exp(-t1[k1] * 20.0)
+        s1 = np.sin(2.0 * np.pi * 150.0 * t1[k1]) * np.exp(-t1[k1] * 20.0)
+        base = np.exp(-1j * 2.0 * np.pi * 400.0 * t0) * np.exp(-t0 * 25.0)
+        for ch in (c1 * base, s1 * base):
+            row = np.empty(n0 * 2, dtype="<i4")
+            row[0::2] = np.rint(ch.real * 100_000.0).astype("<i4")
+            row[1::2] = np.rint(ch.imag * 100_000.0).astype("<i4")
+            rows.append(row)
+    (d2_nus / "ser").write_bytes(np.concatenate(rows).tobytes())
+    (d2_nus / "nuslist").write_text("\n".join(str(k) for k in sampled) + "\n")
+    (d2_nus / "acqus").write_text(
+        "\n".join([
+            "##$BYTORDA= 0",
+            "##$DTYPA= 0",
+            f"##$TD= {n0 * 2}",
+            "##$SW_h= 4000.0",
+            "##$SFO1= 600.00492",
+            "##$BF1= 600.0",
+            "##$O1= 4920.0",
+            "##$GRPDLY= 0.0",
+            "##$AQ_mod= 3",
+            "##$FnTYPE= 2",
+            "##$PULPROG= <hsqcfpf3gpphwg>",
+            "##END=",
+        ])
+    )
+    (d2_nus / "acqu2s").write_text(
+        "\n".join([
+            "##$BYTORDA= 0",
+            "##$DTYPA= 0",
+            f"##$TD= {n1_full * 2}",
+            f"##$NusTD= {n1_full * 2}",
+            "##$SW_h= 1500.0",
+            "##$SFO1= 60.807296",
+            "##$BF1= 60.8",
+            "##$O1= 7296.0",
+            "##$FnMODE= 4",
+            "##END=",
+        ])
+    )
+    raw2n = ferric_nmr.read_fid(d2_nus)
+    assert raw2n["nus_schedule"] is not None
+    p2n_dir = ferric_nmr.process_fid_2d(d2_nus)
+    p2n_arr = ferric_nmr.process_fid_2d(
+        raw2n["data"],
+        axes=raw2n["axes"],
+        nus_schedule=raw2n["nus_schedule"],
+        recipe=p2n_dir["recipe"],
+    )
+    assert p2n_arr["metadata"]["is_nus"] is True
+    assert np.allclose(p2n_dir["data"], p2n_arr["data"], atol=1e-5)
+
+    # NUS recipe without nus_schedule MUST raise ValueError
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_2d(raw2n["data"], axes=raw2n["axes"], recipe=p2n_dir["recipe"])
+
+    # M10: dimensionality check & missing 3D exp label
+    ft2 = tmp_path / "dim_check.ft2"
+    _write_nmrpipe_2d(ft2)
+    with pytest.raises(ValueError):
+        ferric_nmr.read_spectrum_3d(ft2, exp="HNCO")
+    ft3_amb = tmp_path / "unknown_cube.ft3"
+    _write_nmrpipe_3d(ft3_amb)
+    with pytest.raises(ValueError):
+        ferric_nmr.read_spectrum_2d(ft3_amb)
+    with pytest.raises(ValueError):
+        ferric_nmr.read_spectrum_3d(ft3_amb)
+
