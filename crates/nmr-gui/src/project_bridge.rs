@@ -167,6 +167,9 @@ pub struct SmallMolSnapshot {
     /// Optional Reaction Monitoring Studio snapshot (`"reaction_monitor"` key).
     /// Omitted from serialized JSON when `None`; older `.ferric` archives omitting it load cleanly.
     pub reaction_monitor: Option<Value>,
+    /// Optional active workspace view when saved (`"protein_assign"` | `"small_molecule"` | `"process_1d"`).
+    /// Omitted from serialized JSON when `None`; older `.ferric` archives load cleanly.
+    pub saved_workspace_view: Option<String>,
 }
 
 /// Serializable chemical structure & prediction state from [`ChemDrawPanel`].
@@ -1083,6 +1086,7 @@ impl SmallMolSnapshot {
                 show_journal_card: stack1d.show_journal_card,
             },
             reaction_monitor: None,
+            saved_workspace_view: None,
         }
     }
 
@@ -1176,6 +1180,13 @@ impl SmallMolSnapshot {
         });
         if let (Some(rm), Some(obj)) = (self.reaction_monitor.as_ref(), map.as_object_mut()) {
             obj.insert("reaction_monitor".to_string(), rm.clone());
+        }
+        if let (Some(view), Some(obj)) = (self.saved_workspace_view.as_deref(), map.as_object_mut())
+        {
+            obj.insert(
+                "saved_workspace_view".to_string(),
+                Value::String(view.to_string()),
+            );
         }
         Ok(map)
     }
@@ -1400,6 +1411,7 @@ impl SmallMolSnapshot {
                 .get("reaction_monitor")
                 .filter(|v| !v.is_null())
                 .cloned(),
+            saved_workspace_view: get_opt_string(obj, "saved_workspace_view"),
         })
     }
 
@@ -1503,6 +1515,38 @@ pub fn set_project_reaction_monitor_snapshot(
         }
     }
     Ok(())
+}
+
+/// Retrieve the optional backward-compatible `"saved_workspace_view"` tag embedded inside
+/// a [`FerricProject`], if present (`"protein_assign"` | `"small_molecule"` | `"process_1d"`).
+pub fn get_project_saved_workspace_view(project: &FerricProject) -> Option<&str> {
+    project
+        .small_molecule
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("saved_workspace_view"))
+        .and_then(Value::as_str)
+}
+
+/// Attach (or clear) the optional backward-compatible `"saved_workspace_view"` tag inside
+/// `project.small_molecule` so reopening a project carrying both protein and small-molecule
+/// data returns to the view that was active when saved.
+pub fn set_project_saved_workspace_view(project: &mut FerricProject, view: Option<&str>) {
+    match view {
+        Some(v) => {
+            if let Some(Value::Object(obj)) = project.small_molecule.as_mut() {
+                obj.insert(
+                    "saved_workspace_view".to_string(),
+                    Value::String(v.to_string()),
+                );
+            }
+        }
+        None => {
+            if let Some(Value::Object(obj)) = project.small_molecule.as_mut() {
+                obj.remove("saved_workspace_view");
+            }
+        }
+    }
 }
 
 /// Return `true` when `project` carries a `dosy_synthetic_mixture` recipe or DOSY mixture metadata.
@@ -2346,10 +2390,14 @@ pub fn create_share_link_from_workbench(
         .validate_invariants()
         .map_err(|e| format!("invalid workbench session state: {e}"))?;
 
-    let is_small_mol_share = !octet.scene.is_empty()
-        || !stack1d.traces.is_empty()
+    let has_protein_data = !session.sequence.is_empty()
+        || !session.peaks.is_empty()
+        || !session.assignments.is_empty();
+    let has_small_mol_work = !stack1d.traces.is_empty()
         || !stack1d.picked_peaks.is_empty()
-        || !stack1d.roi_regions.is_empty();
+        || !stack1d.roi_regions.is_empty()
+        || stack1d.small_mol_3zone_mode;
+    let is_small_mol_share = has_small_mol_work || (!octet.scene.is_empty() && !has_protein_data);
     let share_session = if is_small_mol_share {
         // Strip unrelated protein peak/assignment tables so default small-molecule demo links stay < 8 KiB.
         WorkbenchSessionState {
