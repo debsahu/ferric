@@ -8032,17 +8032,77 @@ impl NmrWorkbenchApp {
         }
     }
 
+    /// Parse sequence-only NMR-STAR entries containing `_Entity_comp_index` rows (`M3`) without
+    /// modifying `crates/nmr-core/`.
+    fn parse_star_entity_comp_index_sequence(text: &str) -> Option<(Vec<String>, Vec<i32>)> {
+        let mut tokens: Vec<&str> = Vec::new();
+        for raw_ln in text.lines() {
+            let line = raw_ln.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let stripped = line.split('#').next().unwrap_or(line).trim();
+            tokens.extend(stripped.split_whitespace());
+        }
+        let mut i = 0usize;
+        while i < tokens.len() {
+            if tokens[i].eq_ignore_ascii_case("loop_") {
+                i += 1;
+                let mut tags: Vec<&str> = Vec::new();
+                while i < tokens.len() && tokens[i].starts_with('_') {
+                    tags.push(tokens[i]);
+                    i += 1;
+                }
+                let id_col = tags.iter().position(|t| {
+                    t.eq_ignore_ascii_case("_Entity_comp_index.ID")
+                        || t.eq_ignore_ascii_case("_Entity_comp_index.Seq_ID")
+                });
+                let comp_col = tags
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("_Entity_comp_index.Comp_ID"));
+                let mut rows_start = i;
+                while i < tokens.len()
+                    && !tokens[i].eq_ignore_ascii_case("stop_")
+                    && !tokens[i].eq_ignore_ascii_case("loop_")
+                    && !tokens[i].starts_with("save_")
+                {
+                    i += 1;
+                }
+                if let (Some(ic), Some(cc)) = (id_col, comp_col) {
+                    let ncols = tags.len();
+                    if ncols > 0 {
+                        let mut seq = Vec::new();
+                        let mut ids = Vec::new();
+                        while rows_start + ncols <= i {
+                            let row = &tokens[rows_start..rows_start + ncols];
+                            if let Ok(sid) = row[ic].parse::<i32>() {
+                                let aa = row[cc].trim_matches(|c| c == '\'' || c == '"');
+                                if !aa.is_empty() && aa != "." && aa != "?" {
+                                    ids.push(sid);
+                                    seq.push(aa.to_ascii_uppercase());
+                                }
+                            }
+                            rows_start += ncols;
+                        }
+                        if !seq.is_empty() {
+                            return Some((seq, ids));
+                        }
+                    }
+                }
+                if i < tokens.len() && tokens[i].eq_ignore_ascii_case("stop_") {
+                    i += 1;
+                }
+            } else {
+                i += 1;
+            }
+        }
+        None
+    }
+
     fn load_from_reference(&mut self, ref_data: Reference) {
+        let preserve_user_c13 =
+            self.c13_picked_dataset.is_some() && self.c13_picked_origin == DataOrigin::User;
         self.clear_joint_route_state();
-        let (peaks, truth) = simulate(
-            &ref_data,
-            &SimConfig {
-                p_missing_peak: self.sim_missing,
-                spurious_rate: self.sim_spurious,
-                seed: self.sim_seed,
-                ..SimConfig::default()
-            },
-        );
         self.sequence = ref_data.sequence.clone();
         self.seq_ids = ref_data.seq_ids.clone();
         self.octet_app
@@ -8052,11 +8112,8 @@ impl NmrWorkbenchApp {
         self.sidechain_ribbon_state.set_sample_ph(saved_ph);
         self.sidechain_ribbon_state
             .sync_inferred_variants_from_reference(&ref_data);
-        self.reference = Some(ref_data);
+        self.reference = Some(ref_data.clone());
         self.reference_origin = DataOrigin::User;
-        self.set_c13_picked(None, DataOrigin::User);
-        self.set_peaks(peaks, DataOrigin::Simulated);
-        self.truth = Some(truth);
         self.mark_user_sequence_loaded(true);
         self.assign_res = None;
         self.pred_ref = None;
@@ -8069,6 +8126,35 @@ impl NmrWorkbenchApp {
         self.unprocessed_fids_remaining = 0;
         self.has_structure_or_dynamics = false;
         self.exported_in_session = false;
+        if preserve_user_c13 {
+            // S2: Keep user-origin 13C-detected peaks intact; never replace with simulated STAR peaks.
+            self.truth = None;
+            self.regime_kind = GuiRegimeKind::Idp13C;
+            self.sync_session_from_app_fresh("User13C");
+            self.rebuild_systems_and_matrices();
+            self.refresh_propensity_report();
+            let n_con = self
+                .c13_picked_dataset
+                .as_ref()
+                .map_or(0, |d| d.con_roots.len());
+            self.status_msg = format!(
+                "Loaded {} aa sequence & reference shifts from NMR-STAR (preserved {n_con} user 13C CON root(s))",
+                self.sequence.len()
+            );
+            return;
+        }
+        let (peaks, truth) = simulate(
+            &ref_data,
+            &SimConfig {
+                p_missing_peak: self.sim_missing,
+                spurious_rate: self.sim_spurious,
+                seed: self.sim_seed,
+                ..SimConfig::default()
+            },
+        );
+        self.set_c13_picked(None, DataOrigin::User);
+        self.set_peaks(peaks, DataOrigin::Simulated);
+        self.truth = Some(truth);
         self.regenerate_synthetic_spectra();
         self.sync_session_from_app_fresh("Ubiquitin");
         self.rebuild_systems_and_matrices();
@@ -9424,14 +9510,11 @@ impl NmrWorkbenchApp {
                     self.octet_app.recompute_live_analytics();
                     self.sync_octet_undo_seqs();
                     self.refresh_predicted_overlay_after_molecule_change();
-                    let was_in_sm_wb = self.workbench_mode == WorkbenchMode::SmallMolecule
-                        && self.small_molecule_view == SmallMoleculeView::Workbench;
+                    // M4: dropping .smi from ANY page respects user's disabled Predicted overlay toggle.
                     let prev_show_pred = self.stack1d_panel.show_predicted_overlay;
                     self.small_molecule_view = SmallMoleculeView::Workbench;
                     self.set_workbench_mode(WorkbenchMode::SmallMolecule);
-                    if was_in_sm_wb {
-                        self.stack1d_panel.show_predicted_overlay = prev_show_pred;
-                    }
+                    self.stack1d_panel.show_predicted_overlay = prev_show_pred;
                     let multi_note = if entries.len() > 1 {
                         format!(" (loaded 1 of {} molecules)", entries.len())
                     } else {
@@ -9470,8 +9553,10 @@ impl NmrWorkbenchApp {
                         self.octet_app.set_scene(sc);
                         self.octet_app.recompute_live_analytics();
                         self.refresh_predicted_overlay_after_molecule_change();
+                        let prev_show_pred = self.stack1d_panel.show_predicted_overlay;
                         self.small_molecule_view = SmallMoleculeView::Workbench;
                         self.set_workbench_mode(WorkbenchMode::SmallMolecule);
+                        self.stack1d_panel.show_predicted_overlay = prev_show_pred;
                         self.octet_app.status_msg =
                             format!("Loaded {} from {source_label}", fmt.label());
                         self.status_msg =
@@ -9717,12 +9802,16 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        let looks_like_star = trimmed.contains("loop_")
-            || trimmed.contains("_Atom_chem_shift")
-            || trimmed.contains("_Chem_shift_value")
-            || trimmed.contains("_Entity_comp_index")
-            || trimmed.starts_with("data_")
-            || trimmed.starts_with("save_");
+        // M1: text starting with '>' is ALWAYS FASTA (never misread as NMR-STAR even if the
+        // header contains 'loop_' etc.).
+        let starts_with_fasta_hdr = trimmed.starts_with('>');
+        let looks_like_star = !starts_with_fasta_hdr
+            && (trimmed.contains("loop_")
+                || trimmed.contains("_Atom_chem_shift")
+                || trimmed.contains("_Chem_shift_value")
+                || trimmed.contains("_Entity_comp_index")
+                || trimmed.starts_with("data_")
+                || trimmed.starts_with("save_"));
 
         if !looks_like_star
             && (lower_label.ends_with(".seq")
@@ -9757,7 +9846,22 @@ impl NmrWorkbenchApp {
                     self.run_assignment();
                     self.workspace_mode = WorkspaceMode::ProteinNmr;
                 }
-                Err(e) => self.status_msg = format!("NMR-STAR parse error ({source_label}): {e}"),
+                Err(e) => {
+                    // M3: accept sequence-only NMR-STAR with `_Entity_comp_index` rows.
+                    if let Some((seq, ids)) = Self::parse_star_entity_comp_index_sequence(trimmed) {
+                        let n_res = seq.len();
+                        self.apply_parsed_sequence(
+                            seq,
+                            ids,
+                            format!(
+                                "Loaded {n_res} residue sequence from NMR-STAR _Entity_comp_index ({source_label})"
+                            ),
+                        );
+                        self.workspace_mode = WorkspaceMode::ProteinNmr;
+                    } else {
+                        self.status_msg = format!("NMR-STAR parse error ({source_label}): {e}");
+                    }
+                }
             }
         } else {
             match read_peaks_str(trimmed) {
@@ -9930,6 +10034,11 @@ impl NmrWorkbenchApp {
         self.octet_app
             .set_loaded_protein_sequence(self.sequence.clone());
         self.rebuild_systems_and_matrices();
+        // M2: auto-close the sequence-only modal whenever a sequence loads (including drag & drop).
+        if self.text_io_sequence_only_mode {
+            self.show_text_io_modal = false;
+            self.text_io_sequence_only_mode = false;
+        }
         self.status_msg = match seq_mismatch_warning {
             Some(warn) => format!("{status_msg}{warn}"),
             None => status_msg,
@@ -13494,12 +13603,13 @@ impl NmrWorkbenchApp {
                 if ui.small_button(load_btn_lbl).clicked() {
                     let buf = self.paste_text_buf.clone();
                     let t = buf.trim_start_matches('\u{FEFF}').trim();
-                    let is_star = t.contains("loop_")
-                        || t.contains("_Atom_chem_shift")
-                        || t.contains("_Chem_shift_value")
-                        || t.contains("_Entity_comp_index")
-                        || t.starts_with("data_")
-                        || t.starts_with("save_");
+                    let is_star = !t.starts_with('>')
+                        && (t.contains("loop_")
+                            || t.contains("_Atom_chem_shift")
+                            || t.contains("_Chem_shift_value")
+                            || t.contains("_Entity_comp_index")
+                            || t.starts_with("data_")
+                            || t.starts_with("save_"));
                     let src_lbl = if self.text_io_sequence_only_mode {
                         if is_star {
                             "pasted.str"
@@ -13587,7 +13697,7 @@ impl NmrWorkbenchApp {
                 }
             }
         });
-        self.show_text_io_modal = open && !close_after_load;
+        self.show_text_io_modal = self.show_text_io_modal && open && !close_after_load;
         if !self.show_text_io_modal {
             self.text_io_sequence_only_mode = false;
         }
@@ -38705,5 +38815,255 @@ _Atom_chem_shift.Val\n\
         app.refresh_predicted_overlay_after_molecule_change();
         assert!(app.stack1d_panel.show_predicted_overlay);
         assert!(app.stack1d_panel.predicted_overlay_spectrum.is_some());
+    }
+
+    #[test]
+    fn test_r4_s1_s2_m1_m2_m3_m4() {
+        let make_1h = |label: &str, peaks: &[(f64, f64)]| {
+            let n = 512usize;
+            let axis = nmr_core::spectrum::AxisPpm::from_bounds("1H", n, 10.0, 0.0, 500.0);
+            let mut real = vec![0.0_f64; n];
+            for (i, slot) in real.iter_mut().enumerate().take(n) {
+                let p = axis.index_to_ppm(i as f64);
+                for &(cp, amp) in peaks {
+                    let dx = (p - cp) / 0.05;
+                    *slot += amp / (1.0 + dx * dx);
+                }
+            }
+            nmr_core::nmr1d::Spectrum1D::new(
+                label.to_string(),
+                nmr_core::nmr1d::Experiment1DKind::Proton1D,
+                axis,
+                real,
+                None,
+            )
+        };
+
+        // S1: (1) refine -> load ethyl benzoate -> select each fit -> 0 atoms highlighted & mismatch notice in dossier/UI;
+        //     (2) Undo -> original links work again;
+        //     (3) dossier export after change states the mismatch.
+        let mut app = super::NmrWorkbenchApp::default();
+        app.octet_app.recompute_live_analytics();
+        app.stack1d_panel.load_user_spectra(vec![make_1h(
+            "Sample C",
+            &[(8.2, 1.0), (6.5, 0.8), (2.15, 1.2)],
+        )]);
+        app.stack1d_panel
+            .sync_from_octet_workbench(&app.octet_app, &[]);
+        assert!(app.stack1d_panel.refine_all_signals_with_qm() > 0);
+        let orig_fit_smi = app
+            .stack1d_panel
+            .fit_structure_smiles
+            .clone()
+            .expect("fit_structure_smiles recorded");
+        assert!(app
+            .stack1d_panel
+            .fitted_signals_match_structure(&app.octet_app));
+
+        // Load ethyl benzoate (different molecule with many atoms including index 8)
+        app.load_text_in_memory("CCOC(=O)c1ccccc1 ethyl_benzoate\n", "ethyl_benzoate.smi");
+        assert_ne!(
+            nmr_gui::stack1d_panel::Stack1dState::current_octet_canonical_smiles(&app.octet_app)
+                .as_deref(),
+            Some(orig_fit_smi.as_str())
+        );
+        assert!(!app
+            .stack1d_panel
+            .fitted_signals_match_structure(&app.octet_app));
+
+        // Check (1): selecting each fit highlights 0 atoms!
+        for i in 0..app.stack1d_panel.fitted_signals.len() {
+            app.stack1d_panel
+                .select_signal_and_cross_highlight(i, &mut app.octet_app);
+            assert!(
+                app.stack1d_panel.highlighted_atom_indices.is_empty(),
+                "S1: signal {i} must highlight 0 atoms when structure changed"
+            );
+            assert!(
+                app.octet_app.highlighted_nmr_atoms.is_empty(),
+                "S1: octet must highlight 0 atoms when structure changed"
+            );
+            assert!(app.octet_app.hovered_atom_idx.is_none());
+        }
+
+        // Check (3): dossier export states the mismatch.
+        let dossier = app
+            .stack1d_panel
+            .build_assignment_dossier_input(&app.octet_app, Some("Mismatch"));
+        assert!(
+            dossier
+                .notes
+                .iter()
+                .any(|n| n.to_ascii_lowercase().contains("earlier structure")),
+            "S1: dossier notes must flag earlier structure mismatch: {:?}",
+            dossier.notes
+        );
+
+        // Check (2): Undo restores original structure -> atom links work again!
+        app.undo_unified();
+        assert!(
+            app.stack1d_panel
+                .fitted_signals_match_structure(&app.octet_app),
+            "S1: undo back to original molecule must restore structure match"
+        );
+        if let Some(sig_idx) = app
+            .stack1d_panel
+            .fitted_signals
+            .iter()
+            .position(|s| !s.atom_indices.is_empty())
+        {
+            app.stack1d_panel
+                .select_signal_and_cross_highlight(sig_idx, &mut app.octet_app);
+            assert!(
+                !app.stack1d_panel.highlighted_atom_indices.is_empty(),
+                "S1: atom links must highlight again after Undo restores original structure"
+            );
+        }
+
+        // S2: User 13C peaks (CON 177.2/114.5, 174.1/109.2) stay intact across FASTA, full STAR,
+        //     N-only STAR, via paste, drop (TextTable), and file-open (load_path_auto).
+        let c13_tsv = "\
+# exp\tdim1\tdim2\tdim3\tsign\theight
+CON\t177.20\t114.50\t.\t1\t1200.0
+CON\t174.10\t109.20\t.\t1\t1150.0
+";
+        let fasta_txt = ">idp3\nATG\n";
+        let star_full = "\
+data_full\n\
+loop_\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 ALA N N 120.0\n\
+1 ALA C C 177.2\n\
+2 THR N N 114.5\n\
+2 THR C C 174.1\n\
+3 GLY N N 109.2\n";
+        let star_n_only = "\
+data_nonly\n\
+loop_\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 ALA N N 120.0\n\
+2 THR N N 114.5\n\
+3 GLY N N 109.2\n";
+        let tmp_dir = std::env::temp_dir().join(format!("ferric_r4_s2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        for (name, txt) in [
+            ("seq.fasta", fasta_txt),
+            ("full.str", star_full),
+            ("nonly.str", star_n_only),
+        ] {
+            let fp = tmp_dir.join(name);
+            std::fs::write(&fp, txt).unwrap();
+            for route in ["paste", "drop", "open"] {
+                let mut a = super::NmrWorkbenchApp::default();
+                a.load_text_in_memory(c13_tsv, "user_c13.tsv");
+                assert_eq!(a.c13_picked_origin, super::DataOrigin::User);
+                assert_eq!(a.c13_picked_dataset.as_ref().unwrap().con_roots.len(), 2);
+                match route {
+                    "paste" => a.load_text_in_memory(txt, name),
+                    "drop" => {
+                        a.apply_drop_outcome(nmr_gui::ingest_panel::IngestDropOutcome::TextTable {
+                            source_name: name.to_string(),
+                            text: txt.to_string(),
+                        })
+                    }
+                    "open" => {
+                        a.path_input = fp.to_string_lossy().into_owned();
+                        a.load_path_auto();
+                    }
+                    _ => unreachable!(),
+                }
+                let ds = a.c13_picked_dataset.as_ref().unwrap_or_else(|| {
+                    panic!("S2 ({name} via {route}): user 13C dataset dropped!")
+                });
+                assert_eq!(
+                    a.c13_picked_origin,
+                    super::DataOrigin::User,
+                    "S2 ({name} via {route}): origin must stay User"
+                );
+                assert_eq!(
+                    ds.con_roots.len(),
+                    2,
+                    "S2 ({name} via {route}): expected 2 preserved CON roots"
+                );
+                let has_177 = ds.con_roots.iter().any(|p| {
+                    (p.c_prev_ppm - 177.2).abs() < 0.05 && (p.n_curr_ppm - 114.5).abs() < 0.05
+                });
+                let has_174 = ds.con_roots.iter().any(|p| {
+                    (p.c_prev_ppm - 174.1).abs() < 0.05 && (p.n_curr_ppm - 109.2).abs() < 0.05
+                });
+                assert!(
+                    has_177 && has_174,
+                    "S2 ({name} via {route}): exact user CON roots must survive"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+
+        // M1: text starting with '>' is ALWAYS treated as FASTA even if header contains 'loop_'.
+        let mut app_m1 = super::NmrWorkbenchApp::default();
+        app_m1.load_text_in_memory(">my_loop_protein\nATGSK\n", "pasted text");
+        assert_eq!(
+            app_m1.sequence.len(),
+            5,
+            "M1: '>my_loop_protein' must parse as FASTA, status={}",
+            app_m1.status_msg
+        );
+
+        // M2: dropping a sequence file closes the sequence-only modal automatically.
+        let mut app_m2 = super::NmrWorkbenchApp {
+            text_io_sequence_only_mode: true,
+            show_text_io_modal: true,
+            ..Default::default()
+        };
+        app_m2.apply_drop_outcome(nmr_gui::ingest_panel::IngestDropOutcome::TextTable {
+            source_name: "dropped.fasta".to_string(),
+            text: ">drop\nMAG\n".to_string(),
+        });
+        assert_eq!(app_m2.sequence.len(), 3);
+        assert!(
+            !app_m2.show_text_io_modal && !app_m2.text_io_sequence_only_mode,
+            "M2: dropping a sequence file must auto-close the sequence-only modal"
+        );
+
+        // M3: sequence-only NMR-STAR with `_Entity_comp_index` and no chemical shift loop loads cleanly.
+        let seq_only_star = "\
+data_seq_only\n\
+loop_\n\
+_Entity_comp_index.ID\n\
+_Entity_comp_index.Comp_ID\n\
+1 MET\n\
+2 GLN\n\
+3 ILE\n\
+4 PHE\n\
+stop_\n";
+        let mut app_m3 = super::NmrWorkbenchApp::default();
+        app_m3.load_text_in_memory(seq_only_star, "seq_only.str");
+        assert_eq!(
+            app_m3.sequence.len(),
+            4,
+            "M3: sequence-only _Entity_comp_index STAR must load sequence, status={}",
+            app_m3.status_msg
+        );
+        assert_eq!(app_m3.seq_ids, vec![1, 2, 3, 4]);
+
+        // M4: dropping .smi from ANOTHER page (Assign) keeps Overlay Pred OFF if user disabled it.
+        let mut app_m4 = super::NmrWorkbenchApp::default();
+        app_m4.set_workbench_mode(super::WorkbenchMode::Assign);
+        app_m4.stack1d_panel.show_predicted_overlay = false;
+        app_m4.load_text_in_memory("CCO ethanol\n", "ethanol.smi");
+        assert_eq!(app_m4.workbench_mode, super::WorkbenchMode::SmallMolecule);
+        assert!(
+            !app_m4.stack1d_panel.show_predicted_overlay,
+            "M4: dropping .smi from Assign page must keep Overlay Pred OFF when disabled"
+        );
     }
 }

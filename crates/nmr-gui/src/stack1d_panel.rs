@@ -4001,6 +4001,8 @@ pub struct Stack1dState {
     pub fitted_signals: Vec<FittedSignalRecord>,
     /// Trace `id` that currently owns `fitted_signals` (`None` if unowned or empty).
     pub fitted_signals_trace_id: Option<String>,
+    /// Canonical SMILES of the structure for which `fitted_signals` were built/refined (`S1`).
+    pub fit_structure_smiles: Option<String>,
     /// Monotonic counter for allocating collision-free `user_1d_<n>` trace IDs.
     pub next_user_trace_id: u64,
     /// Active signal selected across Zone 1, Zone 2, and Zone 3.
@@ -4248,6 +4250,7 @@ impl Default for Stack1dState {
             show_right_small_mol_inspector: true,
             fitted_signals: Vec::new(),
             fitted_signals_trace_id: None,
+            fit_structure_smiles: None,
             next_user_trace_id: 0,
             selected_signal_idx: None,
             residual_windows: Vec::new(),
@@ -4400,6 +4403,7 @@ impl Stack1dState {
     pub fn clear_fitted_signals_and_overlays(&mut self) {
         self.fitted_signals.clear();
         self.fitted_signals_trace_id = None;
+        self.fit_structure_smiles = None;
         self.selected_signal_idx = None;
         self.fitted_trace_ppm.clear();
         self.fitted_trace_intensities.clear();
@@ -8036,6 +8040,13 @@ impl Stack1dState {
                 target_sig.line_centers_ppm = line_centers_ppm;
                 target_sig.line_amplitudes = line_amplitudes;
                 target_sig.qm_refined = true;
+                if self.fit_structure_smiles.is_none() {
+                    self.fit_structure_smiles = self
+                        .active_structure_molecule
+                        .as_ref()
+                        .map(write_canonical_smiles)
+                        .filter(|s| !s.trim().is_empty());
+                }
                 target_sig.window_ppm = win_ppm;
                 target_sig.window_fitted = win_fit;
                 target_sig.residual_sparkline = spark;
@@ -8520,6 +8531,13 @@ impl Stack1dState {
             target_sig.line_centers_ppm = line_centers_ppm;
             target_sig.line_amplitudes = line_amplitudes;
             target_sig.qm_refined = true;
+            if self.fit_structure_smiles.is_none() {
+                self.fit_structure_smiles = self
+                    .active_structure_molecule
+                    .as_ref()
+                    .map(write_canonical_smiles)
+                    .filter(|s| !s.trim().is_empty());
+            }
             target_sig.window_ppm = win_ppm.to_vec();
             target_sig.window_fitted = res.fitted_trace.clone();
             target_sig.residual_sparkline = spark;
@@ -8979,17 +8997,57 @@ impl Stack1dState {
         (rms, measured_h, h_discrepancy, unassigned_lines)
     }
 
+    /// Canonical SMILES of the active molecule displayed in `octet`, if non-empty (`S1`).
+    pub fn current_octet_canonical_smiles(octet: &ChemDrawPanel) -> Option<String> {
+        let active = octet.active_molecule_subgraph();
+        let scene = if !active.atoms.is_empty() {
+            &active
+        } else if !octet.scene.atoms.is_empty() {
+            &octet.scene
+        } else {
+            return None;
+        };
+        let mol = Molecule::from(scene);
+        let smi = write_canonical_smiles(&mol);
+        (!smi.trim().is_empty()).then_some(smi)
+    }
+
+    /// True when the current `octet` structure matches the structure `fitted_signals` belong to.
+    pub fn fitted_signals_match_structure(&self, octet: &ChemDrawPanel) -> bool {
+        match (
+            self.fit_structure_smiles.as_deref(),
+            Self::current_octet_canonical_smiles(octet),
+        ) {
+            (Some(fit_smi), Some(cur_smi)) => fit_smi == cur_smi,
+            (Some(_), None) => false,
+            _ => true,
+        }
+    }
+
     /// Select signal `sig_idx` and propagate bidirectional highlight across 1D peaks,
     /// 2D cross-peaks, and 2D structure atoms.
+    ///
+    /// When `fitted_signals` were made for an earlier structure (`S1`), atom and cross-peak
+    /// highlights are suppressed so zero wrong atoms on the new molecule are highlighted.
     pub fn select_signal_and_cross_highlight(&mut self, sig_idx: usize, octet: &mut ChemDrawPanel) {
         self.selected_signal_idx = Some(sig_idx);
         let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
             return;
         };
-        self.highlighted_atom_indices = sig.atom_indices.clone();
-        octet.highlighted_nmr_atoms = sig.atom_indices.iter().copied().collect();
-        if let Some(&first_atom) = sig.atom_indices.first() {
-            octet.hovered_atom_idx = Some(first_atom);
+        let struct_matches = self.fitted_signals_match_structure(octet);
+        if struct_matches {
+            self.highlighted_atom_indices = sig.atom_indices.clone();
+            octet.highlighted_nmr_atoms = sig.atom_indices.iter().copied().collect();
+            octet.hovered_atom_idx = sig.atom_indices.first().copied();
+            self.selected_cross_peak_idx = self.cross_peaks_2d.iter().position(|cp| {
+                cp.atom_indices.iter().any(|a| sig.atom_indices.contains(a))
+                    || (cp.f2_ppm - sig.center_ppm).abs() <= 0.12
+            });
+        } else {
+            self.highlighted_atom_indices.clear();
+            octet.highlighted_nmr_atoms.clear();
+            octet.hovered_atom_idx = None;
+            self.selected_cross_peak_idx = None;
         }
         self.selected_peak_idx = self
             .picked_peaks
@@ -9004,10 +9062,6 @@ impl Stack1dState {
             .filter(|(_, pk)| (pk.ppm - sig.center_ppm).abs() <= 0.15)
             .map(|(idx, _)| idx);
         octet.hovered_peak_idx = self.selected_peak_idx;
-        self.selected_cross_peak_idx = self.cross_peaks_2d.iter().position(|cp| {
-            cp.atom_indices.iter().any(|a| sig.atom_indices.contains(a))
-                || (cp.f2_ppm - sig.center_ppm).abs() <= 0.12
-        });
     }
 
     /// Bidirectional link: given a 2D atom index, highlight matching 1D peaks, fitted signals,
@@ -9017,18 +9071,20 @@ impl Stack1dState {
         octet.hovered_atom_idx = Some(atom_idx);
         octet.highlighted_nmr_atoms.clear();
         octet.highlighted_nmr_atoms.insert(atom_idx);
-        if let Some(sig_idx) = self
-            .fitted_signals
-            .iter()
-            .position(|s| s.atom_indices.contains(&atom_idx))
-        {
-            self.selected_signal_idx = Some(sig_idx);
-            let center = self.fitted_signals[sig_idx].center_ppm;
-            self.selected_peak_idx = self
-                .picked_peaks
+        if self.fitted_signals_match_structure(octet) {
+            if let Some(sig_idx) = self
+                .fitted_signals
                 .iter()
-                .position(|pk| (pk.ppm - center).abs() <= 0.15);
-            octet.hovered_peak_idx = self.selected_peak_idx;
+                .position(|s| s.atom_indices.contains(&atom_idx))
+            {
+                self.selected_signal_idx = Some(sig_idx);
+                let center = self.fitted_signals[sig_idx].center_ppm;
+                self.selected_peak_idx = self
+                    .picked_peaks
+                    .iter()
+                    .position(|pk| (pk.ppm - center).abs() <= 0.15);
+                octet.hovered_peak_idx = self.selected_peak_idx;
+            }
         }
         self.selected_cross_peak_idx = self
             .cross_peaks_2d
@@ -9058,11 +9114,13 @@ impl Stack1dState {
             .filter(|(_, pk)| (pk.ppm - cp.f2_ppm).abs() <= 0.15)
             .map(|(idx, _)| idx);
         octet.hovered_peak_idx = self.selected_peak_idx;
-        if let Some(sig_idx) = self.fitted_signals.iter().position(|s| {
-            s.atom_indices.iter().any(|a| cp.atom_indices.contains(a))
-                || (s.center_ppm - cp.f2_ppm).abs() <= 0.12
-        }) {
-            self.selected_signal_idx = Some(sig_idx);
+        if self.fitted_signals_match_structure(octet) {
+            if let Some(sig_idx) = self.fitted_signals.iter().position(|s| {
+                s.atom_indices.iter().any(|a| cp.atom_indices.contains(a))
+                    || (s.center_ppm - cp.f2_ppm).abs() <= 0.12
+            }) {
+                self.selected_signal_idx = Some(sig_idx);
+            }
         }
     }
 
@@ -9402,6 +9460,7 @@ impl Stack1dState {
             }
             self.fitted_signals = next_sigs;
             self.fitted_signals_trace_id = active_id;
+            self.fit_structure_smiles = Self::current_octet_canonical_smiles(octet);
             if self.fitted_signals.is_empty() {
                 self.selected_signal_idx = None;
             } else if trace_changed
@@ -9487,7 +9546,9 @@ impl Stack1dState {
             }
             return tmp.build_assignment_dossier_input_inner(octet_ref, title_override);
         }
+        let keep_refined = self.fitted_signals.iter().any(|s| s.qm_refined);
         if !active_is_non_1h
+            && !keep_refined
             && (self.fitted_signals_trace_id.as_deref() != self.active_trace_id()
                 || self.last_synced_octet_revision != octet_ref.prediction_revision
                 || octet_is_stale)
@@ -10005,6 +10066,12 @@ impl Stack1dState {
             }
         }
 
+        if !self.fitted_signals.is_empty() && !self.fitted_signals_match_structure(octet) {
+            dossier.notes.push(
+                "Warning: Refined 1D fits were made for an earlier structure and do not match the currently displayed molecule (atom links suppressed)."
+                    .to_string(),
+            );
+        }
         if let Some(ref sel) = self.active_region_selection {
             dossier.notes.push(format!(
                 "Active region lasso: {} ({:.4}..{:.4} ppm, {} pts)",
@@ -14578,6 +14645,18 @@ fn draw_small_molecule_zone2_inspector(
                             } else {
                                 "Fitted Scalar Couplings (QM):"
                             };
+                            if sig.qm_refined && !state.fitted_signals_match_structure(octet) {
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(
+                                            "Warning: made for an earlier structure — atom links hidden until restored or 2. Predict is clicked.",
+                                        )
+                                        .size(11.0)
+                                        .color(egui::Color32::from_rgb(217, 119, 6)),
+                                    )
+                                    .wrap(),
+                                );
+                            }
                             ui.label(egui::RichText::new(j_heading).size(11.0).weak());
                             if sig.signed_couplings_hz.is_empty() {
                                 ui.label(
