@@ -1325,3 +1325,32 @@ fn properties_target_scene_handles_vertical_and_diagonal_reaction_arrows() {
     assert_eq!(panel.cached_stoich[0].role, "Reactant");
     assert_eq!(panel.cached_stoich[2].role, "Product");
 }
+
+#[test]
+fn p2_13_predict_1d_from_current_scene_refreshes_dirty_cache() {
+    let mut panel = ChemDrawPanel::new();
+    let c0 = panel.scene.add_atom(SceneAtom::carbon(0.0, 0.0));
+    let c1 = panel.scene.add_atom(SceneAtom::carbon(1.0, 0.0));
+    panel.scene.add_bond(SceneBond::single(c0, c1));
+    panel.recompute_live_analytics();
+    let rev_before = panel.prediction_revision;
+    assert!(!panel.is_prediction_stale());
+
+    // Mutate scene and mark dirty without manually recomputing live analytics.
+    let o0 = panel.scene.add_atom(SceneAtom::new("O", 2.0, 0.0));
+    panel.scene.add_bond(SceneBond::single(c1, o0));
+    panel.mark_structure_or_solvent_edited(1.0);
+    assert!(panel.is_prediction_stale());
+
+    let (_spec, _lbl) = panel
+        .predict_1d_from_current_scene(false, 500.0)
+        .expect("predict_1d_from_current_scene should succeed");
+    assert!(
+        !panel.is_prediction_stale(),
+        "predict_1d_from_current_scene must refresh stale cached analytics"
+    );
+    assert!(
+        panel.prediction_revision > rev_before,
+        "prediction_revision must advance after refreshing dirty scene"
+    );
+}

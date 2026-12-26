@@ -292,7 +292,12 @@ impl MetabolomicsStudioPanel {
             let top_hit = st
                 .metabolite_matches
                 .first()
-                .map(|m| format!("{} ({}, score {:.2})", m.name, m.bmrb_id, m.score))
+                .map(|m| {
+                    format!(
+                        "{} ({}, uncal. similarity {:.2})",
+                        m.name, m.bmrb_id, m.score
+                    )
+                })
                 .unwrap_or_else(|| "no BMRB hit".to_string());
             let demo_prefix = if self.is_synthetic_demo_cohort {
                 "[Synthetic Demo Cohort] "
@@ -638,7 +643,7 @@ impl MetabolomicsStudioPanel {
                     Err(e) => format!(" | Online unavailable: {e}"),
                 };
                 self.identify_status = format!(
-                    "{} ({} peaks, tol {:.3} ppm): {} offline BMRB-BMSE hits{online_note}",
+                    "{} ({} peaks, tol {:.3} ppm): {} offline BMRB-BMSE hits (uncalibrated similarity score){online_note}",
                     out.origin_label, out.n_peaks, out.tol_ppm, out.offline_count
                 );
             }
@@ -673,7 +678,7 @@ impl MetabolomicsStudioPanel {
             self.online_query_rx = Some(rx);
             self.online_query_in_flight = true;
             self.identify_status = format!(
-                "{origin_label} ({n_peaks} peaks, tol {tol:.3} ppm): {offline_count} offline BMRB-BMSE hits | Querying BMRB v2 online in background..."
+                "{origin_label} ({n_peaks} peaks, tol {tol:.3} ppm): {offline_count} offline BMRB-BMSE hits (uncalibrated similarity score) | Querying BMRB v2 online in background..."
             );
             std::thread::spawn(move || {
                 let res = query_online_bmrb_and_npmrd(
@@ -695,7 +700,7 @@ impl MetabolomicsStudioPanel {
         }
 
         self.identify_status = format!(
-            "{origin_label} ({} peaks, tol {:.3} ppm): {} offline BMRB-BMSE hits",
+            "{origin_label} ({} peaks, tol {:.3} ppm): {} offline BMRB-BMSE hits (uncalibrated similarity score)",
             query_peaks.len(),
             tol,
             offline_count
@@ -2313,7 +2318,7 @@ impl MetabolomicsStudioPanel {
                         if let Some(top) = st.metabolite_matches.first() {
                             ui.label(
                                 egui::RichText::new(format!(
-                                    "Driver {:.3} ppm -> {} [{}] (score {:.2}, {}/{} multiplets)",
+                                    "Driver {:.3} ppm -> {} [{}] (uncal. similarity {:.2}, {}/{} multiplets)",
                                     st.driver_ppm,
                                     top.name,
                                     top.bmrb_id,
@@ -2592,18 +2597,23 @@ impl MetabolomicsStudioPanel {
                                     "#",
                                     "BMSE ID",
                                     "Metabolite",
-                                    "Score",
+                                    "Similarity (uncal.)",
                                     "Matched/Total",
                                     "Mean d(ppm)",
                                     "Source",
                                     "Actions",
                                 ] {
-                                    ui.label(
+                                    let lbl = ui.label(
                                         egui::RichText::new(hdr)
                                             .size(11.0)
                                             .strong()
                                             .color(egui::Color32::from_rgb(148, 184, 226)),
                                     );
+                                    if hdr == "Similarity (uncal.)" {
+                                        lbl.on_hover_text(
+                                            "Uncalibrated heuristic chemical-shift similarity score in [0, 1] (not a calibrated probability or identification confidence)",
+                                        );
+                                    }
                                 }
                                 ui.end_row();
 
@@ -3086,5 +3096,45 @@ mod tests {
                 results[pos].score
             );
         }
+    }
+
+    #[test]
+    fn test_p2d_offline_score_labeled_uncalibrated_similarity() {
+        let mut studio = MetabolomicsStudioPanel::default();
+        studio.load_demo_cohort();
+        studio.identify_from_picked_peaks();
+        assert!(
+            studio
+                .identify_status
+                .to_ascii_lowercase()
+                .contains("uncalibrated similarity"),
+            "identify_status must explicitly label offline score as uncalibrated similarity: {}",
+            studio.identify_status
+        );
+        studio.show_identify_panel = true;
+        let ctx = egui::Context::default();
+        let raw = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1400.0, 960.0),
+            )),
+            ..Default::default()
+        };
+        let mut out = ctx.run_ui(raw, |ui| {
+            studio.ui(ui);
+        });
+        out.textures_delta.clear();
+        let texts: Vec<String> = out
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                egui::Shape::Text(t) => Some(t.galley.text().to_string()),
+                _ => None,
+            })
+            .collect();
+        assert!(
+            texts.iter().any(|t| t == "Similarity (uncal.)"),
+            "expected 'Similarity (uncal.)' header in identify grid"
+        );
     }
 }

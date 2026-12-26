@@ -499,6 +499,7 @@ fn test_assign_setup_drawer_three_steps_and_triage_jump_actions() {
             residue_labels: (0..76).map(|k| format!("R{}", k + 1)).collect(),
         },
         last_status: "Ready".to_string(),
+        demo_peaks_loaded: false,
     };
 
     let render = |drawer: &mut AssignSetupDrawerState,
@@ -646,6 +647,7 @@ fn test_assign_setup_drawer_7slot_mapper_actions_and_af_priors_guard() {
         solver_running: false,
         triage: AssignTriageSummary::default(),
         last_status: "Ready".to_string(),
+        demo_peaks_loaded: false,
     };
 
     let render = |drawer: &mut AssignSetupDrawerState,

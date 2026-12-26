@@ -623,3 +623,59 @@ fn test_i4_axes_legend_residual_header_tilted_waterfall_and_q_turn() {
         assert_eq!(t.concentration_unit, "a.u.");
     }
 }
+
+#[test]
+fn test_compute_nice_ticks_uses_1_2_5_steps() {
+    use nmr_gui::reaction_panel::compute_nice_ticks;
+
+    let check_nice_step = |ticks: &[f64]| {
+        assert!(ticks.len() >= 2, "expected >= 2 ticks, got {ticks:?}");
+        for w in ticks.windows(2) {
+            let step = w[1] - w[0];
+            assert!(step > 0.0, "ticks must strictly increase: {ticks:?}");
+            let pow = 10.0_f64.powf(step.log10().floor());
+            let mantissa = step / pow;
+            let ok = [1.0, 2.0, 5.0, 10.0]
+                .iter()
+                .any(|&m| (mantissa - m).abs() < 1e-6);
+            assert!(
+                ok,
+                "step {step} (mantissa {mantissa}) is not 1/2/5 × 10^k in {ticks:?}"
+            );
+        }
+    };
+
+    check_nice_step(&compute_nice_ticks(0.0, 1.1, 5));
+    check_nice_step(&compute_nice_ticks(0.0, 36.7, 5));
+    check_nice_step(&compute_nice_ticks(12.3, 47.9, 5));
+    check_nice_step(&compute_nice_ticks(0.0, 0.0083, 5));
+    assert_eq!(compute_nice_ticks(0.0, 0.0, 5), vec![0.0]);
+
+    // M2: narrow range 10.0..10.2 uses 2 decimals derived from tick step (no duplicate/wrong labels).
+    use nmr_gui::reaction_panel::format_axis_tick_for_step;
+    let narrow = compute_nice_ticks(10.0, 10.2, 5);
+    let step = narrow[1] - narrow[0];
+    let labels: Vec<String> = narrow
+        .iter()
+        .map(|&v| format_axis_tick_for_step(v, step))
+        .collect();
+    let unique: std::collections::BTreeSet<&str> = labels.iter().map(String::as_str).collect();
+    assert_eq!(
+        unique.len(),
+        labels.len(),
+        "M2: narrow tick labels must all be distinct: {labels:?} (step={step})"
+    );
+    assert!(
+        labels.iter().any(|l| l == "10.05" || l == "10.15"),
+        "M2: expected 2-decimal tick label for 10.0..10.2, got {labels:?}"
+    );
+
+    // M5: consistent notation across an entire axis (no mixing 5.0e-4 with 0.0010).
+    use nmr_gui::reaction_panel::format_axis_ticks_consistent;
+    let small_labels = format_axis_ticks_consistent(&[0.0, 0.0005, 0.0010, 0.0015], 0.0005);
+    assert_eq!(
+        small_labels,
+        vec!["0", "0.0005", "0.0010", "0.0015"],
+        "M5: axis must not mix scientific notation and fixed decimals"
+    );
+}

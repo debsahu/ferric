@@ -1516,6 +1516,12 @@ pub fn ingest_dropped_payloads(payloads: &[DroppedPayload]) -> Result<IngestDrop
                 || lower.ends_with(".list")
                 || lower.ends_with(".prot")
                 || lower.ends_with(".peaks")
+                || lower.ends_with(".smi")
+                || lower.ends_with(".smiles")
+                || lower.ends_with(".fasta")
+                || lower.ends_with(".fa")
+                || lower.ends_with(".faa")
+                || lower.ends_with(".seq")
             {
                 if let Ok(text) = std::str::from_utf8(&p.bytes) {
                     return Ok(IngestDropOutcome::TextTable {
@@ -1821,6 +1827,12 @@ pub fn load_native_path_1d_or_workspace(path: &Path) -> Result<IngestDropOutcome
             || lower.ends_with(".list")
             || lower.ends_with(".prot")
             || lower.ends_with(".peaks")
+            || lower.ends_with(".smi")
+            || lower.ends_with(".smiles")
+            || lower.ends_with(".fasta")
+            || lower.ends_with(".fa")
+            || lower.ends_with(".faa")
+            || lower.ends_with(".seq")
             || lower.ends_with(".pdb")
             || lower.ends_with(".ent")
             || lower.ends_with(".cif")
@@ -2083,7 +2095,13 @@ pub fn ingest_dropped_files_native(
                     || lower.ends_with(".tsv")
                     || lower.ends_with(".list")
                     || lower.ends_with(".prot")
-                    || lower.ends_with(".peaks"))
+                    || lower.ends_with(".peaks")
+                    || lower.ends_with(".smi")
+                    || lower.ends_with(".smiles")
+                    || lower.ends_with(".fasta")
+                    || lower.ends_with(".fa")
+                    || lower.ends_with(".faa")
+                    || lower.ends_with(".seq"))
             {
                 let text = std::fs::read_to_string(p)
                     .map_err(|e| format!("failed to read {}: {e}", p.display()))?;

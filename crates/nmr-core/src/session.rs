@@ -19,7 +19,8 @@ use crate::nef::{
     compute_nef_shift_lists_crc32, normalize_nef_atom_name, read_nef_str, write_nef_str,
     NefDocument, NefMolecularSystem, NefShiftList, NefWorkbenchAssignmentRow,
     NefWorkbenchContourLayerRow, NefWorkbenchLinkRow, NefWorkbenchLockRow, NefWorkbenchPeakRow,
-    NefWorkbenchRecipeRow, NefWorkbenchResidueRow, NefWorkbenchSaveframe, NefWorkbenchShiftRow,
+    NefWorkbenchRecipeRow, NefWorkbenchReferenceShiftRow, NefWorkbenchResidueRow,
+    NefWorkbenchSaveframe, NefWorkbenchShiftRow, NefWorkbenchSpinSystemRow,
 };
 use crate::nmrstar::Reference;
 use crate::peaks::Peak;
@@ -270,6 +271,21 @@ pub struct WorkbenchSessionState {
     /// Optional provenance tag for `peaks` (`None` = measured/user, `Some("simulated")`, `Some("demo")`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peaks_origin: Option<String>,
+    /// Optional provenance tag for sequence/shifts (`None` = user, `Some("demo")`, `Some("simulated")`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shifts_origin: Option<String>,
+    /// Optional provenance tag for `reference_shifts` (`None` = user, `Some("demo")`, `Some("simulated")`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_origin: Option<String>,
+    /// Optional `(H, N)` coordinates keyed by spin-system index (`ss -> [h_ppm, n_ppm]`) so
+    /// reopened assignments and locks remap unambiguously by coordinate across filtered/unfiltered
+    /// spin-system lists.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub spin_system_coords: BTreeMap<usize, [f64; 2]>,
+    /// Optional measured reference shifts stored separately from solver `assignments`
+    /// (`res_idx -> atom_name -> ppm`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub reference_shifts: BTreeMap<usize, BTreeMap<String, f64>>,
     /// Non-fatal load warnings (e.g. when external edits to `nef_chemical_shift_list` are detected and adopted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_warnings: Vec<String>,
@@ -292,6 +308,10 @@ impl Default for WorkbenchSessionState {
             processing_recipes: BTreeMap::new(),
             qc_verdict: None,
             peaks_origin: None,
+            shifts_origin: None,
+            reference_origin: None,
+            spin_system_coords: BTreeMap::new(),
+            reference_shifts: BTreeMap::new(),
             load_warnings: Vec::new(),
         }
     }
@@ -595,6 +615,37 @@ impl WorkbenchSessionState {
             || self.processing_recipes.len() != other.processing_recipes.len()
             || self.qc_verdict != other.qc_verdict
             || self.peaks_origin != other.peaks_origin
+            || self.shifts_origin != other.shifts_origin
+            || self.reference_origin != other.reference_origin
+            || self.spin_system_coords.len() != other.spin_system_coords.len()
+            || self.reference_shifts.len() != other.reference_shifts.len()
+        {
+            return false;
+        }
+
+        if !self
+            .spin_system_coords
+            .iter()
+            .zip(other.spin_system_coords.iter())
+            .all(|((ka, [ha, na]), (kb, [hb, nb]))| {
+                ka == kb && ha.to_bits() == hb.to_bits() && na.to_bits() == nb.to_bits()
+            })
+        {
+            return false;
+        }
+
+        if !self
+            .reference_shifts
+            .iter()
+            .zip(other.reference_shifts.iter())
+            .all(|((ka, ma), (kb, mb))| {
+                ka == kb
+                    && ma.len() == mb.len()
+                    && ma
+                        .iter()
+                        .zip(mb.iter())
+                        .all(|((aa, va), (ab, vb))| aa == ab && va.to_bits() == vb.to_bits())
+            })
         {
             return false;
         }
@@ -1458,6 +1509,27 @@ pub fn write_session_nef_str(state: &WorkbenchSessionState) -> String {
         });
     }
 
+    let spin_system_coords: Vec<NefWorkbenchSpinSystemRow> = state
+        .spin_system_coords
+        .iter()
+        .map(|(&ss_id, &[h_ppm, n_ppm])| NefWorkbenchSpinSystemRow {
+            spin_system_id: ss_id,
+            h_ppm,
+            n_ppm,
+        })
+        .collect();
+
+    let mut reference_shifts = Vec::new();
+    for (&res_idx, atoms) in &state.reference_shifts {
+        for (atom, &val) in atoms {
+            reference_shifts.push(NefWorkbenchReferenceShiftRow {
+                residue_seq_idx: res_idx,
+                atom_name: atom.clone(),
+                value: val,
+            });
+        }
+    }
+
     let shift_list_crc32 = Some(compute_nef_shift_lists_crc32(&doc.shift_lists));
 
     doc.workbench_session = Some(NefWorkbenchSaveframe {
@@ -1469,10 +1541,14 @@ pub fn write_session_nef_str(state: &WorkbenchSessionState) -> String {
         view_bounds_ppm: state.view_bounds_ppm,
         shift_list_crc32,
         peaks_origin: state.peaks_origin.clone(),
+        shifts_origin: state.shifts_origin.clone(),
+        reference_origin: state.reference_origin.clone(),
         residues,
         peaks,
         assignments,
         assignment_shifts,
+        spin_system_coords,
+        reference_shifts,
         locks,
         confirmed_links,
         contour_layers,
@@ -1610,6 +1686,19 @@ pub fn read_session_nef_str(text: &str) -> Result<WorkbenchSessionState, String>
             }
         }
 
+        let mut spin_system_coords: BTreeMap<usize, [f64; 2]> = BTreeMap::new();
+        for ss in wb.spin_system_coords {
+            spin_system_coords.insert(ss.spin_system_id, [ss.h_ppm, ss.n_ppm]);
+        }
+
+        let mut reference_shifts: BTreeMap<usize, BTreeMap<String, f64>> = BTreeMap::new();
+        for sh in wb.reference_shifts {
+            reference_shifts
+                .entry(sh.residue_seq_idx)
+                .or_default()
+                .insert(sh.atom_name, sh.value);
+        }
+
         let state = WorkbenchSessionState {
             protein_name: wb.protein_name,
             chain_code: wb.chain_code,
@@ -1625,6 +1714,10 @@ pub fn read_session_nef_str(text: &str) -> Result<WorkbenchSessionState, String>
             processing_recipes,
             qc_verdict,
             peaks_origin: wb.peaks_origin,
+            shifts_origin: wb.shifts_origin,
+            reference_origin: wb.reference_origin,
+            spin_system_coords,
+            reference_shifts,
             load_warnings,
         };
         state.validate_invariants()?;

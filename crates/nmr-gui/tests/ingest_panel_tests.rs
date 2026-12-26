@@ -644,3 +644,48 @@ fn test_v0150_p1_8_browser_archive_caps_bulk_skip_1d_hostile_and_js_rust_cap_par
         assert!(try_load_1d_ucsf_or_pipe_bytes("hostile1d.ft1", &bytes).is_none());
     }
 }
+
+#[test]
+fn test_dropped_smi_and_fasta_route_directly_to_text_table() {
+    use nmr_gui::ingest_panel::{
+        ingest_dropped_payloads, load_native_path_1d_or_workspace, DroppedPayload,
+        IngestDropOutcome,
+    };
+
+    for (name, body) in [
+        ("aspirin.smi", "CC(=O)Oc1ccccc1C(=O)O aspirin\n"),
+        ("ethanol.smiles", "CCO ethanol\n"),
+        ("ubq.fasta", ">ubq\nMQIFVKTLTG\n"),
+        ("peptide.fa", ">pep\nACDEFG\n"),
+        ("frag.seq", "ALA 1\nGLY 2\n"),
+    ] {
+        let out = ingest_dropped_payloads(&[DroppedPayload::new(
+            name.to_string(),
+            body.as_bytes().to_vec(),
+        )])
+        .unwrap_or_else(|e| panic!("payload {name} should ingest cleanly: {e}"));
+        assert!(
+            matches!(out, IngestDropOutcome::TextTable { .. }),
+            "expected TextTable for payload {name}, got workspace/other"
+        );
+    }
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("ferric_drop_smi_fasta_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    for (name, body) in [
+        ("aspirin.smi", "CC(=O)Oc1ccccc1C(=O)O\n"),
+        ("ubq.fasta", ">ubq\nMQIFVKTLTG\n"),
+    ] {
+        let p = tmp_dir.join(name);
+        std::fs::write(&p, body).unwrap();
+        let out = load_native_path_1d_or_workspace(&p)
+            .unwrap_or_else(|e| panic!("native path {name} should ingest cleanly: {e}"));
+        assert!(
+            matches!(out, IngestDropOutcome::TextTable { .. }),
+            "expected TextTable for native path {name}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+}

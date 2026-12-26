@@ -466,6 +466,9 @@ fn test_t30_3_3zone_workbench_overlays_bidirectional_links_and_qm_refine_signed_
         integral: 3.0,
         ..Default::default()
     }];
+    stack.active_structure_molecule = Stack1dState::current_octet_active_molecule(&octet);
+    stack.fit_structure_smiles = Stack1dState::current_octet_canonical_smiles(&octet);
+    stack.fit_structure_sig = Stack1dState::current_octet_structure_sig(&octet);
 
     let fit_res = stack
         .fit_qm_spin_system_in_window(
@@ -825,6 +828,9 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
         integral: 3.0,
         ..Default::default()
     }];
+    stack.active_structure_molecule = Stack1dState::current_octet_active_molecule(&octet);
+    stack.fit_structure_smiles = Stack1dState::current_octet_canonical_smiles(&octet);
+    stack.fit_structure_sig = Stack1dState::current_octet_structure_sig(&octet);
     let fit_res = stack
         .fit_qm_spin_system_in_window(
             0,
@@ -5466,5 +5472,155 @@ fn test_foreign_signal_owner_banner_text_on_13c_and_workbench() {
     assert!(
         !msg_13c.to_ascii_lowercase().contains("open workbench"),
         "13C banner must not tell users to open Workbench to sync, got: {msg_13c}"
+    );
+}
+
+#[test]
+fn r11_workbench_open_preserves_sample_c_refined_fits() {
+    use nmr_core::project::{load_project_bytes, save_project_bytes};
+    use nmr_core::session::WorkbenchSessionState;
+    use nmr_gui::project_bridge::{
+        apply_project_to_workbench, capture_project_from_workbench, WorkbenchCaptureOptions,
+    };
+    use nmr_gui::stack1d_panel::render_small_molecule_3zone_workbench;
+
+    let session = WorkbenchSessionState::default();
+    let mut octet = ChemDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Ibuprofen",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let ibu_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Sample C",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    let c_id = stack.active_trace_id().expect("Sample C id").to_string();
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert!(stack.refine_all_signals_with_qm() > 0);
+    let refined_before = stack.fitted_signals.clone();
+    assert!(refined_before.iter().any(|s| s.qm_refined));
+
+    // Switch to Ibuprofen (Process) and save `.ferric`.
+    stack.activate_trace_page(ibu_idx);
+    stack.small_mol_3zone_mode = false;
+    let project = capture_project_from_workbench(
+        &session,
+        &stack,
+        &octet,
+        &WorkbenchCaptureOptions::default(),
+    )
+    .expect("capture project in Process on Ibuprofen");
+    let bytes = save_project_bytes(&project).expect("save bytes");
+    let reloaded = load_project_bytes(&bytes).expect("reload bytes");
+
+    let mut session2 = WorkbenchSessionState::default();
+    let mut stack2 = Stack1dState::default();
+    let mut octet2 = ChemDrawPanel::new();
+    apply_project_to_workbench(&reloaded, &mut session2, &mut stack2, &mut octet2)
+        .expect("reopen project");
+
+    // Open 3-Zone Workbench passively while Ibuprofen is still active.
+    let ctx = egui::Context::default();
+    let raw = egui::RawInput {
+        screen_rect: Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            egui::vec2(1440.0, 900.0),
+        )),
+        ..Default::default()
+    };
+    let _ = run_ui_clean(&ctx, raw, |ui| {
+        render_small_molecule_3zone_workbench(ui, &mut stack2, &mut octet2);
+    });
+
+    assert_eq!(
+        stack2.fitted_signals_trace_id.as_deref(),
+        Some(c_id.as_str()),
+        "opening Workbench on Ibuprofen must keep Sample C as owner"
+    );
+    assert_eq!(stack2.fitted_signals.len(), refined_before.len());
+    assert!(
+        stack2.fitted_signals.iter().any(|s| s.qm_refined),
+        "opening Workbench on Ibuprofen must preserve Sample C's refined 1D fits"
+    );
+}
+
+#[test]
+fn r2_s1_s2_foreign_refined_guard_refreshes_metadata_and_banner_warns() {
+    use nmr_core::chem_mol::layout::clean_2d;
+    use nmr_core::chem_mol::parse_smiles;
+    use nmr_gui::stack1d_panel::foreign_signal_owner_banner_text;
+
+    let mut octet = ChemDrawPanel::new();
+    octet.recompute_live_analytics();
+    let mut stack = Stack1dState::default();
+
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Ibuprofen",
+        &[(7.20, 1.0), (3.70, 0.9), (1.85, 0.7), (0.90, 1.3)],
+    )]);
+    let ibu_idx = stack.ref_trace_idx;
+    stack.load_user_spectra(vec![synthetic_1h_with_peaks(
+        "Sample C",
+        &[(8.20, 1.0), (6.50, 0.8), (2.15, 1.2)],
+    )]);
+    let c_id = stack.active_trace_id().expect("Sample C id").to_string();
+
+    stack.sync_from_octet_workbench(&octet, &[]);
+    assert!(stack.refine_all_signals_with_qm() > 0);
+    let refined_before = stack.fitted_signals.clone();
+    let old_hsqc_count = stack.cross_peaks_2d.len();
+
+    // Switch to Ibuprofen (non-owner) and load ethanol (C2H6O, 6 H) into octet.
+    stack.activate_trace_page(ibu_idx);
+    let mut eth = parse_smiles("CCO").expect("ethanol smiles");
+    clean_2d(&mut eth);
+    octet.set_scene(nmr_core::chem_render::RenderScene::from(&eth));
+    octet.recompute_live_analytics();
+
+    stack.sync_from_octet_workbench_preserving_foreign_refined(&octet, &[]);
+
+    // S1: proton count and HSQC preview refreshed to ethanol, while Sample C's refined fits stayed intact.
+    assert_eq!(
+        stack.expected_formula_protons,
+        Some(6),
+        "S1: expected_formula_protons must refresh to ethanol (6 H) even while guard is active"
+    );
+    assert!(
+        stack.cross_peaks_2d.len() != old_hsqc_count || old_hsqc_count <= 3,
+        "S1: HSQC cross-peaks must refresh for the new molecule"
+    );
+    assert_eq!(
+        stack.fitted_signals_trace_id.as_deref(),
+        Some(c_id.as_str()),
+        "S1: Sample C must remain signal owner"
+    );
+    assert_eq!(stack.fitted_signals, refined_before);
+
+    // S2: both Process and Workbench foreign-owner messages point to 2. Predict and warn about replacement.
+    for in_wb in [false, true] {
+        stack.small_mol_3zone_mode = in_wb;
+        let msg = foreign_signal_owner_banner_text(&stack);
+        assert!(
+            !msg.to_ascii_lowercase().contains("open workbench"),
+            "S2 (wb={in_wb}): must not say 'open Workbench': {msg}"
+        );
+        assert!(
+            msg.contains("2. Predict") && msg.contains("replaces"),
+            "S2 (wb={in_wb}): must mention '2. Predict' and warn it replaces refined fits: {msg}"
+        );
+    }
+    let err = stack
+        .refine_signal_with_qm(0)
+        .expect_err("refine on non-owner must error");
+    assert!(
+        !err.to_ascii_lowercase().contains("open workbench")
+            && err.contains("2. Predict")
+            && err.contains("replaces"),
+        "S2: refine error must mention '2. Predict' and replacement warning: {err}"
     );
 }

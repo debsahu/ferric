@@ -128,6 +128,7 @@ pub struct ShareLinkOutput {
     pub byte_len: usize,
     pub exceeds_warn_threshold: bool,
     pub warning: Option<String>,
+    pub protein_data_omitted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -153,6 +154,8 @@ pub struct SmallMolSnapshot {
     pub formatted_journal_report: String,
     pub fitted_signals: Vec<FittedSignalSnapshot>,
     pub fitted_signals_trace_id: Option<String>,
+    pub fit_structure_smiles: Option<String>,
+    pub fit_structure_sig: Option<u64>,
     pub signals_sync_stale: bool,
     pub selected_signal_idx: Option<usize>,
     pub residual_windows: Vec<ResidualWindowSnapshot>,
@@ -165,6 +168,9 @@ pub struct SmallMolSnapshot {
     /// Optional Reaction Monitoring Studio snapshot (`"reaction_monitor"` key).
     /// Omitted from serialized JSON when `None`; older `.ferric` archives omitting it load cleanly.
     pub reaction_monitor: Option<Value>,
+    /// Optional active workspace view when saved (`"protein_assign"` | `"small_molecule"` | `"process_1d"`).
+    /// Omitted from serialized JSON when `None`; older `.ferric` archives load cleanly.
+    pub saved_workspace_view: Option<String>,
 }
 
 /// Serializable chemical structure & prediction state from [`ChemDrawPanel`].
@@ -991,6 +997,16 @@ impl SmallMolSnapshot {
             formatted_journal_report: stack1d.formatted_journal_report.clone(),
             fitted_signals,
             fitted_signals_trace_id: stack1d.fitted_signals_trace_id.clone(),
+            fit_structure_smiles: stack1d.fit_structure_smiles.clone().or_else(|| {
+                (!stack1d.fitted_signals.is_empty())
+                    .then(|| Stack1dState::current_octet_canonical_smiles(octet))
+                    .flatten()
+            }),
+            fit_structure_sig: stack1d.fit_structure_sig.or_else(|| {
+                (!stack1d.fitted_signals.is_empty())
+                    .then(|| Stack1dState::current_octet_structure_sig(octet))
+                    .flatten()
+            }),
             signals_sync_stale,
             selected_signal_idx: stack1d.selected_signal_idx,
             residual_windows,
@@ -1071,6 +1087,7 @@ impl SmallMolSnapshot {
                 show_journal_card: stack1d.show_journal_card,
             },
             reaction_monitor: None,
+            saved_workspace_view: None,
         }
     }
 
@@ -1150,6 +1167,8 @@ impl SmallMolSnapshot {
             "formatted_journal_report": self.formatted_journal_report,
             "fitted_signals": fitted_val,
             "fitted_signals_trace_id": self.fitted_signals_trace_id,
+            "fit_structure_smiles": self.fit_structure_smiles,
+            "fit_structure_sig": self.fit_structure_sig,
             "signals_sync_stale": self.signals_sync_stale,
             "selected_signal_idx": self.selected_signal_idx,
             "residual_windows": res_win_val,
@@ -1162,6 +1181,13 @@ impl SmallMolSnapshot {
         });
         if let (Some(rm), Some(obj)) = (self.reaction_monitor.as_ref(), map.as_object_mut()) {
             obj.insert("reaction_monitor".to_string(), rm.clone());
+        }
+        if let (Some(view), Some(obj)) = (self.saved_workspace_view.as_deref(), map.as_object_mut())
+        {
+            obj.insert(
+                "saved_workspace_view".to_string(),
+                Value::String(view.to_string()),
+            );
         }
         Ok(map)
     }
@@ -1368,6 +1394,11 @@ impl SmallMolSnapshot {
             formatted_journal_report: get_string(obj, "formatted_journal_report"),
             fitted_signals,
             fitted_signals_trace_id: get_opt_string(obj, "fitted_signals_trace_id"),
+            fit_structure_smiles: get_opt_string(obj, "fit_structure_smiles"),
+            fit_structure_sig: obj.get("fit_structure_sig").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            }),
             signals_sync_stale: get_bool(obj, "signals_sync_stale", false),
             selected_signal_idx: get_usize(obj, "selected_signal_idx"),
             residual_windows,
@@ -1381,6 +1412,7 @@ impl SmallMolSnapshot {
                 .get("reaction_monitor")
                 .filter(|v| !v.is_null())
                 .cloned(),
+            saved_workspace_view: get_opt_string(obj, "saved_workspace_view"),
         })
     }
 
@@ -1484,6 +1516,38 @@ pub fn set_project_reaction_monitor_snapshot(
         }
     }
     Ok(())
+}
+
+/// Retrieve the optional backward-compatible `"saved_workspace_view"` tag embedded inside
+/// a [`FerricProject`], if present (`"protein_assign"` | `"small_molecule"` | `"process_1d"`).
+pub fn get_project_saved_workspace_view(project: &FerricProject) -> Option<&str> {
+    project
+        .small_molecule
+        .as_ref()
+        .and_then(Value::as_object)
+        .and_then(|obj| obj.get("saved_workspace_view"))
+        .and_then(Value::as_str)
+}
+
+/// Attach (or clear) the optional backward-compatible `"saved_workspace_view"` tag inside
+/// `project.small_molecule` so reopening a project carrying both protein and small-molecule
+/// data returns to the view that was active when saved.
+pub fn set_project_saved_workspace_view(project: &mut FerricProject, view: Option<&str>) {
+    match view {
+        Some(v) => {
+            if let Some(Value::Object(obj)) = project.small_molecule.as_mut() {
+                obj.insert(
+                    "saved_workspace_view".to_string(),
+                    Value::String(v.to_string()),
+                );
+            }
+        }
+        None => {
+            if let Some(Value::Object(obj)) = project.small_molecule.as_mut() {
+                obj.remove("saved_workspace_view");
+            }
+        }
+    }
 }
 
 /// Return `true` when `project` carries a `dosy_synthetic_mixture` recipe or DOSY mixture metadata.
@@ -2014,8 +2078,25 @@ pub fn apply_project_to_workbench(
         next_stack.rebuild_global_fitted_and_residual_traces();
         next_stack.rebuild_residual_windows();
     }
+    let active_sub = octet.active_molecule_subgraph();
+    let topo_scene = if !active_sub.atoms.is_empty() {
+        &active_sub
+    } else {
+        &octet.scene
+    };
+    next_stack.active_structure_molecule = Stack1dState::current_octet_active_molecule(octet);
+    next_stack.fit_structure_smiles = snap.fit_structure_smiles.clone().or_else(|| {
+        (!next_stack.fitted_signals.is_empty())
+            .then(|| Stack1dState::current_octet_canonical_smiles(octet))
+            .flatten()
+    });
+    next_stack.fit_structure_sig = snap.fit_structure_sig.or_else(|| {
+        (!next_stack.fitted_signals.is_empty())
+            .then(|| Stack1dState::current_octet_structure_sig(octet))
+            .flatten()
+    });
     next_stack.structure_h_topology = StructureHTopology::from_scene_and_1h(
-        &octet.scene,
+        topo_scene,
         &octet.cached_1h,
         &next_stack.fitted_signals,
     );
@@ -2306,14 +2387,38 @@ pub fn create_share_link_from_workbench(
     title: &str,
     sanitize: bool,
 ) -> Result<ShareLinkOutput, String> {
+    create_share_link_from_workbench_with_view(
+        base_url, session, stack1d, octet, title, sanitize, false,
+    )
+}
+
+/// Build a `#p=v1:` share link, keeping protein `session` data when `prefer_protein` is `true`
+/// and explicitly flagging [`ShareLinkOutput::protein_data_omitted`] whenever protein data is
+/// omitted from a small-molecule link.
+pub fn create_share_link_from_workbench_with_view(
+    base_url: &str,
+    session: &WorkbenchSessionState,
+    stack1d: &Stack1dState,
+    octet: &ChemDrawPanel,
+    title: &str,
+    sanitize: bool,
+    prefer_protein: bool,
+) -> Result<ShareLinkOutput, String> {
     session
         .validate_invariants()
         .map_err(|e| format!("invalid workbench session state: {e}"))?;
 
-    let is_small_mol_share = !octet.scene.is_empty()
-        || !stack1d.traces.is_empty()
+    let has_protein_data = !session.sequence.is_empty()
+        || !session.peaks.is_empty()
+        || !session.assignments.is_empty()
+        || !session.reference_shifts.is_empty();
+    let has_small_mol_work = !stack1d.traces.is_empty()
         || !stack1d.picked_peaks.is_empty()
-        || !stack1d.roi_regions.is_empty();
+        || !stack1d.roi_regions.is_empty()
+        || stack1d.small_mol_3zone_mode;
+    let keep_protein = has_protein_data && (prefer_protein || !has_small_mol_work);
+    let is_small_mol_share = !keep_protein && (has_small_mol_work || !octet.scene.is_empty());
+    let protein_data_omitted = has_protein_data && is_small_mol_share;
     let share_session = if is_small_mol_share {
         // Strip unrelated protein peak/assignment tables so default small-molecule demo links stay < 8 KiB.
         WorkbenchSessionState {
@@ -2328,11 +2433,24 @@ pub fn create_share_link_from_workbench(
     project.kind = ProjectKind::StartingPoint;
     project.storage_mode = StorageMode::Compact;
 
-    let (snap, recipe_assets) = SmallMolSnapshot::compact_for_share_link(stack1d, octet);
-    let mut snap_val = snap.to_json_value()?;
-    compact_snapshot_json_for_share(&mut snap_val);
-    project.small_molecule = Some(snap_val);
-    project.spectra = recipe_assets;
+    if keep_protein && has_small_mol_work {
+        // When sharing from Assign view with protein data + 1D traces, omit heavy small-mol
+        // payloads so the protein session fits within the URL fragment budget.
+        let empty_stack = Stack1dState::default();
+        let empty_octet = ChemDrawPanel::new();
+        let (snap, recipe_assets) =
+            SmallMolSnapshot::compact_for_share_link(&empty_stack, &empty_octet);
+        let mut snap_val = snap.to_json_value()?;
+        compact_snapshot_json_for_share(&mut snap_val);
+        project.small_molecule = Some(snap_val);
+        project.spectra = recipe_assets;
+    } else {
+        let (snap, recipe_assets) = SmallMolSnapshot::compact_for_share_link(stack1d, octet);
+        let mut snap_val = snap.to_json_value()?;
+        compact_snapshot_json_for_share(&mut snap_val);
+        project.small_molecule = Some(snap_val);
+        project.spectra = recipe_assets;
+    }
     project.sync_manifest();
 
     let encoded =
@@ -2347,12 +2465,22 @@ pub fn create_share_link_from_workbench(
         base_url.trim().trim_end_matches('#'),
         formatted.fragment
     );
+    let warning = if protein_data_omitted {
+        let note = "Protein data was omitted from this small-molecule share link; switch to Assign view to share protein data.";
+        Some(match formatted.warning {
+            Some(existing) => format!("{existing} {note}"),
+            None => note.to_string(),
+        })
+    } else {
+        formatted.warning
+    };
     Ok(ShareLinkOutput {
         url,
         fragment: formatted.fragment,
         byte_len: encoded.byte_len,
         exceeds_warn_threshold: encoded.exceeds_warn_threshold,
-        warning: formatted.warning,
+        warning,
+        protein_data_omitted,
     })
 }
 

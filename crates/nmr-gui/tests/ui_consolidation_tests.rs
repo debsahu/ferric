@@ -1418,6 +1418,37 @@ fn test_r3_small_molecule_1600x757_drawer_fit_and_u10r_obstacle_separation() {
                     stack.last_hsqc_c13_ticks
                 );
             }
+            // Verify 13C tick labels align vertically to `inner_plot`, matching marker projection.
+            let marker_pad = 5.5_f32
+                .min(hsqc_plot.width() * 0.2)
+                .min(hsqc_plot.height() * 0.2);
+            let inner_plot = hsqc_plot.shrink(marker_pad);
+            let (mut c_min, mut c_max) = (f64::INFINITY, f64::NEG_INFINITY);
+            for cp in &stack.cross_peaks_2d {
+                if cp.f1_ppm.is_finite() {
+                    c_min = c_min.min(cp.f1_ppm);
+                    c_max = c_max.max(cp.f1_ppm);
+                }
+            }
+            let c_span_raw = (c_max - c_min).max(20.0);
+            let c_pad = (c_span_raw * 0.16).max(20.0);
+            let f1_lo = (c_min - c_pad).clamp(-10.0, 0.0);
+            let f1_hi = (c_max + c_pad).max(168.0);
+            let expected_y_100 = inner_plot.top()
+                + (((100.0 - f1_lo) / (f1_hi - f1_lo)) as f32) * inner_plot.height();
+            let tick_100_pos = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "100" && t.pos.x < hsqc_plot.left() => {
+                    Some(t.pos)
+                }
+                _ => None,
+            });
+            if let Some(tp) = tick_100_pos {
+                assert!(
+                    (tp.y - expected_y_100).abs() <= 8.0,
+                    "HSQC 100 ppm tick y={} should align near inner_plot y={expected_y_100}",
+                    tp.y
+                );
+            }
         }
     }
 }

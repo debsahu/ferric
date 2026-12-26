@@ -11,7 +11,7 @@
 //!    bounded fast-cap execution on `wasm32`.
 //! 2. **MaxEnt 2D NUS** (`nmr_core::maxent_nus`, `T22.13`): Convex accelerated 2D hypercomplex
 //!    Maximum-Entropy non-uniform sampling reconstruction from user-supplied 2D NUS interferogram
-//!    TSV (`t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss` or `t1_idx, re, im`) or the clearly badged
+//!    TSV (`t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss` or `t1_idx, t2_idx, re, im`) or the clearly badged
 //!    `[Synthetic 3-Peak Demo]` Poisson-gap generator, with configurable `lambda` (fixed or Morozov
 //!    discrepancy principle), `def`, `max_iter`, `States` / `States-TPPI` quadrature encoding
 //!    (surfacing the fail-closed error on `EchoAntiecho`), KKT stationarity residual, duality gap,
@@ -230,7 +230,7 @@ impl P22ToolTab {
                 "Input: Active 2D spectrum ROI window or synthetic overlapped doublet + editable peak seeds -> Output: Coupled 2D VarPro centers, FWHMs, amplitudes, CRLB SEs, reduced chi2 & fail-closed diagnostics."
             }
             Self::MaxEntNus => {
-                "Input: User 2D NUS interferogram TSV (t1,t2,re_cc,im_cs,im_sc,re_ss or t1,re,im) or [Synthetic 3-Peak Demo] schedule, quad mode & lambda -> Output: Convex 2D MaxEnt spectrum, KKT residual, duality gap & nonlinearity disclosure."
+                "Input: User 2D NUS interferogram TSV (t1,t2,re_cc,im_cs,im_sc,re_ss or t1,t2,re,im) or [Synthetic 3-Peak Demo] schedule, quad mode & lambda -> Output: Convex 2D MaxEnt spectrum, KKT residual, duality gap & nonlinearity disclosure."
             }
             Self::ArtsyRdc => {
                 "Input: ARTSY peak-intensity TSV (seq_id, res_name, i_ref, i_att, sigma), dephasing T & isotropic J_iso +/- sigma_J -> Output: Sortable |1J_NH + 1D_NH| and 1D_NH +/- sigma (quadrature) table, quality flags & Copy TSV."
@@ -805,7 +805,7 @@ pub enum MaxEntDataSource {
     #[default]
     SyntheticDemo,
     /// Real user-supplied 2D NUS interferogram TSV (`t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss`
-    /// or `t1_idx, re, im`).
+    /// or `t1_idx, t2_idx, re, im`).
     UserDataTsv,
 }
 
@@ -823,12 +823,16 @@ pub struct ParsedMaxEntTsv {
     pub obs_quad: Vec<[f64; 4]>,
     pub mask: Vec<bool>,
     pub sampled_count: usize,
+    pub duplicate_count: usize,
+    pub warnings: Vec<String>,
 }
 
 struct PreparedMaxEntInput {
     obs_quad: Vec<[f64; 4]>,
     mask: Vec<bool>,
     sampled_count: usize,
+    duplicate_count: usize,
+    warnings: Vec<String>,
     source: MaxEntDataSource,
 }
 
@@ -869,6 +873,8 @@ struct MaxEntBgOutput {
     source: MaxEntDataSource,
     mask: Vec<bool>,
     sampled_count: usize,
+    duplicate_count: usize,
+    warnings: Vec<String>,
     outcome: Result<MaxEntResult<[f64; 4]>, String>,
 }
 
@@ -899,7 +905,7 @@ pub struct MaxEntTabState {
     /// Editable 0-based `(t2, t1)` NUS schedule text buffer for `[Synthetic 3-Peak Demo]`.
     pub schedule_text: String,
     /// Editable user-supplied 2D NUS interferogram TSV (`t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss`
-    /// or `t1_idx, re, im`).
+    /// or `t1_idx, t2_idx, re, im`).
     pub user_data_tsv: String,
     /// Provenance of the currently displayed reconstruction result.
     pub last_run_source: Option<MaxEntDataSource>,
@@ -945,7 +951,7 @@ impl Default for MaxEntTabState {
             adaptive_restart: true,
             schedule_text: String::new(),
             user_data_tsv: String::from(
-                "# Paste 2D NUS interferogram rows: t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss\n# Or 1D indirect slice (t2_idx=0): t1_idx, re, im\nt1_idx\tt2_idx\tre_cc\tim_cs\tim_sc\tre_ss\n",
+                "# Paste 2D NUS interferogram rows: t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss\n# Or 4-col complex 2D rows: t1_idx, t2_idx, re, im\nt1_idx\tt2_idx\tre_cc\tim_cs\tim_sc\tre_ss\n",
             ),
             last_run_source: None,
             last_mask: Vec::new(),
@@ -1211,7 +1217,10 @@ impl MaxEntTabState {
     /// Accepts:
     /// - 6 columns: `t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss` (full 2D hypercomplex quadrant)
     /// - 4 columns: `t1_idx, t2_idx, re, im` (mapped to `[re, im, 0, 0]`)
-    /// - 3 columns: `t1_idx, re, im` (1D indirect slice at `t2_idx = 0`, mapped to `[re, im, 0, 0]`)
+    ///
+    /// Rejects 3-column 1D-slice rows (`t1_idx, re, im`) because 2D MaxEnt NUS requires explicit
+    /// `(t1_idx, t2_idx)` coordinates. Duplicate `(t1_idx, t2_idx)` rows emit a warning (last row
+    /// wins).
     ///
     /// Optional header rows starting with `t1`/`t2`/`k1`/`k2`/`idx`/`row` are skipped; if a header
     /// explicitly specifies `t2` first and `t1` second, `(t2_idx, t1_idx)` column order is honored.
@@ -1227,6 +1236,8 @@ impl MaxEntTabState {
         let mut obs = vec![[0.0_f64; 4]; total];
         let mut mask = vec![false; total];
         let mut count = 0usize;
+        let mut duplicate_count = 0usize;
+        let mut warnings = Vec::new();
         let mut t2_first = false;
 
         for (line_idx, raw_line) in self.user_data_tsv.lines().enumerate() {
@@ -1304,20 +1315,14 @@ impl MaxEntTabState {
                     (k1, k2, [re, im, 0.0, 0.0])
                 }
                 3 => {
-                    let k1: usize = parts[0].parse().map_err(|_| {
-                        format!(
-                            "user TSV line {} invalid t1_idx '{}'",
-                            line_idx + 1,
-                            parts[0]
-                        )
-                    })?;
-                    let re = parse_f64_col(parts[1], "re", line_idx)?;
-                    let im = parse_f64_col(parts[2], "im", line_idx)?;
-                    (k1, 0usize, [re, im, 0.0, 0.0])
+                    return Err(format!(
+                        "user TSV line {} rejected: 3-column 1D-slice format (t1_idx, re, im) is not supported for 2D MaxEnt NUS; provide 6 cols (t1_idx t2_idx re_cc im_cs im_sc re_ss) or 4 cols (t1_idx t2_idx re im)",
+                        line_idx + 1
+                    ));
                 }
                 other => {
                     return Err(format!(
-                        "user TSV line {} expected 6 cols (t1_idx t2_idx re_cc im_cs im_sc re_ss), 4 cols (t1_idx t2_idx re im), or 3 cols (t1_idx re im); got {other}",
+                        "user TSV line {} expected 6 cols (t1_idx t2_idx re_cc im_cs im_sc re_ss) or 4 cols (t1_idx t2_idx re im); got {other}",
                         line_idx + 1
                     ));
                 }
@@ -1330,16 +1335,30 @@ impl MaxEntTabState {
                 ));
             }
             let flat = k2 * n1 + k1;
-            obs[flat] = quad;
-            if !mask[flat] {
+            if mask[flat] {
+                duplicate_count += 1;
+                if duplicate_count <= 5 {
+                    warnings.push(format!(
+                        "line {}: duplicate coordinate (t1={k1}, t2={k2}) overwrote earlier row",
+                        line_idx + 1
+                    ));
+                }
+            } else {
                 mask[flat] = true;
                 count += 1;
             }
+            obs[flat] = quad;
+        }
+        if duplicate_count > 5 {
+            warnings.push(format!(
+                "...and {} more duplicate coordinate row(s)",
+                duplicate_count - 5
+            ));
         }
 
         if count == 0 {
             return Err(
-                "User MaxEnt TSV contains zero sampled rows (expected t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss or t1_idx, re, im)."
+                "User MaxEnt TSV contains zero sampled rows (expected t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss or t1_idx, t2_idx, re, im)."
                     .to_string(),
             );
         }
@@ -1347,6 +1366,8 @@ impl MaxEntTabState {
             obs_quad: obs,
             mask,
             sampled_count: count,
+            duplicate_count,
+            warnings,
         })
     }
 
@@ -1394,6 +1415,8 @@ impl MaxEntTabState {
                     obs_quad,
                     mask,
                     sampled_count,
+                    duplicate_count: 0,
+                    warnings: Vec::new(),
                     source: MaxEntDataSource::SyntheticDemo,
                 })
             }
@@ -1403,6 +1426,8 @@ impl MaxEntTabState {
                     obs_quad: parsed.obs_quad,
                     mask: parsed.mask,
                     sampled_count: parsed.sampled_count,
+                    duplicate_count: parsed.duplicate_count,
+                    warnings: parsed.warnings,
                     source: MaxEntDataSource::UserDataTsv,
                 })
             }
@@ -1414,9 +1439,11 @@ impl MaxEntTabState {
         source: MaxEntDataSource,
         mask: Vec<bool>,
         count: usize,
+        dup_info: (usize, Vec<String>),
         outcome: Result<MaxEntResult<[f64; 4]>, String>,
         wasm_capped: bool,
     ) -> Result<(), String> {
+        let (duplicate_count, warnings) = dup_info;
         self.last_mask = mask;
         self.last_sampled_count = count;
         match outcome {
@@ -1430,8 +1457,16 @@ impl MaxEntTabState {
                 } else {
                     ""
                 };
+                let dup_note = if duplicate_count > 0 {
+                    format!(
+                        " | WARNING: {duplicate_count} duplicate TSV row(s) overwritten ({})",
+                        warnings.join("; ")
+                    )
+                } else {
+                    String::new()
+                };
                 self.status_message = format!(
-                    "{tag} MaxEnt 2D finished{cap_note}: {} iters, KKT={:.2e}, gap={:.2e}, lambda={:.3}, converged={}",
+                    "{tag} MaxEnt 2D finished{cap_note}: {} iters, KKT={:.2e}, gap={:.2e}, lambda={:.3}, converged={}{dup_note}",
                     res.iterations,
                     res.kkt_residual_inf,
                     res.duality_gap,
@@ -1495,6 +1530,7 @@ impl MaxEntTabState {
             prepared.source,
             prepared.mask,
             prepared.sampled_count,
+            (prepared.duplicate_count, prepared.warnings),
             out,
             false,
         )
@@ -1520,6 +1556,8 @@ impl MaxEntTabState {
             obs_quad,
             mask,
             sampled_count: count,
+            duplicate_count,
+            warnings,
             source,
         } = prepared;
         let cfg = self.build_config();
@@ -1539,6 +1577,8 @@ impl MaxEntTabState {
                     source,
                     mask,
                     sampled_count: count,
+                    duplicate_count,
+                    warnings,
                     outcome,
                 });
             });
@@ -1575,7 +1615,14 @@ impl MaxEntTabState {
                 }
             }
             let outcome = reconstruct_maxent_2d(&obs_quad, n2, n1, &mask, quad_modes, &capped_cfg);
-            let _ = self.apply_outcome(source, mask, count, outcome, was_capped);
+            let _ = self.apply_outcome(
+                source,
+                mask,
+                count,
+                (duplicate_count, warnings),
+                outcome,
+                was_capped,
+            );
         }
     }
 
@@ -1611,6 +1658,7 @@ impl MaxEntTabState {
                         out.source,
                         out.mask,
                         out.sampled_count,
+                        (out.duplicate_count, out.warnings),
                         out.outcome,
                         false,
                     );
@@ -3724,7 +3772,7 @@ fn show_maxent_tab(ui: &mut egui::Ui, st: &mut MaxEntTabState, theme: &P22ToolsT
             MaxEntDataSource::UserDataTsv => {
                 ui.label(
                     egui::RichText::new(
-                        "Editable User 2D NUS Interferogram TSV (t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss  or  t1_idx, re, im; comments '#')",
+                        "Editable User 2D NUS Interferogram TSV (t1_idx, t2_idx, re_cc, im_cs, im_sc, re_ss  or  t1_idx, t2_idx, re, im; comments '#')",
                     )
                     .size(TYPE_CAPTION_PX)
                     .strong(),

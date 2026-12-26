@@ -258,6 +258,8 @@ pub struct AssignSetupInput {
     pub triage: AssignTriageSummary,
     /// Optional latest status message from picking or solving.
     pub last_status: String,
+    /// True when built-in demo peaks remain loaded (e.g. after a user sequence is applied).
+    pub demo_peaks_loaded: bool,
 }
 
 impl AssignSetupInput {
@@ -746,6 +748,19 @@ impl AssignSetupDrawerState {
                         egui::Color32::from_rgb(24, 38, 56),
                         egui::Color32::from_rgb(132, 206, 250),
                     );
+                    if input.demo_peaks_loaded {
+                        draw_status_pill(
+                            ui,
+                            "demo data",
+                            egui::Color32::from_rgb(76, 46, 20),
+                            egui::Color32::from_rgb(252, 184, 82),
+                        );
+                        ui.label(
+                            egui::RichText::new("Built-in demo peaks (excluded from XEASY/CARA export)")
+                                .size(TYPE_CAPTION_PX)
+                                .color(egui::Color32::from_rgb(252, 184, 82)),
+                        );
+                    }
                 });
                 ui.add_space(4.0);
 

@@ -236,19 +236,113 @@ fn format_display_ci95_lo(name: &str, unit: &str, ci95_lo: f64) -> f64 {
     }
 }
 
+/// Compute "nice" rounded numeric axis ticks using `1, 2, 5 × 10^k` step sizing.
+pub fn compute_nice_ticks(lo: f64, hi: f64, target_ticks: usize) -> Vec<f64> {
+    if !lo.is_finite() || !hi.is_finite() || hi <= lo {
+        return vec![0.0];
+    }
+    let span = hi - lo;
+    let rough = span / target_ticks.max(2) as f64;
+    let pow = 10.0_f64.powf(rough.log10().floor());
+    let frac = rough / pow;
+    let nice_frac = if frac <= 1.0 {
+        1.0
+    } else if frac <= 2.0 {
+        2.0
+    } else if frac <= 5.0 {
+        5.0
+    } else {
+        10.0
+    };
+    let step = (nice_frac * pow).max(1e-12);
+    let first = (lo / step).ceil() as i64;
+    let last = (hi / step).floor() as i64;
+    let mut ticks = Vec::new();
+    for k in first..=last {
+        let mut v = (k as f64) * step;
+        if v.abs() <= step * 1e-9 {
+            v = 0.0;
+        }
+        ticks.push(v);
+    }
+    if ticks.is_empty() {
+        ticks.push(lo);
+        ticks.push(hi);
+    }
+    ticks
+}
+
+fn tick_decimals_from_step(step: f64) -> usize {
+    if !step.is_finite() || step <= 0.0 || step >= 1.0 - 1e-9 {
+        0
+    } else {
+        ((-step.log10()).ceil() as usize).clamp(1, 4)
+    }
+}
+
 fn format_axis_tick(val: f64) -> String {
     let av = val.abs();
     if av == 0.0 {
         "0".to_string()
     } else if !(1e-2..1e4).contains(&av) {
         format!("{val:.1e}")
-    } else if av < 10.0 {
+    } else if (val - val.round()).abs() <= 1e-6 * av.max(1.0) {
+        format!("{:.0}", val.round())
+    } else if av < 1.0 {
         format!("{val:.2}")
-    } else if av < 100.0 {
-        format!("{val:.1}")
     } else {
-        format!("{val:.0}")
+        format!("{val:.1}")
     }
+}
+
+/// Format all ticks on one axis using a single consistent notation (`M5`).
+/// Avoids mixing scientific notation with fixed decimals on the same axis (e.g.
+/// `0, 5.0e-4, 0.0010, 0.0015` -> `0, 0.0005, 0.0010, 0.0015`).
+pub fn format_axis_ticks_consistent(ticks: &[f64], step: f64) -> Vec<String> {
+    let max_abs = ticks
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+    let use_sci = (step.is_finite() && step > 0.0 && step < 1e-4) || max_abs >= 1e5;
+    if use_sci {
+        ticks
+            .iter()
+            .map(|&val| {
+                if val.abs() <= step * 1e-9 || val == 0.0 {
+                    "0".to_string()
+                } else {
+                    format!("{val:.1e}")
+                }
+            })
+            .collect()
+    } else {
+        let decimals = tick_decimals_from_step(step);
+        ticks
+            .iter()
+            .map(|&val| {
+                if val.abs() <= step * 1e-9 || val == 0.0 {
+                    "0".to_string()
+                } else {
+                    let s = format!("{val:.decimals$}");
+                    if s == "-0" || s == "-0.0" {
+                        "0".to_string()
+                    } else {
+                        s
+                    }
+                }
+            })
+            .collect()
+    }
+}
+
+/// Format an axis tick value using decimal precision derived from the tick step (`M2`).
+pub fn format_axis_tick_for_step(val: f64, step: f64) -> String {
+    format_axis_ticks_consistent(&[val], step)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "0".to_string())
 }
 
 fn draw_dashed_hline(
@@ -2443,33 +2537,52 @@ impl ReactionPanelState {
             egui::Color32::from_rgb(203, 213, 225),
         );
 
-        // Plot gridlines and numeric ticks (5 ticks on both axes)
-        for k in 0..=4 {
-            let frac = k as f32 / 4.0;
+        let y_ticks = compute_nice_ticks(0.0, y_max, 5);
+        let y_step = y_ticks
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .find(|&d| d > 0.0)
+            .unwrap_or(1.0);
+        let t_disp_min = t_min * t_scale;
+        let t_disp_max = t_max * t_scale;
+        let x_ticks = compute_nice_ticks(t_disp_min, t_disp_max, 5);
+        let x_step = x_ticks
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .find(|&d| d > 0.0)
+            .unwrap_or(1.0);
+
+        let y_labels = format_axis_ticks_consistent(&y_ticks, y_step);
+        let x_labels = format_axis_ticks_consistent(&x_ticks, x_step);
+
+        // Plot gridlines and "nice" rounded numeric ticks (1, 2, 5 × 10^k)
+        for (&y_val, y_lbl) in y_ticks.iter().zip(y_labels.iter()) {
+            let frac = (y_val / y_max).clamp(0.0, 1.0) as f32;
             let y = plot.bottom() - frac * plot.height();
             painter.line_segment(
                 [egui::pos2(plot.left(), y), egui::pos2(plot.right(), y)],
                 grid_stroke,
             );
-            let y_val = y_max * (k as f64 / 4.0);
             painter.text(
                 egui::pos2(plot.left() - 6.0, y),
                 egui::Align2::RIGHT_CENTER,
-                format_axis_tick(y_val),
+                y_lbl,
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
-
+        }
+        for (&t_val, x_lbl) in x_ticks.iter().zip(x_labels.iter()) {
+            let frac = ((t_val - t_disp_min) / (t_disp_max - t_disp_min).max(1e-12)).clamp(0.0, 1.0)
+                as f32;
             let x = plot.left() + frac * plot.width();
             painter.line_segment(
                 [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
                 grid_stroke,
             );
-            let t_val = (t_min + (t_max - t_min) * (k as f64 / 4.0)) * t_scale;
             painter.text(
                 egui::pos2(x, plot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,
-                format_axis_tick(t_val),
+                x_lbl,
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
@@ -2540,19 +2653,19 @@ impl ReactionPanelState {
             egui::Stroke::new(1.0, egui::Color32::from_rgb(100, 116, 139)),
         );
 
-        // X-axis ticks and label on residual plot
-        for k in 0..=4 {
-            let frac = k as f32 / 4.0;
+        // X-axis ticks and label on residual plot (matching "nice" rounded time ticks)
+        for (&t_val, x_lbl) in x_ticks.iter().zip(x_labels.iter()) {
+            let frac = ((t_val - t_disp_min) / (t_disp_max - t_disp_min).max(1e-12)).clamp(0.0, 1.0)
+                as f32;
             let x = rplot.left() + frac * rplot.width();
             rp.line_segment(
                 [egui::pos2(x, rplot.top()), egui::pos2(x, rplot.bottom())],
                 grid_stroke,
             );
-            let t_val = (t_min + (t_max - t_min) * (k as f64 / 4.0)) * t_scale;
             rp.text(
                 egui::pos2(x, rplot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,
-                format_axis_tick(t_val),
+                x_lbl,
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
