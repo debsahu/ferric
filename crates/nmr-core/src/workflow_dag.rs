@@ -997,10 +997,41 @@ pub fn compute_stage_cache_key(
     sha256_hex(material.as_bytes())
 }
 
+/// Maximum number of files hashed individually during recursive `data_root` directory fingerprinting.
+/// When a dataset directory contains more than this many files, fingerprinting marks the run
+/// **uncacheable** so `execute_dag_manifest_real` bypasses cache reads and writes instead of
+/// hashing only a partial prefix (`T22.11` `P2-7`, Round 2 `S1`).
+pub const MAX_FINGERPRINT_FILES: usize = 1024;
+
+/// Maximum directory recursion depth during `data_root` fingerprinting.
+/// Directories nested deeper than this limit mark the run **uncacheable** so no nested file is
+/// silently skipped (`T22.11` `P2-7`, Round 2 `S1`).
+pub const MAX_FINGERPRINT_DEPTH: usize = 4;
+
+fn entry_approx_bytes(key: &str, art: &CachedArtifact) -> usize {
+    key.len()
+        .saturating_add(art.cache_key.len())
+        .saturating_add(art.node_sha256.len())
+        .saturating_add(art.input_fingerprint.len())
+        .saturating_add(art.output_digest.len())
+        .saturating_add(art.summary.len())
+        .saturating_add(art.payload_json.as_deref().map_or(0, str::len))
+        .saturating_add(64)
+}
+
 /// Content-addressed artifact cache shared across incremental executions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DagArtifactCache {
     pub entries: BTreeMap<String, CachedArtifact>,
+    /// Monotonic insertion sequence per key for oldest-first eviction (`S2`).
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    entry_order: BTreeMap<String, u64>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    next_seq: u64,
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
 }
 
 impl DagArtifactCache {
@@ -1019,21 +1050,128 @@ impl DagArtifactCache {
         self.entries.is_empty()
     }
 
+    /// Approximate in-memory serialized byte footprint of all cached entries (keys, metadata, and
+    /// serialized stage payloads).
+    pub fn approx_bytes(&self) -> usize {
+        self.entries.iter().fold(0usize, |acc, (k, art)| {
+            acc.saturating_add(entry_approx_bytes(k, art))
+        })
+    }
+
+    /// Remove all cached entries, returning the number of evicted entries.
+    pub fn clear(&mut self) -> usize {
+        let count = self.entries.len();
+        self.entries.clear();
+        self.entry_order.clear();
+        self.next_seq = 0;
+        count
+    }
+
+    /// Deterministically evict entries **oldest-first** until `self.len() <= max_entries` and
+    /// `self.approx_bytes() <= max_bytes`:
+    /// 1. First drops any single entry whose individual size exceeds `max_bytes` so one oversized
+    ///    entry cannot wipe out smaller valid entries (`S2`).
+    /// 2. Tracks a running byte total in `O(n log n)` total time rather than re-summing per
+    ///    eviction (`M1`).
+    /// 3. Spares keys in `preserve_keys` first and falls back to evicting preserved entries only
+    ///    if limits are still exceeded.
+    pub fn prune_to_limits(
+        &mut self,
+        max_entries: usize,
+        max_bytes: usize,
+        preserve_keys: &BTreeSet<String>,
+    ) -> usize {
+        let mut evicted = 0usize;
+        let mut running_bytes = 0usize;
+        let mut oversized: Vec<String> = Vec::new();
+
+        for (k, art) in &self.entries {
+            let sz = entry_approx_bytes(k, art);
+            if sz > max_bytes {
+                oversized.push(k.clone());
+            } else {
+                running_bytes = running_bytes.saturating_add(sz);
+            }
+        }
+        for k in oversized {
+            self.entries.remove(&k);
+            self.entry_order.remove(&k);
+            evicted += 1;
+        }
+
+        if self.entries.len() > max_entries || running_bytes > max_bytes {
+            let mut candidates: Vec<(bool, u64, String, usize)> = self
+                .entries
+                .iter()
+                .map(|(k, art)| {
+                    let is_preserved = preserve_keys.contains(k);
+                    let seq = self.entry_order.get(k).copied().unwrap_or(0);
+                    let sz = entry_approx_bytes(k, art);
+                    (is_preserved, seq, k.clone(), sz)
+                })
+                .collect();
+            candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| a.1.cmp(&b.1))
+                    .then_with(|| a.2.cmp(&b.2))
+            });
+
+            for (_, _, k, sz) in candidates {
+                if self.entries.len() <= max_entries && running_bytes <= max_bytes {
+                    break;
+                }
+                self.entries.remove(&k);
+                self.entry_order.remove(&k);
+                running_bytes = running_bytes.saturating_sub(sz);
+                evicted += 1;
+            }
+        }
+
+        evicted
+    }
+
+    /// Deterministically evict entries oldest-first until `self.approx_bytes() <= max_bytes`.
+    pub fn prune_to_max_bytes(&mut self, max_bytes: usize) -> usize {
+        self.prune_to_limits(usize::MAX, max_bytes, &BTreeSet::new())
+    }
+
     /// Look up a cached artifact by its composite cache key (or legacy `node_sha256`).
     pub fn get(&self, key: &str) -> Option<&CachedArtifact> {
         self.entries.get(key)
     }
 
     /// Insert or update an artifact keyed by `artifact.cache_key` (falling back to `node_sha256`
-    /// if `cache_key` is empty).
+    /// if `cache_key` is empty), updating its monotonic insertion sequence for oldest-first
+    /// eviction.
     pub fn insert(&mut self, artifact: CachedArtifact) {
         let key = if artifact.cache_key.is_empty() {
             artifact.node_sha256.clone()
         } else {
             artifact.cache_key.clone()
         };
+        let seq = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        self.entry_order.insert(key.clone(), seq);
         self.entries.insert(key, artifact);
     }
+
+    /// Recorded insertion sequence number for `key`, if present.
+    pub fn entry_seq(&self, key: &str) -> Option<u64> {
+        self.entry_order.get(key).copied()
+    }
+}
+
+/// Compute the canonical integrity digest over a real stage's cached output (`T22.11` `P2-6`).
+pub fn compute_real_output_digest(
+    node_sha256: &str,
+    input_fingerprint: &str,
+    summary: &str,
+    payload_json: &str,
+) -> String {
+    let digest_payload = format!(
+        "ferric-dag-real-output-v2\nnode_sha256={node_sha256}\ninput_fp={input_fingerprint}\nsummary={summary}\npayload={payload_json}\n"
+    );
+    sha256_hex(digest_payload.as_bytes())
 }
 
 /// Whether a stage in a [`DagExecutionTrace`] executed fresh or reused a cached artifact.
@@ -2047,6 +2185,8 @@ where
                 && art.node_sha256 == node.node_sha256
                 && art.dry_run
                 && art.input_fingerprint == input_fp
+                && (art.cache_key.is_empty() || art.cache_key == cache_key)
+                && !art.output_digest.is_empty()
         }) {
             let digest = cached.output_digest.clone();
             let summary = cached.summary.clone();
@@ -2601,79 +2741,199 @@ pub fn write_safe_output_file(
     Ok(rel_path.to_string())
 }
 
-fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String) {
+/// Fingerprint a sandboxed `data_root` path, returning `true` when the fingerprint covers
+/// every file's actual contents (including in-sandbox symlink targets) and `false` when caching
+/// must be bypassed (escaping/dangling/cyclic symlink, unreadable entry, depth >
+/// `MAX_FINGERPRINT_DEPTH`, or file count > `MAX_FINGERPRINT_FILES`; Round 2 `B1` & `S1`).
+fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String) -> bool {
     if validate_safe_relative_path("<fingerprint>", "dataset_path", rel_path).is_err() {
-        out.push_str("disk=invalid;");
-        return;
+        out.push_str("disk=invalid;uncacheable=1;");
+        return false;
     }
     let Ok(canon_root) = std::fs::canonicalize(root) else {
-        out.push_str("disk=missing_root;");
-        return;
+        out.push_str("disk=missing_root;uncacheable=1;");
+        return false;
     };
     let joined = canon_root.join(rel_path);
     if !joined.exists() {
-        out.push_str("disk=missing_target;");
-        return;
+        out.push_str("disk=missing_target;uncacheable=1;");
+        return false;
     }
     let Ok(canon_target) = std::fs::canonicalize(&joined) else {
-        out.push_str("disk=unreadable;");
-        return;
+        out.push_str("disk=unreadable;uncacheable=1;");
+        return false;
     };
     if !canon_target.starts_with(&canon_root) {
-        out.push_str("disk=escaped;");
-        return;
+        out.push_str("disk=escaped;uncacheable=1;");
+        return false;
     }
     if canon_target.is_file() {
-        if let Ok(bytes) = std::fs::read(&canon_target) {
-            out.push_str("disk_file=");
-            out.push_str(rel_path);
-            out.push(':');
-            out.push_str(&sha256_hex(&bytes));
-            out.push(';');
-        }
-    } else if canon_target.is_dir() {
-        let mut files: Vec<PathBuf> = Vec::new();
-        let mut dirs_to_scan = vec![canon_target.clone()];
-        let pdata1 = canon_target.join("pdata").join("1");
-        if pdata1.is_dir() {
-            dirs_to_scan.push(pdata1);
-        }
-        for d in dirs_to_scan {
-            if let Ok(entries) = std::fs::read_dir(&d) {
-                for entry in entries.flatten() {
-                    let p = entry.path();
-                    if p.is_file() {
-                        files.push(p);
-                    }
-                }
+        match std::fs::read(&canon_target) {
+            Ok(bytes) => {
+                out.push_str("disk_file=");
+                out.push_str(rel_path);
+                out.push(':');
+                out.push_str(&bytes.len().to_string());
+                out.push(':');
+                out.push_str(&sha256_hex(&bytes));
+                out.push(';');
+                true
+            }
+            Err(_) => {
+                out.push_str("disk_file_unreadable=1;uncacheable=1;");
+                false
             }
         }
-        files.sort();
-        files.truncate(64);
-        out.push_str("disk_dir=[");
-        for (idx, fpath) in files.iter().enumerate() {
+    } else if canon_target.is_dir() {
+        let mut files: Vec<(String, PathBuf, u64)> = Vec::new();
+        let mut visited_dirs: BTreeSet<PathBuf> = BTreeSet::new();
+        visited_dirs.insert(canon_target.clone());
+        let mut dir_stack: Vec<(PathBuf, PathBuf, usize)> =
+            vec![(canon_target.clone(), PathBuf::new(), 0)];
+        let mut cacheable = true;
+        let mut uncacheable_reason: Option<&'static str> = None;
+
+        while let Some((dir, rel_dir, depth)) = dir_stack.pop() {
+            let Ok(entries) = std::fs::read_dir(&dir) else {
+                cacheable = false;
+                uncacheable_reason = Some("dir_unreadable");
+                break;
+            };
+            let mut batch: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            batch.sort();
+            for p in batch {
+                let Some(fname) = p.file_name() else {
+                    continue;
+                };
+                let rel_path_buf = rel_dir.join(fname);
+                let rel_name = rel_path_buf.to_string_lossy().replace('\\', "/");
+                let Ok(meta) = std::fs::symlink_metadata(&p) else {
+                    cacheable = false;
+                    uncacheable_reason = Some("entry_stat_failed");
+                    break;
+                };
+                if meta.file_type().is_symlink() {
+                    // B1: resolve in-sandbox symlink target and hash its actual contents.
+                    let Ok(canon_entry) = std::fs::canonicalize(&p) else {
+                        cacheable = false;
+                        uncacheable_reason = Some("dangling_symlink");
+                        break;
+                    };
+                    if !canon_entry.starts_with(&canon_root) {
+                        cacheable = false;
+                        uncacheable_reason = Some("escaping_symlink");
+                        break;
+                    }
+                    let Ok(tgt_meta) = std::fs::metadata(&canon_entry) else {
+                        cacheable = false;
+                        uncacheable_reason = Some("symlink_target_unreadable");
+                        break;
+                    };
+                    if tgt_meta.is_dir() {
+                        if !visited_dirs.insert(canon_entry.clone()) {
+                            cacheable = false;
+                            uncacheable_reason = Some("symlink_cycle");
+                            break;
+                        }
+                        if depth >= MAX_FINGERPRINT_DEPTH {
+                            cacheable = false;
+                            uncacheable_reason = Some("max_depth_exceeded");
+                            break;
+                        }
+                        dir_stack.push((canon_entry, rel_path_buf, depth + 1));
+                    } else if tgt_meta.is_file() {
+                        if files.len() >= MAX_FINGERPRINT_FILES {
+                            cacheable = false;
+                            uncacheable_reason = Some("max_files_exceeded");
+                            break;
+                        }
+                        files.push((rel_name, canon_entry, tgt_meta.len()));
+                    } else {
+                        cacheable = false;
+                        uncacheable_reason = Some("special_file");
+                        break;
+                    }
+                } else if meta.is_dir() {
+                    let Ok(canon_dir) = std::fs::canonicalize(&p) else {
+                        cacheable = false;
+                        uncacheable_reason = Some("dir_canonicalize_failed");
+                        break;
+                    };
+                    if !visited_dirs.insert(canon_dir.clone()) {
+                        cacheable = false;
+                        uncacheable_reason = Some("dir_cycle");
+                        break;
+                    }
+                    if depth >= MAX_FINGERPRINT_DEPTH {
+                        cacheable = false;
+                        uncacheable_reason = Some("max_depth_exceeded");
+                        break;
+                    }
+                    dir_stack.push((canon_dir, rel_path_buf, depth + 1));
+                } else if meta.is_file() {
+                    if files.len() >= MAX_FINGERPRINT_FILES {
+                        cacheable = false;
+                        uncacheable_reason = Some("max_files_exceeded");
+                        break;
+                    }
+                    files.push((rel_name, p, meta.len()));
+                } else {
+                    cacheable = false;
+                    uncacheable_reason = Some("special_file");
+                    break;
+                }
+            }
+            if !cacheable {
+                break;
+            }
+        }
+
+        if !cacheable {
+            out.push_str("uncacheable=");
+            out.push_str(uncacheable_reason.unwrap_or("unknown"));
+            out.push(';');
+            return false;
+        }
+
+        files.sort_by(|a, b| a.0.cmp(&b.0));
+        out.push_str(&format!("disk_dir_count={};disk_dir=[", files.len()));
+        for (idx, (rel_name, fpath, fsize)) in files.iter().enumerate() {
             if idx > 0 {
                 out.push(',');
             }
-            let rel_name = fpath
-                .strip_prefix(&canon_target)
-                .map(|p| p.to_string_lossy().into_owned())
-                .unwrap_or_default();
-            if let Ok(bytes) = std::fs::read(fpath) {
-                out.push_str(&rel_name);
-                out.push(':');
-                out.push_str(&sha256_hex(&bytes));
+            match std::fs::read(fpath) {
+                Ok(bytes) => {
+                    out.push_str(rel_name);
+                    out.push(':');
+                    out.push_str(&fsize.to_string());
+                    out.push(':');
+                    out.push_str(&sha256_hex(&bytes));
+                }
+                Err(_) => {
+                    out.push_str("uncacheable=file_unreadable];");
+                    return false;
+                }
             }
         }
         out.push_str("];");
+        true
+    } else {
+        out.push_str("disk=special_target;uncacheable=1;");
+        false
     }
 }
 
-/// Compute a deterministic SHA-256 fingerprint over all real execution inputs and options
-/// (`star_text`, `peaks_tsv`, `nef_text`, `sequence`, sandboxed `data_root` files, demo flags,
-/// PRNG `seed`, `max_runs`, `max_steps_per_system`).
-pub fn compute_real_input_fingerprint(manifest: &DagManifest, opts: &DagRunOptions) -> String {
+/// Compute `(input_fingerprint, cacheable)` over all real execution inputs and options.
+///
+/// When `cacheable` is `false` (e.g., dataset directory exceeds [`MAX_FINGERPRINT_FILES`] or
+/// [`MAX_FINGERPRINT_DEPTH`], or contains escaping/dangling/cyclic symlinks or unreadable entries),
+/// callers MUST bypass both cache lookup and cache insertion rather than trusting a partial hash.
+pub fn compute_real_input_fingerprint_checked(
+    manifest: &DagManifest,
+    opts: &DagRunOptions,
+) -> (String, bool) {
     let mut material = String::new();
+    let mut cacheable = true;
     material.push_str("ferric-dag-input-fp-v2\n");
     material.push_str(if opts.use_demo_fixture {
         "use_demo=1;"
@@ -2716,11 +2976,20 @@ pub fn compute_real_input_fingerprint(manifest: &DagManifest, opts: &DagRunOptio
             }
         }
         for ds in ds_paths {
-            fingerprint_sandboxed_data_path(root, ds, &mut material);
+            if !fingerprint_sandboxed_data_path(root, ds, &mut material) {
+                cacheable = false;
+            }
         }
     }
 
-    sha256_hex(material.as_bytes())
+    (sha256_hex(material.as_bytes()), cacheable)
+}
+
+/// Compute a deterministic SHA-256 fingerprint over all real execution inputs and options
+/// (`star_text`, `peaks_tsv`, `nef_text`, `sequence`, sandboxed `data_root` files including
+/// in-sandbox symlink target contents, demo flags, PRNG `seed`, `max_runs`, `max_steps_per_system`).
+pub fn compute_real_input_fingerprint(manifest: &DagManifest, opts: &DagRunOptions) -> String {
+    compute_real_input_fingerprint_checked(manifest, opts).0
 }
 
 struct DagRealRuntime {
@@ -3815,7 +4084,7 @@ pub fn execute_dag_manifest_real(
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned);
 
-    let input_fingerprint = compute_real_input_fingerprint(manifest, opts);
+    let (input_fingerprint, cacheable) = compute_real_input_fingerprint_checked(manifest, opts);
     let mut rt = DagRealRuntime::new();
     let mut node_output_digests: BTreeMap<String, String> = BTreeMap::new();
     let mut steps = Vec::with_capacity(manifest.nodes.len());
@@ -3838,19 +4107,34 @@ pub fn execute_dag_manifest_real(
             &upstream_digests,
         );
 
-        let cached_hit = cache
-            .get(&cache_key)
-            .filter(|art| {
-                art.kind == node.kind
-                    && art.node_sha256 == node.node_sha256
-                    && !art.dry_run
-                    && art.input_fingerprint == input_fingerprint
-            })
-            .and_then(|art| {
-                let raw_payload = art.payload_json.as_deref()?;
-                let payload = serde_json::from_str::<CachedStagePayload>(raw_payload).ok()?;
-                Some((art.output_digest.clone(), art.summary.clone(), payload))
-            });
+        let cached_hit = if cacheable {
+            cache
+                .get(&cache_key)
+                .filter(|art| {
+                    art.kind == node.kind
+                        && art.node_sha256 == node.node_sha256
+                        && !art.dry_run
+                        && art.input_fingerprint == input_fingerprint
+                        && (art.cache_key.is_empty() || art.cache_key == cache_key)
+                })
+                .and_then(|art| {
+                    let raw_payload = art.payload_json.as_deref()?;
+                    // Re-hash payload on cache hit so tampered/corrupted cache entries are never trusted (P2-6).
+                    let expected_digest = compute_real_output_digest(
+                        &node.node_sha256,
+                        &input_fingerprint,
+                        &art.summary,
+                        raw_payload,
+                    );
+                    if art.output_digest != expected_digest {
+                        return None;
+                    }
+                    let payload = serde_json::from_str::<CachedStagePayload>(raw_payload).ok()?;
+                    Some((art.output_digest.clone(), art.summary.clone(), payload))
+                })
+        } else {
+            None
+        };
 
         if let Some((output_digest, summary, payload)) = cached_hit {
             rt.apply_cached_payload(&node.id, payload, opts)?;
@@ -3881,22 +4165,25 @@ pub fn execute_dag_manifest_real(
                 node_id: node.id.clone(),
                 reason: format!("failed to serialize cached stage payload: {e}"),
             })?;
-        let digest_payload = format!(
-            "ferric-dag-real-output-v2\nnode_sha256={}\ninput_fp={}\nsummary={}\npayload={}\n",
-            node.node_sha256, input_fingerprint, summary, payload_json
+        let output_digest = compute_real_output_digest(
+            &node.node_sha256,
+            &input_fingerprint,
+            &summary,
+            &payload_json,
         );
-        let output_digest = sha256_hex(digest_payload.as_bytes());
 
-        cache.insert(CachedArtifact {
-            cache_key,
-            node_sha256: node.node_sha256.clone(),
-            kind: node.kind,
-            input_fingerprint: input_fingerprint.clone(),
-            dry_run: false,
-            output_digest: output_digest.clone(),
-            summary: summary.clone(),
-            payload_json: Some(payload_json),
-        });
+        if cacheable {
+            cache.insert(CachedArtifact {
+                cache_key,
+                node_sha256: node.node_sha256.clone(),
+                kind: node.kind,
+                input_fingerprint: input_fingerprint.clone(),
+                dry_run: false,
+                output_digest: output_digest.clone(),
+                summary: summary.clone(),
+                payload_json: Some(payload_json),
+            });
+        }
         node_output_digests.insert(node.id.clone(), output_digest.clone());
         executed_count += 1;
         steps.push(DagStepProvenance {

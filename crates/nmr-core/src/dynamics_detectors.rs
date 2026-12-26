@@ -497,6 +497,9 @@ pub fn experiments_and_observations_from_rates(
 // (Smith, Ernst & Meier 2018; Smith, Ernst, Meier & Ferrage 2019)
 // ============================================================================
 
+/// Maximum permitted log-spaced correlation-time grid size (`22.3:P2-1`).
+pub const MAX_DETECTOR_GRID_POINTS: usize = 2048;
+
 /// Configuration for linear optimal-window [`build_dynamics_detectors`].
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DetectorConfig {
@@ -815,8 +818,11 @@ pub fn build_dynamics_detectors(
     if experiments.is_empty() {
         return Err("cannot build dynamics detectors from an empty experiment list".to_string());
     }
-    if cfg.grid_points < 16 {
-        return Err(format!("grid_points = {} must be >= 16", cfg.grid_points));
+    if cfg.grid_points < 16 || cfg.grid_points > MAX_DETECTOR_GRID_POINTS {
+        return Err(format!(
+            "grid_points = {} must be in 16..={MAX_DETECTOR_GRID_POINTS}",
+            cfg.grid_points
+        ));
     }
     if !cfg.rel_sv_threshold.is_finite()
         || cfg.rel_sv_threshold <= 0.0
@@ -2811,6 +2817,12 @@ fn validate_tau_grid(tau_grid_sec: &[f64]) -> Result<(), String> {
     if tau_grid_sec.len() < 2 {
         return Err(format!(
             "IMPACT tau_grid_sec must contain at least 2 correlation times, got {}",
+            tau_grid_sec.len()
+        ));
+    }
+    if tau_grid_sec.len() > MAX_DETECTOR_GRID_POINTS {
+        return Err(format!(
+            "IMPACT tau_grid_sec length {} exceeds MAX_DETECTOR_GRID_POINTS ({MAX_DETECTOR_GRID_POINTS})",
             tau_grid_sec.len()
         ));
     }

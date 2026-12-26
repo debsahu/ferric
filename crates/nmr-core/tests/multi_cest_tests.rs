@@ -1390,3 +1390,105 @@ fn test_multi_cest_hostile_input_rejection() {
     };
     assert!(AmortizedCestNet::new(bad_cfg, 1).is_err());
 }
+
+#[test]
+fn test_t22_6_fit_work_budget_and_max_iters_guards() {
+    use nmr_core::multi_cest::MAX_MULTI_CEST_LM_ITERS;
+
+    let prof = MultiCestProfile {
+        larmor_mhz: 60.8106,
+        major_ppm: 118.0,
+        b1_inhomogeneity_frac: 0.0,
+        n_b1_quad: 1,
+        normalization: CestNormalization::ZeroTimePhaseCycled,
+        scheme: MultiCestScheme::Cw {
+            t_ex_s: 0.4,
+            b1_hz: 20.0,
+        },
+        offsets_ppm: vec![118.0; 8],
+        intensities: vec![0.5; 8],
+        uncertainties: vec![0.02; 8],
+    };
+    let init = MultiCestFitParams {
+        p_b: 0.02,
+        k_ex_s_inv: 150.0,
+        dw_ab_ppm: 4.0,
+        r1_s_inv: 1.3,
+        r2a_s_inv: 14.0,
+        r2b_s_inv: 20.0,
+    };
+    assert!(fit_multi_cest_lm(
+        std::slice::from_ref(&prof),
+        init,
+        &MultiCestLmConfig {
+            max_iters: 0,
+            ..MultiCestLmConfig::default()
+        }
+    )
+    .is_err());
+    assert!(fit_multi_cest_grid_lm(
+        &[prof],
+        &MultiCestLmConfig {
+            max_iters: MAX_MULTI_CEST_LM_ITERS + 1,
+            ..MultiCestLmConfig::default()
+        }
+    )
+    .is_err());
+
+    // M2: realistic 3-B1 cos-CEST dataset (60 offsets each, 5 B1 quadrature nodes) passes
+    // cleanly under the aggregate MAX_TOTAL_PROPAGATOR_STEPS (5,000,000) budget.
+    let offsets: Vec<f64> = (0..60).map(|i| 110.0 + 0.3 * i as f64).collect();
+    let truth = MultiCestFitParams {
+        p_b: 0.025,
+        k_ex_s_inv: 140.0,
+        dw_ab_ppm: 4.0,
+        r1_s_inv: 1.3,
+        r2a_s_inv: 14.0,
+        r2b_s_inv: 20.0,
+    };
+    let mut cos_profiles = Vec::new();
+    for &b1 in &[12.0_f64, 24.0, 40.0] {
+        let sim_p = MultiCestSimParams {
+            p_b: truth.p_b,
+            k_ex_s_inv: truth.k_ex_s_inv,
+            major_ppm: 118.0,
+            dw_ab_ppm: truth.dw_ab_ppm,
+            r1a_s_inv: truth.r1_s_inv,
+            r2a_s_inv: truth.r2a_s_inv,
+            r1b_s_inv: truth.r1_s_inv,
+            r2b_s_inv: truth.r2b_s_inv,
+            larmor_mhz: 60.8106,
+            b1_inhomogeneity_frac: 0.08,
+            n_b1_quad: 5,
+            normalization: CestNormalization::ZeroTimePhaseCycled,
+            scheme: MultiCestScheme::CosModulated {
+                t_ex_s: 0.4,
+                b1_eff_hz: b1,
+                mod_freq_hz: 150.0,
+                n_steps_per_cycle: 32,
+            },
+        };
+        let vals = simulate_multi_cest_profile(&sim_p, &offsets).expect("sim cos-CEST");
+        cos_profiles.push(MultiCestProfile {
+            larmor_mhz: sim_p.larmor_mhz,
+            major_ppm: sim_p.major_ppm,
+            b1_inhomogeneity_frac: sim_p.b1_inhomogeneity_frac,
+            n_b1_quad: sim_p.n_b1_quad,
+            normalization: sim_p.normalization,
+            scheme: sim_p.scheme,
+            offsets_ppm: offsets.clone(),
+            intensities: vals,
+            uncertainties: vec![0.01; offsets.len()],
+        });
+    }
+    let cos_fit = fit_multi_cest_lm(
+        &cos_profiles,
+        truth,
+        &MultiCestLmConfig {
+            max_iters: 5,
+            ..MultiCestLmConfig::default()
+        },
+    )
+    .expect("M2: realistic 3-B1 cos-CEST fit must pass aggregate work budget");
+    assert!(cos_fit.reduced_chi2.is_finite());
+}

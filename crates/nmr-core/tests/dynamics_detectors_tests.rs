@@ -1108,3 +1108,28 @@ fn synthetic_self_consistency_hostile_and_underdetermined_inputs_fail_closed() {
     ];
     assert!(fit_impact_spectral_density(&bad_obs_omega, &grid3, &ImpactConfig::default()).is_err());
 }
+
+#[test]
+fn test_t22_3_and_t22_4_grid_points_upper_bounds() {
+    use nmr_core::dynamics_detectors::MAX_DETECTOR_GRID_POINTS;
+
+    let phys = RelaxPhysicsConfig::default();
+    let exps = make_multi_field_experiments(&MULTI_FIELDS_MHZ, 0.02, 10.0e-9, &phys);
+    assert!(build_dynamics_detectors(
+        &exps,
+        &DetectorConfig {
+            grid_points: MAX_DETECTOR_GRID_POINTS + 1,
+            ..DetectorConfig::default()
+        }
+    )
+    .is_err());
+
+    let obs = vec![
+        SpectralDensityObs::new(0.0, 2.0e-9, 1.0e-11, 600.0, "J0"),
+        SpectralDensityObs::new(3.8e8, 0.4e-9, 1.0e-11, 600.0, "JwN"),
+        SpectralDensityObs::new(3.3e9, 0.02e-9, 1.0e-12, 600.0, "Jh"),
+    ];
+    let oversized_grid =
+        log_spaced_grid(1.0e-11, 1.0e-8, MAX_DETECTOR_GRID_POINTS + 1).expect("grid");
+    assert!(fit_impact_spectral_density(&obs, &oversized_grid, &ImpactConfig::default()).is_err());
+}

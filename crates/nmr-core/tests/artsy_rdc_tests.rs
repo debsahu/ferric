@@ -981,3 +981,55 @@ fn synthetic_self_consistency_hostile_input_rejection() {
     assert!(extract_artsy_from_spectra_2d("pf1", &spec_ok, &spec_ok, &[peak_oob], &scfg).is_err());
     assert!(extract_artsy_from_spectra_2d("pf1", &spec_ok, &spec_ok, &[peak_nan], &scfg).is_err());
 }
+
+#[test]
+fn test_t22_9_mc_trials_and_peak_count_caps() {
+    use nmr_core::artsy_rdc::{MAX_ARTSY_MC_TRIALS, MAX_ARTSY_PEAKS};
+
+    let bad_mc = ArtsyConfig {
+        mc_trials: MAX_ARTSY_MC_TRIALS + 1,
+        ..ArtsyConfig::default()
+    };
+    assert!(bad_mc.validate().is_err());
+
+    let spec = Spectrum2D {
+        name: "test".to_string(),
+        axis_x: AxisPpm {
+            label: "1H".to_string(),
+            size: 8,
+            first_ppm: 9.0,
+            step_ppm: -0.25,
+            obs_mhz: 600.0,
+        },
+        axis_y: AxisPpm {
+            label: "15N".to_string(),
+            size: 8,
+            first_ppm: 125.0,
+            step_ppm: -1.25,
+            obs_mhz: 60.8,
+        },
+        data: vec![1.0; 64],
+    };
+    let too_many_peaks = vec![
+        ArtsyPeakTarget {
+            seq_id: 1,
+            res_name: "ALA".to_string(),
+            h_ppm: 8.0,
+            n_ppm: 120.0,
+            j_iso_override: None,
+        };
+        MAX_ARTSY_PEAKS + 1
+    ];
+    let scfg = ArtsySpectrumExtractConfig::default();
+    assert!(extract_artsy_from_spectra_2d("pf1", &spec, &spec, &too_many_peaks, &scfg).is_err());
+    assert!(extract_artsy_aligned_and_isotropic_spectra_2d(
+        "pf1",
+        &spec,
+        &spec,
+        &spec,
+        &spec,
+        &too_many_peaks,
+        &scfg
+    )
+    .is_err());
+}

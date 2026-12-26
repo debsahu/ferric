@@ -1463,8 +1463,47 @@ fn compute_cramer_rao_covariance(
     })
 }
 
+/// Maximum allowed LM iterations in `fit_multi_cest_lm` / `fit_multi_cest_grid_lm`.
+pub const MAX_MULTI_CEST_LM_ITERS: usize = 1_000;
+
+fn validate_fit_profiles_work_budget(
+    profiles: &[MultiCestProfile],
+    cfg: &MultiCestLmConfig,
+) -> Result<(), String> {
+    if cfg.max_iters == 0 || cfg.max_iters > MAX_MULTI_CEST_LM_ITERS {
+        return Err(format!(
+            "multi-CEST max_iters ({}) must be in 1..={MAX_MULTI_CEST_LM_ITERS}",
+            cfg.max_iters
+        ));
+    }
+    let mut aggregate_steps = 0u64;
+    for prof in profiles {
+        prof.validate()?;
+        let eff_quad = if prof.b1_inhomogeneity_frac > 0.0 && prof.n_b1_quad > 1 {
+            prof.n_b1_quad
+        } else {
+            1
+        };
+        let p_steps =
+            validate_multi_cest_work_budget(&prof.scheme, prof.offsets_ppm.len(), eff_quad)?;
+        aggregate_steps = aggregate_steps
+            .checked_add(p_steps)
+            .ok_or_else(|| "aggregate multi-CEST propagator work overflowed u64".to_string())?;
+    }
+    if aggregate_steps > MAX_TOTAL_PROPAGATOR_STEPS {
+        return Err(format!(
+            "aggregate multi-CEST propagator steps across all {} profile(s) ({aggregate_steps}) exceeds MAX_TOTAL_PROPAGATOR_STEPS ({MAX_TOTAL_PROPAGATOR_STEPS})",
+            profiles.len()
+        ));
+    }
+    Ok(())
+}
+
 /// Fit `(p_B, k_ex, dw_ppm, R1, R2a, R2b)` globally across multi-`B1` `DANTE-CEST`, `cos-CEST`,
 /// or `CW-CEST` profiles via damped Levenberg–Marquardt optimization from an initial seed.
+///
+/// Enforces `MAX_TOTAL_PROPAGATOR_STEPS` (5,000,000) across the **aggregate** sum of all supplied
+/// profiles (`M2`).
 pub fn fit_multi_cest_lm(
     profiles: &[MultiCestProfile],
     initial: MultiCestFitParams,
@@ -1473,9 +1512,7 @@ pub fn fit_multi_cest_lm(
     if profiles.is_empty() {
         return Err("fit_multi_cest_lm requires at least one profile".to_string());
     }
-    for prof in profiles {
-        prof.validate()?;
-    }
+    validate_fit_profiles_work_budget(profiles, cfg)?;
     initial.validate()?;
 
     let n_points: usize = profiles.iter().map(|p| p.offsets_ppm.len()).sum();
@@ -1879,9 +1916,7 @@ pub fn fit_multi_cest_grid_lm(
     if profiles.is_empty() {
         return Err("fit_multi_cest_grid_lm requires at least one profile".to_string());
     }
-    for prof in profiles {
-        prof.validate()?;
-    }
+    validate_fit_profiles_work_budget(profiles, cfg)?;
     let (r1_init, r2a_init) = estimate_baseline_relaxation(profiles);
 
     let (dw_lo, dw_hi) = if cfg.grid_dw_range_ppm.0 <= cfg.grid_dw_range_ppm.1 {

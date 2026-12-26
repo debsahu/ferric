@@ -221,6 +221,12 @@ pub struct ParamagneticPeak2D {
     pub intensity: Option<f64>,
 }
 
+/// Maximum permitted diamagnetic or paramagnetic peak count in PCS bipartite matching (`22.10:P2-3`).
+pub const MAX_PCS_PEAKS: usize = 2048;
+
+/// Maximum permitted augmented cost-matrix elements in PCS matching (`22.10:P2-3`).
+pub const MAX_PCS_COST_MATRIX_ELEMS: usize = 4_000_000;
+
 /// Configuration for single-pass 2D diamagnetic-to-paramagnetic `PCS` assignment transfer
 /// (Kuhn–Munkres minimum-cost matching + Sinkhorn–Knopp entropic optimal transport posteriors).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -253,7 +259,8 @@ pub struct PcsTransferConfig {
     pub sinkhorn_max_iters: usize,
     /// Sinkhorn–Knopp marginal convergence tolerance (default `1e-9`).
     pub sinkhorn_tol: f64,
-    /// Cost for leaving an observed paramagnetic peak unassigned in Sinkhorn–Knopp (default `0.0`).
+    /// Cost for leaving an observed paramagnetic peak unassigned in Hungarian & Sinkhorn–Knopp
+    /// (default `0.0`; `22.10:P2-2`).
     pub extra_peak_cost: f64,
     /// Optional hard upper bound on $|\Delta\delta^{\text{PCS}}|$ (ppm) for rejecting unphysical shifts.
     pub max_pcs_abs_ppm: Option<f64>,
@@ -840,6 +847,18 @@ pub fn match_pcs_assignment_transfer(
 
     let n = dia_peaks.len();
     let m = para_peaks.len();
+    if n > MAX_PCS_PEAKS || m > MAX_PCS_PEAKS {
+        return Err(format!(
+            "PCS matching peak counts (dia={n}, para={m}) exceed MAX_PCS_PEAKS ({MAX_PCS_PEAKS})"
+        ));
+    }
+    let aug_elems = n.saturating_mul(n.saturating_add(m));
+    if aug_elems > MAX_PCS_COST_MATRIX_ELEMS {
+        return Err(format!(
+            "PCS matching augmented cost matrix ({n}x{} = {aug_elems} elements) exceeds MAX_PCS_COST_MATRIX_ELEMS ({MAX_PCS_COST_MATRIX_ELEMS})",
+            n + m
+        ));
+    }
     let metal_pos = metal_pos_override.or_else(|| tensor.map(|t| t.metal_pos_angstrom));
 
     let mut p_bleach = vec![0.0_f64; n];
@@ -919,13 +938,19 @@ pub fn match_pcs_assignment_transfer(
 
     // Build augmented N x (M + N) matrix for exact Kuhn-Munkres partial matching:
     // columns 0..M are observed paramagnetic peaks; columns M..M+N are unmatched/bleached dummies.
+    // Unify `extra_peak_cost` with Sinkhorn-Knopp (22.10:P2-2):
+    //   sum_{matched (i,j)} C_ij + sum_{unmatched i} r_i + sum_{unassigned j} c_extra
+    // = sum_{matched (i,j)} (C_ij - c_extra) + sum_{unmatched i} r_i + M * c_extra.
     let mut aug_cost = vec![vec![0.0_f64; m + n]; n];
     for i in 0..n {
-        aug_cost[i][..m].copy_from_slice(&cost_matrix[i][..m]);
+        for j in 0..m {
+            aug_cost[i][j] = cost_matrix[i][j] - cfg.extra_peak_cost;
+        }
         aug_cost[i][m..m + n].fill(unmatched_row_cost[i]);
     }
 
-    let (row_to_col, total_matching_cost) = hungarian_min_cost_assignment(&aug_cost)?;
+    let (row_to_col, shifted_matching_cost) = hungarian_min_cost_assignment(&aug_cost)?;
+    let total_matching_cost = shifted_matching_cost + (m as f64) * cfg.extra_peak_cost;
 
     // Compute calibrated Sinkhorn-Knopp entropic optimal-transport posteriors
     let unassigned_col_cost = vec![cfg.extra_peak_cost; m];
