@@ -23,6 +23,17 @@
 | `web-sys` | `0.3.107` | `MIT OR Apache-2.0` | `nmr-gui` (`wasm32`) | Browser DOM, `<canvas>`, and `Performance.now()` Web APIs |
 | `egui_kittest` | `0.37.0` | `MIT OR Apache-2.0` | `nmr-gui` (`dev-dependencies`) | Automated headless `egui` pointer/keyboard interaction UI testing (`kittest` / AccessKit) |
 
+### Optional Excluded Python-Bindings Crate (`crates/nmr-py/`)
+
+`crates/nmr-py` is excluded from the root Cargo workspace (`[workspace] exclude`) so standard Rust CI and builds do not require `libpython`.
+
+| Package / Crate | Version | SPDX Licence | Used in | Purpose |
+| :--- | :--- | :--- | :--- | :--- |
+| `pyo3` | `0.22.6` | `MIT OR Apache-2.0` | `nmr-py` | Rust-to-Python FFI bindings (`abi3-py39`, `extension-module`) |
+| `numpy` (`rust-numpy`) | `0.22.1` | `BSD-2-Clause` | `nmr-py` | Safe NumPy `ndarray` views and array exports for Python |
+| `ndarray` | `0.16.1` | `MIT OR Apache-2.0` | `nmr-py` (transitive via `numpy`) | N-dimensional array backing type for `rust-numpy` |
+| `maturin` | `>=1.7,<2.0` | `MIT OR Apache-2.0` | `pyproject.toml` (build backend) | PEP 517 build tool for `manylinux`, macOS, and Windows Python wheels |
+
 ---
 
 ## 2. Key Transitive Workspace Crates (`Cargo.lock` Audit)

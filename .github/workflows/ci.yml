@@ -410,3 +410,69 @@ jobs:
         run: |
           RUSTFLAGS="-D warnings" cargo check --locked -p nmr-cli -p nmr-gui --target x86_64-pc-windows-gnu
           RUSTFLAGS="-D warnings" cargo check --release --locked -p nmr-cli -p nmr-gui --target x86_64-pc-windows-gnu
+
+  python-bindings:
+    name: Python Bindings (PyO3 / maturin)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - name: Activate stable Rust toolchain (clippy)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install stable --profile minimal --component clippy --no-self-update
+          rustup default stable
+
+      - name: Cache Cargo registry & nmr-py artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ci-nmr-py
+          workspaces: crates/nmr-py
+
+      - name: Clippy nmr-py
+        run: cargo clippy --manifest-path crates/nmr-py/Cargo.toml --all-targets -- -D warnings
+
+      - name: Build, verify layout, and pytest ferric_nmr wheel
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv .venv-py
+          .venv-py/bin/pip install --upgrade pip maturin numpy pytest
+          .venv-py/bin/maturin build --release --out dist
+          .venv-py/bin/python - <<'PY'
+          import glob, re, sys, zipfile
+          wheels = glob.glob("dist/*.whl")
+          if not wheels:
+              sys.exit("No wheel produced in dist/")
+          allowed_file = re.compile(r"^ferric_nmr(\.[^/]+)?\.(so|pyd)$")
+          for whl in wheels:
+              with zipfile.ZipFile(whl) as zf:
+                  names = zf.namelist()
+                  bad = []
+                  has_licenses = False
+                  for name in names:
+                      top = name.split("/", 1)[0]
+                      if top == "ferric_nmr" or (top.startswith("ferric_nmr-") and top.endswith(".dist-info")):
+                          if "/licenses/" in name:
+                              has_licenses = True
+                          continue
+                      if "/" not in name and allowed_file.match(name):
+                          continue
+                      bad.append(name)
+                  if bad:
+                      sys.exit(f"Unexpected top-level entries in {whl}: {bad[:20]}")
+                  if not has_licenses:
+                      sys.exit(f"Missing .dist-info/licenses/ files in {whl}")
+                  print(f"OK wheel layout: {whl} ({len(names)} entries)")
+          PY
+          .venv-py/bin/pip install --force-reinstall dist/*.whl
+          .venv-py/bin/pytest crates/nmr-py/tests/test_ferric_nmr.py

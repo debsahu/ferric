@@ -6,6 +6,9 @@ members = [
     "crates/nmr-cli",
     "crates/nmr-gui",
 ]
+exclude = [
+    "crates/nmr-py",
+]
 
 [workspace.package]
 version = "0.23.0"
