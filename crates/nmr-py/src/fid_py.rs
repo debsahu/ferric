@@ -24,15 +24,16 @@ use serde_json::Value;
 
 use crate::{extract_path, json_to_py, require_finite, run_released};
 
-const MAX_ZEROFILL_1D: usize = 1 << 20;
-const MAX_ZEROFILL_2D_AXIS: usize = 1 << 16;
-const MAX_ZEROFILL_2D_TOTAL: u64 = 1 << 26;
-const MAX_ZEROFILL_3D_AXIS: usize = 1 << 14;
-const MAX_ZEROFILL_3D_TOTAL: u64 = 1 << 27;
+const MAX_SI_1D: usize = 1 << 22;
+const MAX_SI_2D_AXIS: usize = 1 << 16;
+const MAX_SI_2D_TOTAL: u64 = 1u64 << 30;
+const MAX_SI_3D_AXIS: usize = 1 << 16;
+const MAX_SI_3D_TOTAL: u64 = 1u64 << 32;
 
 const ALLOWED_AXIS_KEYS: &[&str] = &[
     "label",
     "nucleus",
+    "vendor",
     "n_points",
     "td_raw",
     "sw_hz",
@@ -84,6 +85,49 @@ fn vendor_str(v: FidVendor) -> &'static str {
     }
 }
 
+fn parse_vendor(raw: &str) -> PyResult<FidVendor> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "bruker" => Ok(FidVendor::Bruker),
+        "varian" | "agilent" | "vnmrj" => Ok(FidVendor::Varian),
+        other => Err(PyValueError::new_err(format!(
+            "unknown vendor '{other}' (expected 'Bruker' or 'Varian')"
+        ))),
+    }
+}
+
+fn resolve_array_vendor(
+    axes: &[&Bound<'_, PyDict>],
+    explicit_vendor: Option<&str>,
+) -> PyResult<FidVendor> {
+    let mut from_axes: Option<(usize, FidVendor)> = None;
+    for (idx, ax) in axes.iter().enumerate() {
+        if let Some(v_obj) = ax.get_item("vendor")? {
+            if !v_obj.is_none() {
+                let s: String = v_obj.extract().map_err(|_| {
+                    PyTypeError::new_err(format!("axes[{idx}]['vendor'] must be a str"))
+                })?;
+                let v = parse_vendor(&s)?;
+                if let Some((prev_idx, prev_v)) = from_axes {
+                    if prev_v != v {
+                        return Err(PyValueError::new_err(format!(
+                            "inconsistent vendor across axes: axes[{prev_idx}]='{}' vs axes[{idx}]='{}'",
+                            vendor_str(prev_v),
+                            vendor_str(v)
+                        )));
+                    }
+                } else {
+                    from_axes = Some((idx, v));
+                }
+            }
+        }
+    }
+    if let Some(ev) = explicit_vendor {
+        parse_vendor(ev)
+    } else {
+        Ok(from_axes.map_or(FidVendor::Bruker, |(_, v)| v))
+    }
+}
+
 fn infer_nucleus_from_meta(axis: &FidAxisMeta) -> String {
     let up = axis.label.trim().to_ascii_uppercase();
     if up.contains("15N") || up == "N" || up == "N15" {
@@ -104,6 +148,7 @@ fn infer_nucleus_from_meta(axis: &FidAxisMeta) -> String {
 fn fid_axis_to_pydict(
     py: Python<'_>,
     ax: &FidAxisMeta,
+    vendor: FidVendor,
     nus_schedule: Option<PyObject>,
 ) -> PyResult<PyObject> {
     let d = PyDict::new_bound(py);
@@ -116,6 +161,7 @@ fn fid_axis_to_pydict(
         .map_err(|e| PyValueError::new_err(format!("stored_proc serialization error: {e}")))?;
     d.set_item("label", &ax.label)?;
     d.set_item("nucleus", infer_nucleus_from_meta(ax))?;
+    d.set_item("vendor", vendor_str(vendor))?;
     d.set_item("n_points", ax.complex_points)?;
     d.set_item("td_raw", ax.td_raw)?;
     d.set_item("sw_hz", ax.sw_hz)?;
@@ -251,6 +297,7 @@ fn axis_meta_from_dict(
     complex_points: usize,
     default_label: &str,
     default_quad: QuadMode,
+    max_si: usize,
 ) -> PyResult<FidAxisMeta> {
     validate_axis_keys(obj, idx)?;
     let sw_hz: f64 = obj
@@ -326,14 +373,21 @@ fn axis_meta_from_dict(
             let dumped: String = json_mod.call_method1("dumps", (v,))?.extract()?;
             meta.stored_proc = serde_json::from_str(&dumped)
                 .map_err(|e| PyValueError::new_err(format!("invalid stored_proc dict: {e}")))?;
+            if let Some(si) = meta.stored_proc.si {
+                if si < 2 || si > max_si {
+                    return Err(PyValueError::new_err(format!(
+                        "stored_proc.si for axes[{idx}] must be in 2..={max_si}, got {si}"
+                    )));
+                }
+            }
         }
     }
     if let Some(v) = obj.get_item("si")? {
         if !v.is_none() {
             let si: usize = v.extract()?;
-            if si < 2 {
+            if si < 2 || si > max_si {
                 return Err(PyValueError::new_err(format!(
-                    "si for axes[{idx}] must be >= 2, got {si}"
+                    "si for axes[{idx}] must be in 2..={max_si}, got {si}"
                 )));
             }
             meta.stored_proc.si = Some(si);
@@ -633,14 +687,55 @@ fn detect_spectrum_ndim(path: &Path) -> PyResult<Option<usize>> {
 }
 
 fn infer_3d_exp_from_path(path: &Path) -> Option<String> {
-    let hay = path.to_string_lossy().to_ascii_uppercase();
-    for label in [
-        "CBCACONH", "HNCOCA", "HNCACO", "HNCACB", "HNCAHA", "HBHACONH", "CBCACON", "CCCOCON",
-        "CCCON", "CANCO", "NCACO", "HNCO", "HNCA",
-    ] {
-        if hay.contains(label) {
-            return Some(label.to_string());
+    const EXP_MAP: &[(&str, &str)] = &[
+        ("HNCOCACB", "CBCACONH"),
+        ("CBCACONH", "CBCACONH"),
+        ("HNCOCA", "HNCOCA"),
+        ("HNCACO", "HNCACO"),
+        ("HNCACB", "HNCACB"),
+        ("HNCAHA", "HNCAHA"),
+        ("HBHACONH", "HBHACONH"),
+        ("CBCACON", "CBCACON"),
+        ("CCCOCON", "CCCOCON"),
+        ("CCCON", "CCCON"),
+        ("CANCO", "CANCO"),
+        ("NCACO", "NCACO"),
+        ("HNCO", "HNCO"),
+        ("HNCA", "HNCA"),
+    ];
+    let match_token = |raw: &str| -> Option<String> {
+        let norm: String = raw
+            .chars()
+            .filter(|c| !matches!(c, '-' | '_' | '(' | ')'))
+            .map(|c| c.to_ascii_uppercase())
+            .collect();
+        for &(pat, canonical) in EXP_MAP {
+            if norm.contains(pat) {
+                return Some(canonical.to_string());
+            }
         }
+        None
+    };
+
+    if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+        if let Some(found) = match_token(stem) {
+            return Some(found);
+        }
+    }
+
+    // Only check the nearest meaningful parent directory (skipping Bruker 3rrr, numeric procno, and pdata).
+    for anc in path.ancestors().skip(1) {
+        let Some(name) = anc.file_name().and_then(|s| s.to_str()) else {
+            break;
+        };
+        let low = name.to_ascii_lowercase();
+        if low == "3rrr"
+            || low == "pdata"
+            || (!name.is_empty() && name.bytes().all(|b| b.is_ascii_digit()))
+        {
+            continue;
+        }
+        return match_token(name);
     }
     None
 }
@@ -688,6 +783,26 @@ fn apply_nus_method(recipe: &mut ProcessingRecipe, nus_method: &str) -> PyResult
             "unknown nus_method '{other}' (expected 'ist' or 'fista')"
         ))),
     }
+}
+
+fn check_si_product(dims: &[usize], max_axis: usize, max_total: u64, label: &str) -> PyResult<()> {
+    let mut total: u64 = 1;
+    for (i, &d) in dims.iter().enumerate() {
+        if d < 2 || d > max_axis {
+            return Err(PyValueError::new_err(format!(
+                "{label} dim[{i}] size ({d}) must be in 2..={max_axis}"
+            )));
+        }
+        total = total.checked_mul(d as u64).ok_or_else(|| {
+            PyValueError::new_err(format!("{label} dimensions {dims:?} overflow u64"))
+        })?;
+    }
+    if total > max_total {
+        return Err(PyValueError::new_err(format!(
+            "{label} dimensions {dims:?} = {total} exceed total element cap ({max_total})"
+        )));
+    }
+    Ok(())
 }
 
 fn validate_zerofill_arg(
@@ -785,7 +900,7 @@ pub fn read_fid(
                 PyArray1::from_vec_bound(py, c64_to_numpy_c128(&f.data)),
             )?;
             let axes = PyList::empty_bound(py);
-            axes.append(fid_axis_to_pydict(py, &f.axis_x, None)?)?;
+            axes.append(fid_axis_to_pydict(py, &f.axis_x, f.vendor, None)?)?;
             out.set_item("axes", axes)?;
             out.set_item("nus_schedule", py.None())?;
             out.set_item("truncated_traces", py.None())?;
@@ -806,10 +921,11 @@ pub fn read_fid(
             out.set_item("pulprog", &f.pulse_program)?;
             out.set_item("data", arr.into_pyarray_bound(py))?;
             let axes = PyList::empty_bound(py);
-            axes.append(fid_axis_to_pydict(py, &f.axis_x, None)?)?;
+            axes.append(fid_axis_to_pydict(py, &f.axis_x, f.vendor, None)?)?;
             axes.append(fid_axis_to_pydict(
                 py,
                 &f.axis_y,
+                f.vendor,
                 nus_obj.as_ref().map(|o| o.clone_ref(py)),
             )?)?;
             out.set_item("axes", axes)?;
@@ -837,9 +953,14 @@ pub fn read_fid(
             out.set_item("pulprog", &f.pulse_program)?;
             out.set_item("data", arr.into_pyarray_bound(py))?;
             let axes = PyList::empty_bound(py);
-            axes.append(fid_axis_to_pydict(py, &f.axis_x, None)?)?;
-            axes.append(fid_axis_to_pydict(py, &f.axis_y, None)?)?;
-            axes.append(fid_axis_to_pydict(py, &f.axis_z, None)?)?;
+            axes.append(fid_axis_to_pydict(py, &f.axis_x, f.vendor, None)?)?;
+            axes.append(fid_axis_to_pydict(py, &f.axis_y, f.vendor, None)?)?;
+            axes.append(fid_axis_to_pydict(
+                py,
+                &f.axis_z,
+                f.vendor,
+                nus_obj.as_ref().map(|o| o.clone_ref(py)),
+            )?)?;
             out.set_item("axes", axes)?;
             out.set_item("nus_schedule", nus_obj.unwrap_or_else(|| py.None()))?;
             out.set_item("truncated_traces", f.truncated_traces)?;
@@ -860,6 +981,7 @@ pub fn read_fid(
     fid_or_path,
     *,
     axes=None,
+    vendor=None,
     sw_hz=None,
     obs_mhz=None,
     carrier_ppm=None,
@@ -879,6 +1001,7 @@ pub fn process_fid_1d(
     py: Python<'_>,
     fid_or_path: &Bound<'_, PyAny>,
     axes: Option<&Bound<'_, PyList>>,
+    vendor: Option<&str>,
     sw_hz: Option<f64>,
     obs_mhz: Option<f64>,
     carrier_ppm: Option<f64>,
@@ -899,11 +1022,13 @@ pub fn process_fid_1d(
     if let Some(p1) = ph1_deg {
         require_finite(p1, "ph1_deg")?;
     }
-    let zf = validate_zerofill_arg(zerofill, "1D FID", MAX_ZEROFILL_1D)?;
+    let zf = validate_zerofill_arg(zerofill, "1D FID", MAX_SI_1D)?;
     let recipe_override = load_recipe_override(py, recipe)?;
+    let from_array = !is_path_like(py, fid_or_path);
 
-    let fid1: Fid1D = if is_path_like(py, fid_or_path) {
+    let fid1: Fid1D = if !from_array {
         if axes.is_some()
+            || vendor.is_some()
             || sw_hz.is_some()
             || obs_mhz.is_some()
             || carrier_ppm.is_some()
@@ -912,7 +1037,7 @@ pub fn process_fid_1d(
             || nucleus.is_some()
         {
             return Err(PyValueError::new_err(
-                "axes, sw_hz, obs_mhz, carrier_ppm, group_delay, conjugate_for_fft, and nucleus cannot be passed with a FID directory path",
+                "axes, vendor, sw_hz, obs_mhz, carrier_ppm, group_delay, conjugate_for_fft, and nucleus cannot be passed with a FID directory path",
             ));
         }
         let path_str = extract_path(py, fid_or_path, "fid_or_path")?;
@@ -932,7 +1057,12 @@ pub fn process_fid_1d(
         })?
     } else {
         let data = extract_complex_vec_1d(fid_or_path, "fid_or_path")?;
-        let ax = if let Some(ax_list) = axes {
+        let (ax, resolved_vendor) = if let Some(ax_list) = axes {
+            if sw_hz.is_some() || obs_mhz.is_some() || carrier_ppm.is_some() {
+                return Err(PyValueError::new_err(
+                    "sw_hz, obs_mhz, and carrier_ppm cannot be passed together with axes",
+                ));
+            }
             if ax_list.len() != 1 {
                 return Err(PyValueError::new_err(format!(
                     "axes must have length 1 for 1D FID, got {}",
@@ -943,7 +1073,9 @@ pub fn process_fid_1d(
                 .get_item(0)?
                 .downcast_into::<PyDict>()
                 .map_err(|_| PyTypeError::new_err("axes[0] must be a dict"))?;
-            let mut m = axis_meta_from_dict(py, &ax0, 0, data.len(), "1H", QuadMode::Dqd)?;
+            let v = resolve_array_vendor(&[&ax0], vendor)?;
+            let mut m =
+                axis_meta_from_dict(py, &ax0, 0, data.len(), "1H", QuadMode::Dqd, MAX_SI_1D)?;
             if let Some(gd) = group_delay {
                 require_finite(gd, "group_delay")?;
                 if gd < 0.0 {
@@ -957,8 +1089,9 @@ pub fn process_fid_1d(
             if let Some(nuc) = nucleus {
                 m.label = nuc.to_string();
             }
-            m
+            (m, v)
         } else {
+            let v = resolve_array_vendor(&[], vendor)?;
             let sw = sw_hz.ok_or_else(|| {
                 PyValueError::new_err(
                     "sw_hz (or axes=raw['axes']) is required when passing a raw 1D NumPy FID array",
@@ -974,7 +1107,7 @@ pub fn process_fid_1d(
                     "carrier_ppm (or axes=raw['axes']) is required when passing a raw 1D NumPy FID array",
                 )
             })?;
-            build_axis_meta(
+            let m = build_axis_meta(
                 nucleus.unwrap_or("1H"),
                 data.len(),
                 sw,
@@ -983,11 +1116,12 @@ pub fn process_fid_1d(
                 QuadMode::Dqd,
                 group_delay.unwrap_or(0.0),
                 conjugate_for_fft.unwrap_or(true),
-            )?
+            )?;
+            (m, v)
         };
         Fid1D {
             name: "array_1d".to_string(),
-            vendor: FidVendor::Bruker,
+            vendor: resolved_vendor,
             pulse_program: String::new(),
             axis_x: ax,
             data,
@@ -999,6 +1133,7 @@ pub fn process_fid_1d(
     let group_delay_used = fid1.axis_x.group_delay;
     let (ax_out, vals, rec_out) = run_released(py, move || {
         let has_recipe = recipe_override.is_some();
+        let enforce_si_cap = from_array || zf.is_some() || has_recipe;
         let mut rec = recipe_override.unwrap_or_else(|| ProcessingRecipe::from_fid_1d(&fid1));
         if rec.dims.is_empty() {
             return Err(PyValueError::new_err(
@@ -1011,11 +1146,14 @@ pub fn process_fid_1d(
         }
         if let Some(n) = zf {
             rec.dims[0].si = n;
-        } else if rec.dims[0].si > MAX_ZEROFILL_1D {
-            return Err(PyValueError::new_err(format!(
-                "recipe si ({}) exceeds maximum 1D limit ({MAX_ZEROFILL_1D})",
-                rec.dims[0].si
-            )));
+        }
+        if enforce_si_cap {
+            check_si_product(
+                &[rec.dims[0].si],
+                MAX_SI_1D,
+                MAX_SI_1D as u64,
+                "1D recipe si",
+            )?;
         }
         match (ph0_deg, ph1_deg) {
             (Some(p0), Some(p1)) => rec.dims[0].set_explicit_phase(p0, p1),
@@ -1083,6 +1221,7 @@ pub fn process_fid_1d(
     fid_or_path,
     *,
     axes=None,
+    vendor=None,
     nus_schedule=None,
     nus_method="ist",
     zerofill=None,
@@ -1095,6 +1234,7 @@ pub fn process_fid_2d(
     py: Python<'_>,
     fid_or_path: &Bound<'_, PyAny>,
     axes: Option<&Bound<'_, PyList>>,
+    vendor: Option<&str>,
     nus_schedule: Option<&Bound<'_, PyAny>>,
     nus_method: &str,
     zerofill: Option<(usize, usize)>,
@@ -1102,22 +1242,19 @@ pub fn process_fid_2d(
     recipe: Option<&Bound<'_, PyAny>>,
     allow_truncated: bool,
 ) -> PyResult<PyObject> {
-    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "2D axis_x", MAX_ZEROFILL_2D_AXIS)?;
-    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "2D axis_y", MAX_ZEROFILL_2D_AXIS)?;
+    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "2D axis_x", MAX_SI_2D_AXIS)?;
+    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "2D axis_y", MAX_SI_2D_AXIS)?;
     if let (Some(x), Some(y)) = (zf_x, zf_y) {
-        if (x as u64) * (y as u64) > MAX_ZEROFILL_2D_TOTAL {
-            return Err(PyValueError::new_err(format!(
-                "2D zerofill ({x}, {y}) exceeds total element cap ({MAX_ZEROFILL_2D_TOTAL})"
-            )));
-        }
+        check_si_product(&[x, y], MAX_SI_2D_AXIS, MAX_SI_2D_TOTAL, "2D zerofill")?;
     }
     let nus_owned = nus_method.to_string();
     let recipe_override = load_recipe_override(py, recipe)?;
+    let from_array = !is_path_like(py, fid_or_path);
 
-    let fid2: Fid2D = if is_path_like(py, fid_or_path) {
-        if axes.is_some() || nus_schedule.is_some() {
+    let fid2: Fid2D = if !from_array {
+        if axes.is_some() || vendor.is_some() || nus_schedule.is_some() {
             return Err(PyValueError::new_err(
-                "axes and nus_schedule cannot be passed with a FID directory path",
+                "axes, vendor, and nus_schedule cannot be passed with a FID directory path",
             ));
         }
         let path_str = extract_path(py, fid_or_path, "fid_or_path")?;
@@ -1160,11 +1297,23 @@ pub fn process_fid_2d(
             .get_item(1)?
             .downcast_into::<PyDict>()
             .map_err(|_| PyTypeError::new_err("axes[1] must be a dict"))?;
-        let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd)?;
-        let axis_y = axis_meta_from_dict(py, &ax1, 1, n1_cplx, "15N", QuadMode::States)?;
+        let resolved_vendor = resolve_array_vendor(&[&ax0, &ax1], vendor)?;
+        let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd, MAX_SI_2D_AXIS)?;
+        let axis_y = axis_meta_from_dict(
+            py,
+            &ax1,
+            1,
+            n1_cplx,
+            "15N",
+            QuadMode::States,
+            MAX_SI_2D_AXIS,
+        )?;
         let nus_mask = match nus_schedule {
             Some(ns) if !ns.is_none() => Some(extract_nus_mask_2d(ns, n1_cplx)?),
-            _ => None,
+            _ => match ax1.get_item("nus_schedule")? {
+                Some(ns) if !ns.is_none() => Some(extract_nus_mask_2d(&ns, n1_cplx)?),
+                _ => None,
+            },
         };
         if nus_mask.is_none() && recipe_override.as_ref().is_some_and(|r| r.nus.is_some()) {
             return Err(PyValueError::new_err(
@@ -1173,7 +1322,7 @@ pub fn process_fid_2d(
         }
         Fid2D {
             name: "array_2d".to_string(),
-            vendor: FidVendor::Bruker,
+            vendor: resolved_vendor,
             pulse_program: String::new(),
             axis_x,
             axis_y,
@@ -1187,7 +1336,9 @@ pub fn process_fid_2d(
     let pulprog = fid2.pulse_program.clone();
     let is_nus = fid2.nus_mask.is_some();
     let truncated = fid2.truncated_traces;
+    let has_recipe = recipe_override.is_some();
     let (spec, rec_out) = run_released(py, move || {
+        let enforce_si_cap = from_array || zf_x.is_some() || zf_y.is_some() || has_recipe;
         let mut rec = recipe_override.unwrap_or_else(|| ProcessingRecipe::from_fid_2d(&fid2));
         if rec.dims.len() < 2 {
             return Err(PyValueError::new_err(
@@ -1201,11 +1352,13 @@ pub fn process_fid_2d(
         if let Some(n) = zf_y {
             rec.dims[1].si = n;
         }
-        if (rec.dims[0].si as u64) * (rec.dims[1].si as u64) > MAX_ZEROFILL_2D_TOTAL {
-            return Err(PyValueError::new_err(format!(
-                "2D recipe si ({}, {}) exceeds total element cap ({MAX_ZEROFILL_2D_TOTAL})",
-                rec.dims[0].si, rec.dims[1].si
-            )));
+        if enforce_si_cap {
+            check_si_product(
+                &[rec.dims[0].si, rec.dims[1].si],
+                MAX_SI_2D_AXIS,
+                MAX_SI_2D_TOTAL,
+                "2D recipe si",
+            )?;
         }
         match auto_phase {
             Some(true) => rec.set_auto_phase(),
@@ -1258,6 +1411,7 @@ pub fn process_fid_2d(
     fid_or_path,
     *,
     axes=None,
+    vendor=None,
     nus_schedule=None,
     exp_hint=None,
     nus_method="ist",
@@ -1271,6 +1425,7 @@ pub fn process_fid_3d(
     py: Python<'_>,
     fid_or_path: &Bound<'_, PyAny>,
     axes: Option<&Bound<'_, PyList>>,
+    vendor: Option<&str>,
     nus_schedule: Option<&Bound<'_, PyAny>>,
     exp_hint: Option<&str>,
     nus_method: &str,
@@ -1279,24 +1434,21 @@ pub fn process_fid_3d(
     recipe: Option<&Bound<'_, PyAny>>,
     allow_truncated: bool,
 ) -> PyResult<PyObject> {
-    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "3D axis_x", MAX_ZEROFILL_3D_AXIS)?;
-    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "3D axis_y", MAX_ZEROFILL_3D_AXIS)?;
-    let zf_z = validate_zerofill_arg(zerofill.map(|z| z.2), "3D axis_z", MAX_ZEROFILL_3D_AXIS)?;
+    let zf_x = validate_zerofill_arg(zerofill.map(|z| z.0), "3D axis_x", MAX_SI_3D_AXIS)?;
+    let zf_y = validate_zerofill_arg(zerofill.map(|z| z.1), "3D axis_y", MAX_SI_3D_AXIS)?;
+    let zf_z = validate_zerofill_arg(zerofill.map(|z| z.2), "3D axis_z", MAX_SI_3D_AXIS)?;
     if let (Some(x), Some(y), Some(z)) = (zf_x, zf_y, zf_z) {
-        if (x as u64) * (y as u64) * (z as u64) > MAX_ZEROFILL_3D_TOTAL {
-            return Err(PyValueError::new_err(format!(
-                "3D zerofill ({x}, {y}, {z}) exceeds total element cap ({MAX_ZEROFILL_3D_TOTAL})"
-            )));
-        }
+        check_si_product(&[x, y, z], MAX_SI_3D_AXIS, MAX_SI_3D_TOTAL, "3D zerofill")?;
     }
     let nus_owned = nus_method.to_string();
     let exp_hint_owned = exp_hint.map(str::to_string);
     let recipe_override = load_recipe_override(py, recipe)?;
+    let from_array = !is_path_like(py, fid_or_path);
 
-    let fid3: Fid3D = if is_path_like(py, fid_or_path) {
-        if axes.is_some() || nus_schedule.is_some() {
+    let fid3: Fid3D = if !from_array {
+        if axes.is_some() || vendor.is_some() || nus_schedule.is_some() {
             return Err(PyValueError::new_err(
-                "axes and nus_schedule cannot be passed with a FID directory path",
+                "axes, vendor, and nus_schedule cannot be passed with a FID directory path",
             ));
         }
         let path_str = extract_path(py, fid_or_path, "fid_or_path")?;
@@ -1344,13 +1496,51 @@ pub fn process_fid_3d(
             .get_item(2)?
             .downcast_into::<PyDict>()
             .map_err(|_| PyTypeError::new_err("axes[2] must be a dict"))?;
+        let resolved_vendor = resolve_array_vendor(&[&ax0, &ax1, &ax2], vendor)?;
         let (n2_cplx, n1_cplx) = (n2_rows / 2, n1_rows / 2);
-        let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd)?;
-        let axis_y = axis_meta_from_dict(py, &ax1, 1, n1_cplx, "15N", QuadMode::States)?;
-        let axis_z = axis_meta_from_dict(py, &ax2, 2, n2_cplx, "13C", QuadMode::States)?;
+        let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd, MAX_SI_3D_AXIS)?;
+        let axis_y = axis_meta_from_dict(
+            py,
+            &ax1,
+            1,
+            n1_cplx,
+            "15N",
+            QuadMode::States,
+            MAX_SI_3D_AXIS,
+        )?;
+        let axis_z = axis_meta_from_dict(
+            py,
+            &ax2,
+            2,
+            n2_cplx,
+            "13C",
+            QuadMode::States,
+            MAX_SI_3D_AXIS,
+        )?;
         let nus_mask = match nus_schedule {
             Some(ns) if !ns.is_none() => Some(extract_nus_mask_3d(ns, n2_cplx, n1_cplx)?),
-            _ => None,
+            _ => {
+                let m2 = match ax2.get_item("nus_schedule")? {
+                    Some(ns) if !ns.is_none() => Some(extract_nus_mask_3d(&ns, n2_cplx, n1_cplx)?),
+                    _ => None,
+                };
+                let m1 = match ax1.get_item("nus_schedule")? {
+                    Some(ns) if !ns.is_none() => Some(extract_nus_mask_3d(&ns, n2_cplx, n1_cplx)?),
+                    _ => None,
+                };
+                match (m2, m1) {
+                    (Some(a), Some(b)) => {
+                        if a != b {
+                            return Err(PyValueError::new_err(
+                                "conflicting nus_schedule in axes[1] and axes[2]",
+                            ));
+                        }
+                        Some(a)
+                    }
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                }
+            }
         };
         if nus_mask.is_none() && recipe_override.as_ref().is_some_and(|r| r.nus.is_some()) {
             return Err(PyValueError::new_err(
@@ -1359,7 +1549,7 @@ pub fn process_fid_3d(
         }
         Fid3D {
             name: "array_3d".to_string(),
-            vendor: FidVendor::Bruker,
+            vendor: resolved_vendor,
             pulse_program: String::new(),
             axis_x,
             axis_y,
@@ -1374,7 +1564,10 @@ pub fn process_fid_3d(
     let pulprog = fid3.pulse_program.clone();
     let is_nus = fid3.nus_mask.is_some();
     let truncated = fid3.truncated_traces;
+    let has_recipe = recipe_override.is_some();
     let (spec, rec_out) = run_released(py, move || {
+        let enforce_si_cap =
+            from_array || zf_x.is_some() || zf_y.is_some() || zf_z.is_some() || has_recipe;
         let exp = process::resolve_3d_experiment_label(&fid3, exp_hint_owned.as_deref());
         let mut rec = recipe_override.unwrap_or_else(|| ProcessingRecipe::from_fid_3d(&fid3));
         if rec.dims.len() < 3 {
@@ -1392,13 +1585,13 @@ pub fn process_fid_3d(
         if let Some(n) = zf_z {
             rec.dims[2].si = n;
         }
-        if (rec.dims[0].si as u64) * (rec.dims[1].si as u64) * (rec.dims[2].si as u64)
-            > MAX_ZEROFILL_3D_TOTAL
-        {
-            return Err(PyValueError::new_err(format!(
-                "3D recipe si ({}, {}, {}) exceeds total element cap ({MAX_ZEROFILL_3D_TOTAL})",
-                rec.dims[0].si, rec.dims[1].si, rec.dims[2].si
-            )));
+        if enforce_si_cap {
+            check_si_product(
+                &[rec.dims[0].si, rec.dims[1].si, rec.dims[2].si],
+                MAX_SI_3D_AXIS,
+                MAX_SI_3D_TOTAL,
+                "3D recipe si",
+            )?;
         }
         match auto_phase {
             Some(true) => rec.set_auto_phase(),

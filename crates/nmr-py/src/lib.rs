@@ -915,7 +915,8 @@ fn pick_peaks_2d(
 ///     auto_reference: Automatic global reference-offset estimation (``"idp-joint"`` only; default ``True``).
 ///     runs: Optional replica count for ``"idp-joint"`` (minimum ``4`` enforced by solver).
 ///     steps: Optional SA step count for ``"idp-joint"`` (minimum ``200`` enforced by solver).
-///     cas_spectra: Optional list of amino-acid-selective 2D CAS subspectra dicts (``"idp-joint"`` only).
+///     cas_spectra: Optional list of amino-acid-selective 2D CAS subspectra dicts (``"idp-joint"`` only;
+///         ``residues`` accepts 1-letter or 3-letter amino acid codes).
 ///
 /// Returns:
 ///     Dict with ``solver``, ``root_experiment_used``, ``score``, ``seed_scores``,

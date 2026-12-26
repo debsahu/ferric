@@ -96,7 +96,19 @@ fn parse_cas_spectra(obj_opt: Option<&Bound<'_, PyList>>) -> PyResult<Vec<CasSpe
             .extract()?;
         let mut residues = Vec::with_capacity(raw_residues.len());
         for r in &raw_residues {
-            let norm = sequence::normalize_three_letter_residue(r).ok_or_else(|| {
+            let trimmed = r.trim();
+            let norm = if trimmed.len() == 1 {
+                let ch = trimmed.chars().next().unwrap().to_ascii_uppercase();
+                let three = nmr_core::priors::one_to_three(ch);
+                if three == "UNK" || three == "XAA" {
+                    None
+                } else {
+                    Some(three)
+                }
+            } else {
+                sequence::normalize_three_letter_residue(trimmed)
+            }
+            .ok_or_else(|| {
                 PyValueError::new_err(format!(
                     "cas_spectra[{idx}] contains unknown residue name {r:?}"
                 ))
