@@ -4003,6 +4003,8 @@ pub struct Stack1dState {
     pub fitted_signals_trace_id: Option<String>,
     /// Canonical SMILES of the structure for which `fitted_signals` were built/refined (`S1`).
     pub fit_structure_smiles: Option<String>,
+    /// Order-sensitive atom+bond topology hash matching exact atom indices in `fitted_signals` (`S2`).
+    pub fit_structure_sig: Option<u64>,
     /// Monotonic counter for allocating collision-free `user_1d_<n>` trace IDs.
     pub next_user_trace_id: u64,
     /// Active signal selected across Zone 1, Zone 2, and Zone 3.
@@ -4251,6 +4253,7 @@ impl Default for Stack1dState {
             fitted_signals: Vec::new(),
             fitted_signals_trace_id: None,
             fit_structure_smiles: None,
+            fit_structure_sig: None,
             next_user_trace_id: 0,
             selected_signal_idx: None,
             residual_windows: Vec::new(),
@@ -4404,6 +4407,7 @@ impl Stack1dState {
         self.fitted_signals.clear();
         self.fitted_signals_trace_id = None;
         self.fit_structure_smiles = None;
+        self.fit_structure_sig = None;
         self.selected_signal_idx = None;
         self.fitted_trace_ppm.clear();
         self.fitted_trace_intensities.clear();
@@ -6751,6 +6755,13 @@ impl Stack1dState {
                 "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             ));
         }
+        if self.fitted_signals.iter().any(|s| s.qm_refined) && !self.active_structure_matches_fit()
+        {
+            return Err(
+                "Current refined fits belong to an earlier structure — restore the original molecule or click 2. Predict in Workbench before refining."
+                    .to_string(),
+            );
+        }
         let Some(sig) = self.fitted_signals.get(sig_idx).cloned() else {
             return Err(format!("Signal index {sig_idx} out of bounds"));
         };
@@ -7334,6 +7345,13 @@ impl Stack1dState {
             );
             return 0;
         }
+        if self.fitted_signals.iter().any(|s| s.qm_refined) && !self.active_structure_matches_fit()
+        {
+            self.status_message =
+                "Current refined fits belong to an earlier structure — restore the original molecule or click 2. Predict in Workbench before refining."
+                    .to_string();
+            return 0;
+        }
         let mut ok_count = 0usize;
         for i in 0..self.fitted_signals.len() {
             if self.refine_signal_with_qm(i).is_ok() {
@@ -7422,6 +7440,13 @@ impl Stack1dState {
             return Err(format!(
                 "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             ));
+        }
+        if self.fitted_signals.iter().any(|s| s.qm_refined) && !self.active_structure_matches_fit()
+        {
+            return Err(
+                "Current refined fits belong to an earlier structure — restore the original molecule or click 2. Predict in Workbench before refining."
+                    .to_string(),
+            );
         }
         let ref_idx = self.safe_ref_trace_idx();
         let Some(tr) = self.traces.get(ref_idx) else {
@@ -8047,6 +8072,12 @@ impl Stack1dState {
                         .map(write_canonical_smiles)
                         .filter(|s| !s.trim().is_empty());
                 }
+                if self.fit_structure_sig.is_none() {
+                    self.fit_structure_sig = self
+                        .active_structure_molecule
+                        .as_ref()
+                        .map(Self::hash_ordered_molecule);
+                }
                 target_sig.window_ppm = win_ppm;
                 target_sig.window_fitted = win_fit;
                 target_sig.residual_sparkline = spark;
@@ -8538,6 +8569,12 @@ impl Stack1dState {
                     .map(write_canonical_smiles)
                     .filter(|s| !s.trim().is_empty());
             }
+            if self.fit_structure_sig.is_none() {
+                self.fit_structure_sig = self
+                    .active_structure_molecule
+                    .as_ref()
+                    .map(Self::hash_ordered_molecule);
+            }
             target_sig.window_ppm = win_ppm.to_vec();
             target_sig.window_fitted = res.fitted_trace.clone();
             target_sig.residual_sparkline = spark;
@@ -8997,6 +9034,67 @@ impl Stack1dState {
         (rms, measured_h, h_discrepancy, unassigned_lines)
     }
 
+    /// FNV-1a 64-bit hash of the exact ordered atoms and bonds of `mol` (`S2`).
+    /// Sensitive to atom-index permutations even when canonical SMILES are identical.
+    fn hash_ordered_molecule(mol: &Molecule) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut feed = |bytes: &[u8]| {
+            for &b in bytes {
+                h ^= u64::from(b);
+                h = h.wrapping_mul(0x0100_0000_01b3);
+            }
+        };
+        feed(&(mol.atoms.len() as u64).to_le_bytes());
+        for a in &mol.atoms {
+            feed(&[
+                a.z,
+                a.formal_charge as u8,
+                a.explicit_hydrogens.unwrap_or(0),
+                a.aromatic as u8,
+            ]);
+            feed(&a.isotope.unwrap_or(0).to_le_bytes());
+            feed(a.symbol.as_bytes());
+            feed(&[0xff]);
+        }
+        feed(&(mol.bonds.len() as u64).to_le_bytes());
+        for b in &mol.bonds {
+            feed(&(b.a as u32).to_le_bytes());
+            feed(&(b.b as u32).to_le_bytes());
+            let kind = format!("{:?}", b.kind);
+            feed(kind.as_bytes());
+        }
+        h
+    }
+
+    /// Order-sensitive structure signature of the active molecule displayed in `octet` (`S2`).
+    pub fn current_octet_structure_sig(octet: &ChemDrawPanel) -> Option<u64> {
+        let active = octet.active_molecule_subgraph();
+        let scene = if !active.atoms.is_empty() {
+            &active
+        } else if !octet.scene.atoms.is_empty() {
+            &octet.scene
+        } else {
+            return None;
+        };
+        let mol = Molecule::from(scene);
+        (!mol.atoms.is_empty()).then(|| Self::hash_ordered_molecule(&mol))
+    }
+
+    fn active_structure_matches_fit(&self) -> bool {
+        let Some(ref mol) = self.active_structure_molecule else {
+            return true;
+        };
+        let smiles_ok = match self.fit_structure_smiles.as_deref() {
+            Some(fit_smi) => write_canonical_smiles(mol) == fit_smi,
+            None => true,
+        };
+        let sig_ok = match self.fit_structure_sig {
+            Some(fit_sig) => Self::hash_ordered_molecule(mol) == fit_sig,
+            None => true,
+        };
+        smiles_ok && sig_ok
+    }
+
     /// Canonical SMILES of the active molecule displayed in `octet`, if non-empty (`S1`).
     pub fn current_octet_canonical_smiles(octet: &ChemDrawPanel) -> Option<String> {
         let active = octet.active_molecule_subgraph();
@@ -9012,16 +9110,26 @@ impl Stack1dState {
         (!smi.trim().is_empty()).then_some(smi)
     }
 
-    /// True when the current `octet` structure matches the structure `fitted_signals` belong to.
+    /// True when the current `octet` structure (canonical SMILES AND exact atom ordering) matches
+    /// the structure `fitted_signals` belong to (`S1` / `S2`).
     pub fn fitted_signals_match_structure(&self, octet: &ChemDrawPanel) -> bool {
-        match (
+        let smiles_ok = match (
             self.fit_structure_smiles.as_deref(),
             Self::current_octet_canonical_smiles(octet),
         ) {
             (Some(fit_smi), Some(cur_smi)) => fit_smi == cur_smi,
             (Some(_), None) => false,
             _ => true,
-        }
+        };
+        let sig_ok = match (
+            self.fit_structure_sig,
+            Self::current_octet_structure_sig(octet),
+        ) {
+            (Some(fit_sig), Some(cur_sig)) => fit_sig == cur_sig,
+            (Some(_), None) => false,
+            _ => true,
+        };
+        smiles_ok && sig_ok
     }
 
     /// Select signal `sig_idx` and propagate bidirectional highlight across 1D peaks,
@@ -9461,6 +9569,7 @@ impl Stack1dState {
             self.fitted_signals = next_sigs;
             self.fitted_signals_trace_id = active_id;
             self.fit_structure_smiles = Self::current_octet_canonical_smiles(octet);
+            self.fit_structure_sig = Self::current_octet_structure_sig(octet);
             if self.fitted_signals.is_empty() {
                 self.selected_signal_idx = None;
             } else if trace_changed
@@ -9491,6 +9600,11 @@ impl Stack1dState {
         self.active_structure_molecule =
             (!octet.scene.atoms.is_empty()).then(|| Molecule::from(&octet.scene));
 
+        if !self.fitted_signals.is_empty() && !self.fitted_signals_match_structure(octet) {
+            // M2: immediately clear stale atom highlights when the structure no longer matches.
+            self.highlighted_atom_indices.clear();
+            self.selected_cross_peak_idx = None;
+        }
         if let Some(ai) = octet.hovered_atom_idx {
             if !self.highlighted_atom_indices.contains(&ai) {
                 self.highlighted_atom_indices = vec![ai];
@@ -9546,7 +9660,10 @@ impl Stack1dState {
             }
             return tmp.build_assignment_dossier_input_inner(octet_ref, title_override);
         }
-        let keep_refined = self.fitted_signals.iter().any(|s| s.qm_refined);
+        // S1: Only preserve refined fits in the dossier when they belong to the ACTIVE trace.
+        // When another trace (e.g. H2) is active, rebuild strictly for that active trace!
+        let keep_refined = self.fitted_signals_trace_id.as_deref() == self.active_trace_id()
+            && self.fitted_signals.iter().any(|s| s.qm_refined);
         if !active_is_non_1h
             && !keep_refined
             && (self.fitted_signals_trace_id.as_deref() != self.active_trace_id()

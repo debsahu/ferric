@@ -8032,9 +8032,12 @@ impl NmrWorkbenchApp {
         }
     }
 
-    /// Parse sequence-only NMR-STAR entries containing `_Entity_comp_index` rows (`M3`) without
-    /// modifying `crates/nmr-core/`.
-    fn parse_star_entity_comp_index_sequence(text: &str) -> Option<(Vec<String>, Vec<i32>)> {
+    /// Parse sequence-only NMR-STAR entries containing `_Entity_comp_index` rows (`M3` / `M1`),
+    /// grouping by `Entity_ID` and selecting the first polymer entity (`len >= 2`), skipping
+    /// single-residue ligands like `ZN`. Returns `(sequence, seq_ids, total_entities, chosen_id)`.
+    fn parse_star_entity_comp_index_sequence(
+        text: &str,
+    ) -> Option<(Vec<String>, Vec<i32>, usize, String)> {
         let mut tokens: Vec<&str> = Vec::new();
         for raw_ln in text.lines() {
             let line = raw_ln.trim();
@@ -8053,6 +8056,9 @@ impl NmrWorkbenchApp {
                     tags.push(tokens[i]);
                     i += 1;
                 }
+                let entity_col = tags
+                    .iter()
+                    .position(|t| t.eq_ignore_ascii_case("_Entity_comp_index.Entity_ID"));
                 let id_col = tags.iter().position(|t| {
                     t.eq_ignore_ascii_case("_Entity_comp_index.ID")
                         || t.eq_ignore_ascii_case("_Entity_comp_index.Seq_ID")
@@ -8071,21 +8077,41 @@ impl NmrWorkbenchApp {
                 if let (Some(ic), Some(cc)) = (id_col, comp_col) {
                     let ncols = tags.len();
                     if ncols > 0 {
-                        let mut seq = Vec::new();
-                        let mut ids = Vec::new();
+                        let mut entities: Vec<(String, Vec<String>, Vec<i32>)> = Vec::new();
                         while rows_start + ncols <= i {
                             let row = &tokens[rows_start..rows_start + ncols];
+                            let eid = entity_col
+                                .map(|ec| row[ec].trim_matches(|c| c == '\'' || c == '"'))
+                                .filter(|s| !s.is_empty() && *s != "." && *s != "?")
+                                .unwrap_or("1")
+                                .to_string();
                             if let Ok(sid) = row[ic].parse::<i32>() {
                                 let aa = row[cc].trim_matches(|c| c == '\'' || c == '"');
                                 if !aa.is_empty() && aa != "." && aa != "?" {
-                                    ids.push(sid);
-                                    seq.push(aa.to_ascii_uppercase());
+                                    if let Some(pos) =
+                                        entities.iter().position(|(id, _, _)| id == &eid)
+                                    {
+                                        entities[pos].1.push(aa.to_ascii_uppercase());
+                                        entities[pos].2.push(sid);
+                                    } else {
+                                        entities.push((
+                                            eid,
+                                            vec![aa.to_ascii_uppercase()],
+                                            vec![sid],
+                                        ));
+                                    }
                                 }
                             }
                             rows_start += ncols;
                         }
-                        if !seq.is_empty() {
-                            return Some((seq, ids));
+                        if !entities.is_empty() {
+                            let total = entities.len();
+                            let chosen_idx = entities
+                                .iter()
+                                .position(|(_, seq, _)| seq.len() >= 2)
+                                .unwrap_or(0);
+                            let (chosen_id, seq, ids) = entities.swap_remove(chosen_idx);
+                            return Some((seq, ids, total, chosen_id));
                         }
                     }
                 }
@@ -8102,6 +8128,7 @@ impl NmrWorkbenchApp {
     fn load_from_reference(&mut self, ref_data: Reference) {
         let preserve_user_c13 =
             self.c13_picked_dataset.is_some() && self.c13_picked_origin == DataOrigin::User;
+        let preserve_user_peaks = self.peaks_origin == DataOrigin::User && !self.peaks.is_empty();
         self.clear_joint_route_state();
         self.sequence = ref_data.sequence.clone();
         self.seq_ids = ref_data.seq_ids.clone();
@@ -8126,20 +8153,35 @@ impl NmrWorkbenchApp {
         self.unprocessed_fids_remaining = 0;
         self.has_structure_or_dynamics = false;
         self.exported_in_session = false;
-        if preserve_user_c13 {
-            // S2: Keep user-origin 13C-detected peaks intact; never replace with simulated STAR peaks.
+        if preserve_user_c13 || preserve_user_peaks {
+            // S2 / M4: Keep user-origin 13C-detected peaks AND user-origin 1H-15N peaks intact;
+            // never overwrite measured user peaks with simulated STAR peaks.
             self.truth = None;
-            self.regime_kind = GuiRegimeKind::Idp13C;
-            self.sync_session_from_app_fresh("User13C");
+            if preserve_user_c13 && !preserve_user_peaks {
+                self.regime_kind = GuiRegimeKind::Idp13C;
+            }
+            self.sync_session_from_app_fresh(if preserve_user_c13 {
+                "User13C"
+            } else {
+                "UserPeaks"
+            });
             self.rebuild_systems_and_matrices();
             self.refresh_propensity_report();
-            let n_con = self
-                .c13_picked_dataset
-                .as_ref()
-                .map_or(0, |d| d.con_roots.len());
+            let mut kept = Vec::new();
+            if preserve_user_c13 {
+                let n_con = self
+                    .c13_picked_dataset
+                    .as_ref()
+                    .map_or(0, |d| d.con_roots.len());
+                kept.push(format!("{n_con} user 13C CON root(s)"));
+            }
+            if preserve_user_peaks {
+                kept.push(format!("{} user peak(s)", self.peaks.len()));
+            }
             self.status_msg = format!(
-                "Loaded {} aa sequence & reference shifts from NMR-STAR (preserved {n_con} user 13C CON root(s))",
-                self.sequence.len()
+                "Loaded {} aa sequence & reference shifts from NMR-STAR (preserved {})",
+                self.sequence.len(),
+                kept.join(" and ")
             );
             return;
         }
@@ -9509,6 +9551,16 @@ impl NmrWorkbenchApp {
                     self.octet_app.set_scene(sc);
                     self.octet_app.recompute_live_analytics();
                     self.sync_octet_undo_seqs();
+                    if !self
+                        .stack1d_panel
+                        .fitted_signals_match_structure(&self.octet_app)
+                    {
+                        // M2: clear stale atom highlights immediately on structure change.
+                        self.stack1d_panel.highlighted_atom_indices.clear();
+                        self.stack1d_panel.selected_cross_peak_idx = None;
+                        self.octet_app.highlighted_nmr_atoms.clear();
+                        self.octet_app.hovered_atom_idx = None;
+                    }
                     self.refresh_predicted_overlay_after_molecule_change();
                     // M4: dropping .smi from ANY page respects user's disabled Predicted overlay toggle.
                     let prev_show_pred = self.stack1d_panel.show_predicted_overlay;
@@ -9847,14 +9899,24 @@ impl NmrWorkbenchApp {
                     self.workspace_mode = WorkspaceMode::ProteinNmr;
                 }
                 Err(e) => {
-                    // M3: accept sequence-only NMR-STAR with `_Entity_comp_index` rows.
-                    if let Some((seq, ids)) = Self::parse_star_entity_comp_index_sequence(trimmed) {
+                    // M3 / M1: accept sequence-only NMR-STAR with `_Entity_comp_index` rows,
+                    // picking the first polymer entity (`len >= 2`) and noting multiple entities.
+                    if let Some((seq, ids, total_entities, chosen_id)) =
+                        Self::parse_star_entity_comp_index_sequence(trimmed)
+                    {
                         let n_res = seq.len();
+                        let ent_note = if total_entities > 1 {
+                            format!(
+                                "; selected polymer entity {chosen_id} (1 of {total_entities} entities)"
+                            )
+                        } else {
+                            String::new()
+                        };
                         self.apply_parsed_sequence(
                             seq,
                             ids,
                             format!(
-                                "Loaded {n_res} residue sequence from NMR-STAR _Entity_comp_index ({source_label})"
+                                "Loaded {n_res} residue sequence from NMR-STAR _Entity_comp_index ({source_label}){ent_note}"
                             ),
                         );
                         self.workspace_mode = WorkspaceMode::ProteinNmr;
@@ -39064,6 +39126,256 @@ stop_\n";
         assert!(
             !app_m4.stack1d_panel.show_predicted_overlay,
             "M4: dropping .smi from Assign page must keep Overlay Pred OFF when disabled"
+        );
+    }
+
+    #[test]
+    fn test_r5_s1_s2_m1_m2_m3_m4() {
+        let make_1h = |label: &str, peaks: &[(f64, f64)]| {
+            let n = 512usize;
+            let axis = nmr_core::spectrum::AxisPpm::from_bounds("1H", n, 10.0, 0.0, 500.0);
+            let mut real = vec![0.0_f64; n];
+            for (i, slot) in real.iter_mut().enumerate().take(n) {
+                let p = axis.index_to_ppm(i as f64);
+                for &(cp, amp) in peaks {
+                    let dx = (p - cp) / 0.05;
+                    *slot += amp / (1.0 + dx * dx);
+                }
+            }
+            nmr_core::nmr1d::Spectrum1D::new(
+                label.to_string(),
+                nmr_core::nmr1d::Experiment1DKind::Proton1D,
+                axis,
+                real,
+                None,
+            )
+        };
+
+        // S1: dossier for active H2 (single peak 3.10) must NOT contain H1's refined fits (8.05, 7.50, 4.37, 1.39);
+        //     switching back to H1 retains H1's refined fits!
+        let mut app_s1 = super::NmrWorkbenchApp::default();
+        app_s1.load_text_in_memory("CCOC(=O)c1ccccc1 ethyl_benzoate\n", "eb.smi");
+        app_s1.stack1d_panel.load_user_spectra(vec![make_1h(
+            "H1",
+            &[(8.05, 1.0), (7.50, 0.9), (4.37, 0.8), (1.39, 1.1)],
+        )]);
+        let h1_idx = app_s1.stack1d_panel.ref_trace_idx;
+        let h1_id = app_s1
+            .stack1d_panel
+            .active_trace_id()
+            .expect("H1 id")
+            .to_string();
+        app_s1
+            .stack1d_panel
+            .sync_from_octet_workbench(&app_s1.octet_app, &[]);
+        assert!(app_s1.stack1d_panel.refine_all_signals_with_qm() > 0);
+        let h1_refined_n = app_s1
+            .stack1d_panel
+            .fitted_signals
+            .iter()
+            .filter(|s| s.qm_refined)
+            .count();
+        assert!(h1_refined_n > 0);
+
+        app_s1
+            .stack1d_panel
+            .load_user_spectra(vec![make_1h("H2", &[(3.10, 1.0)])]);
+        let h2_idx = app_s1.stack1d_panel.ref_trace_idx;
+        assert_ne!(h1_idx, h2_idx);
+        let dossier_h2 = app_s1
+            .stack1d_panel
+            .build_assignment_dossier_input(&app_s1.octet_app, Some("H2 Only"));
+        let h2_centers: Vec<f64> = dossier_h2
+            .multiplets
+            .iter()
+            .map(|m| m.center_ppm())
+            .collect();
+        assert!(
+            h2_centers.iter().any(|&p| (p - 3.10).abs() < 0.25),
+            "S1: H2 dossier must include H2's 3.10 ppm peak, got {h2_centers:?}"
+        );
+        for h1_p in [8.05_f64, 7.50, 4.37, 1.39] {
+            assert!(
+                h2_centers.iter().all(|&p| (p - h1_p).abs() > 0.25),
+                "S1: H2 dossier must NOT contain H1's {h1_p} ppm peak, got {h2_centers:?}"
+            );
+        }
+        // Switch back to H1 — H1's refined fits must still be intact.
+        app_s1.stack1d_panel.activate_trace_page(h1_idx);
+        assert_eq!(
+            app_s1.stack1d_panel.fitted_signals_trace_id.as_deref(),
+            Some(h1_id.as_str())
+        );
+        assert_eq!(
+            app_s1
+                .stack1d_panel
+                .fitted_signals
+                .iter()
+                .filter(|s| s.qm_refined)
+                .count(),
+            h1_refined_n
+        );
+
+        // S2 + M2 + M3: same canonical SMILES, DIFFERENT atom order (`CCOC(=O)c1ccccc1` vs `c1ccccc1C(=O)OCC`)
+        let mut app_s2 = super::NmrWorkbenchApp::default();
+        app_s2.load_text_in_memory("CCOC(=O)c1ccccc1 ethyl_benzoate\n", "eb1.smi");
+        app_s2.stack1d_panel.load_user_spectra(vec![make_1h(
+            "EB",
+            &[(8.05, 1.0), (7.50, 0.9), (4.37, 0.8), (1.39, 1.1)],
+        )]);
+        app_s2
+            .stack1d_panel
+            .sync_from_octet_workbench(&app_s2.octet_app, &[]);
+        assert!(app_s2.stack1d_panel.refine_all_signals_with_qm() > 0);
+        // Prime a highlight so M2 can verify it clears immediately on structure change.
+        app_s2
+            .stack1d_panel
+            .select_signal_and_cross_highlight(0, &mut app_s2.octet_app);
+        let orig_sig = app_s2
+            .stack1d_panel
+            .fit_structure_sig
+            .expect("fit_structure_sig");
+        let orig_smiles = app_s2
+            .stack1d_panel
+            .fit_structure_smiles
+            .clone()
+            .expect("fit_structure_smiles");
+
+        // Load exact same molecule with reordered atoms!
+        app_s2.load_text_in_memory("c1ccccc1C(=O)OCC ethyl_benzoate_reordered\n", "eb2.smi");
+        assert_eq!(
+            nmr_gui::stack1d_panel::Stack1dState::current_octet_canonical_smiles(&app_s2.octet_app)
+                .as_deref(),
+            Some(orig_smiles.as_str()),
+            "canonical SMILES match — testing atom-order sensitivity"
+        );
+        assert_ne!(
+            nmr_gui::stack1d_panel::Stack1dState::current_octet_structure_sig(&app_s2.octet_app),
+            Some(orig_sig),
+            "S2: reordered atoms must produce a different ordered structure signature"
+        );
+        assert!(
+            !app_s2
+                .stack1d_panel
+                .fitted_signals_match_structure(&app_s2.octet_app),
+            "S2: reordered atoms must NOT match old fit_structure_sig"
+        );
+        // M2: stale highlight cleared immediately on load, without waiting for next click.
+        assert!(
+            app_s2.stack1d_panel.highlighted_atom_indices.is_empty(),
+            "M2: highlighted_atom_indices must clear immediately when structure changes"
+        );
+        for i in 0..app_s2.stack1d_panel.fitted_signals.len() {
+            app_s2
+                .stack1d_panel
+                .select_signal_and_cross_highlight(i, &mut app_s2.octet_app);
+            assert!(
+                app_s2.stack1d_panel.highlighted_atom_indices.is_empty(),
+                "S2: signal {i} must highlight 0 atoms after atom reordering"
+            );
+            assert!(app_s2.octet_app.highlighted_nmr_atoms.is_empty());
+        }
+        // M3: Refine refuses/warns when fits belong to an earlier structure (sync updates active_structure_molecule).
+        app_s2
+            .stack1d_panel
+            .sync_from_octet_workbench_preserving_foreign_refined(&app_s2.octet_app, &[]);
+        let err_ref = app_s2
+            .stack1d_panel
+            .refine_signal_with_qm(0)
+            .expect_err("M3: refine must refuse on mismatched structure");
+        assert!(
+            err_ref.to_ascii_lowercase().contains("earlier structure")
+                && err_ref.contains("2. Predict"),
+            "M3: unexpected refine error: {err_ref}"
+        );
+        assert_eq!(app_s2.stack1d_panel.refine_all_signals_with_qm(), 0);
+        assert!(app_s2
+            .stack1d_panel
+            .status_message
+            .to_ascii_lowercase()
+            .contains("earlier structure"));
+
+        // Undo restores original atom order -> links work again automatically.
+        app_s2.undo_unified();
+        assert!(
+            app_s2
+                .stack1d_panel
+                .fitted_signals_match_structure(&app_s2.octet_app),
+            "S2: undo must restore original atom order and match"
+        );
+
+        // M1: `_Entity_comp_index` with ZN ligand first + 2 polymer entities picks first polymer (Entity 2).
+        let multi_ent_star = "\
+data_multi_ent\n\
+loop_\n\
+_Entity_comp_index.Entity_ID\n\
+_Entity_comp_index.ID\n\
+_Entity_comp_index.Comp_ID\n\
+1 1 ZN\n\
+2 1 MET\n\
+2 2 ALA\n\
+2 3 GLY\n\
+3 1 SER\n\
+3 2 THR\n\
+stop_\n";
+        let mut app_m1 = super::NmrWorkbenchApp::default();
+        app_m1.load_text_in_memory(multi_ent_star, "multi.str");
+        assert_eq!(
+            app_m1.sequence,
+            vec!["MET", "ALA", "GLY"],
+            "M1: must skip single-residue ZN ligand and pick first polymer entity"
+        );
+        assert_eq!(app_m1.seq_ids, vec![1, 2, 3]);
+        assert!(
+            app_m1.status_msg.contains("entity 2") && app_m1.status_msg.contains("3 entities"),
+            "M1: status must note selected entity and total count, got: {}",
+            app_m1.status_msg
+        );
+
+        // M4: User 1H-15N HSQC peaks survive loading NMR-STAR instead of being replaced by simulated peaks.
+        let mut app_m4 = super::NmrWorkbenchApp::default();
+        let pk_tsv = "experiment\tH\tN\tC\tsign\n\
+HSQC\t8.1200\t120.400\t.\t1\n\
+HSQC\t7.8400\t116.200\t.\t1\n";
+        app_m4.load_text_in_memory(pk_tsv, "user_hsqc.tsv");
+        assert_eq!(app_m4.peaks_origin, super::DataOrigin::User);
+        assert_eq!(app_m4.peaks.len(), 2);
+        let star_txt = "\
+data_ubq\n\
+loop_\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 MET N N 120.0\n\
+1 MET H H 8.20\n\
+2 ALA N N 123.5\n\
+2 ALA H H 8.40\n";
+        app_m4.load_text_in_memory(star_txt, "ubq.str");
+        assert_eq!(
+            app_m4.peaks_origin,
+            super::DataOrigin::User,
+            "M4: user peaks origin must stay User after loading STAR"
+        );
+        assert_eq!(
+            app_m4.peaks.len(),
+            2,
+            "M4: both user HSQC peaks must survive loading STAR"
+        );
+        assert!(
+            app_m4
+                .peaks
+                .iter()
+                .any(|p| (p.h - 8.12).abs() < 0.01 && (p.n - 120.4).abs() < 0.1),
+            "M4: user peak (8.12, 120.4) missing"
+        );
+        assert!(
+            app_m4
+                .peaks
+                .iter()
+                .any(|p| (p.h - 7.84).abs() < 0.01 && (p.n - 116.2).abs() < 0.1),
+            "M4: user peak (7.84, 116.2) missing"
         );
     }
 }
