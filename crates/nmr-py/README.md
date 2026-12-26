@@ -82,6 +82,23 @@ causal group delay is removed before FFT — otherwise a raw Bruker FID shows se
 first-order phase roll. For **non-uniformly sampled (NUS)** 2D/3D arrays, pass
 `nus_schedule=raw["nus_schedule"]`.
 
+For **Varian/Agilent hand-built `axes`**, set `vendor="Varian"` on the call or
+`"vendor": "Varian"` inside each axis dict. Stored phases (`stored_proc` with
+`p0_deg`/`p1_deg`) are vendor-dependent, so omitting both `vendor=` and
+`axes[*]["vendor"]` when stored phases are present raises `ValueError`, and
+contradicting `vendor=` vs `axes[*]["vendor"]` also raises `ValueError`:
+
+```python
+spec2d = ferric_nmr.process_fid_2d(
+    hypercomplex_2d,
+    vendor="Varian",
+    axes=[
+        {"label": "1H", "vendor": "Varian", "sw_hz": 8000.0, "obs_mhz": 600.0, "carrier_ppm": 4.7},
+        {"label": "15N", "vendor": "Varian", "sw_hz": 2000.0, "obs_mhz": 60.8, "carrier_ppm": 118.0, "quadrature": "states"},
+    ],
+)
+```
+
 ```python
 import nmrglue as ng
 import numpy as np

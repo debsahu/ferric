@@ -715,6 +715,9 @@ pub(crate) fn execute_assignment_workflow_with_cli_options(
         merge_nh2: cli_opts.root_mode == RootSelectionMode::Hnco,
     };
     let prep = preprocess_peaks_with_options(raw_peaks, &tol, build_opts)?;
+    for w in &prep.warnings {
+        eprintln!("Warning: [roots] {w}");
+    }
     if let Some(ref h_pol) = prep.polarity.hncacb {
         if let Some(ref w) = h_pol.warning {
             eprintln!("Warning: [polarity] {w}");
@@ -4597,6 +4600,9 @@ fn cmd_assign(args: &[String]) -> Result<(), String> {
                         merge_nh2: root_mode == RootSelectionMode::Hnco,
                     },
                 )?;
+                for w in &prep.warnings {
+                    eprintln!("Warning: [roots] {w}");
+                }
                 let (mut wf_af, meta_af) = af_assign_cmd::execute_af_assisted_assignment_workflow(
                     &af_opts,
                     active_solver,

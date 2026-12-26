@@ -1786,3 +1786,84 @@ fn test_t22_11_r2_b1_symlink_data_s1_limits_s2_oldest_first_and_m1_linear_prune(
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn test_dag_cache_bypass_warnings_and_unreadable_dir() {
+    let base =
+        std::env::temp_dir().join(format!("ferric_dag_bypass_warnings_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ds_dir = base.join("ds");
+    std::fs::create_dir_all(&ds_dir).expect("mkdir ds");
+
+    let mut dag = preset_backbone_assignment_dag();
+    dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("ds"));
+    let manifest = compile_dag_manifest(&dag).expect("compile dag");
+    let opts = DagRunOptions {
+        data_root: Some(base.clone()),
+        use_demo_fixture: true,
+        allow_simulation_demo: true,
+        max_runs: Some(1),
+        max_steps_per_system: Some(100),
+        ..DagRunOptions::default()
+    };
+
+    // 1. Depth > MAX_FINGERPRINT_DEPTH sets cacheable=false and emits a warning in trace.warnings.
+    let mut deep = ds_dir.clone();
+    for i in 0..6 {
+        deep = deep.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&deep).expect("mkdir deep");
+    std::fs::write(deep.join("leaf.txt"), "hello").expect("write leaf");
+
+    let mut cache = DagArtifactCache::new();
+    let r_deep = execute_dag_manifest_real(&manifest, &mut cache, &opts).expect("run deep");
+    assert!(
+        cache.is_empty(),
+        "cache must stay empty when max depth is exceeded"
+    );
+    assert!(
+        r_deep
+            .trace
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_depth_exceeded")),
+        "expected max_depth_exceeded warning, got: {:?}",
+        r_deep.trace.warnings
+    );
+
+    // 2. Unreadable directory marks fingerprinting uncacheable and bypasses cache (skip if root).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_dir_all(&ds_dir);
+        let locked = ds_dir.join("locked_sub");
+        std::fs::create_dir_all(&locked).expect("mkdir locked_sub");
+        std::fs::write(locked.join("secret.txt"), "data").expect("write secret");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let is_still_readable = std::fs::read_dir(&locked).is_ok();
+        if !is_still_readable {
+            let mut ucache = DagArtifactCache::new();
+            let r_unreadable =
+                execute_dag_manifest_real(&manifest, &mut ucache, &opts).expect("run unreadable");
+            assert!(
+                ucache.is_empty(),
+                "cache must stay empty when directory is unreadable"
+            );
+            assert!(
+                r_unreadable
+                    .trace
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("dir_unreadable") || w.contains("unreadable_dir_entry")),
+                "expected unreadable dir warning, got: {:?}",
+                r_unreadable.trace.warnings
+            );
+        }
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}

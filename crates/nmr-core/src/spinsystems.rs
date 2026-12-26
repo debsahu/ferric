@@ -970,6 +970,7 @@ pub struct PreprocessedPeaks {
     pub n_nh2_pairs_merged: usize,
     pub kept_hsqc_indices: Vec<usize>,
     pub merged_nh2_coords: Vec<(f64, f64)>,
+    pub warnings: Vec<String>,
 }
 
 /// Apply `RD-1` per-spectrum polarity normalization and `RD-5` root gating / `NH2` pair merging
@@ -983,23 +984,54 @@ pub fn preprocess_peaks_with_options(
     // (`HSQC` + `15N-HSQC` / `TROSY`) nor intra-family duplicates (`15N-HSQC` + `[15N,1H]-HSQC`,
     // `TROSY` + `15N-TROSY`, `HSQC-TROSY` + `TROSY`, `hsqc` + `HSQC`) double the spin systems.
     // Prefer plain `HSQC`, then `15N-HSQC` aliases, then `TROSY`; within the winning family,
-    // pick one exact trimmed raw label (preferring exact `"HSQC"` if present, else lexicographically first).
+    // pick the trimmed raw label with the highest peak count (tie-breaking in favor of exact
+    // `"HSQC"`, then alphabetically first) and record a warning for any dropped root lists.
+    let mut warnings: Vec<String> = Vec::new();
     let best_root_prio = raw_peaks
         .iter()
         .filter_map(|p| root_hsqc_priority(&p.exp))
         .min();
     let chosen_raw_label: Option<&str> = best_root_prio.and_then(|prio| {
-        let mut labels: Vec<&str> = raw_peaks
-            .iter()
-            .filter(|p| root_hsqc_priority(&p.exp) == Some(prio))
-            .map(|p| p.exp.trim())
-            .collect();
-        if labels.contains(&"HSQC") {
-            return Some("HSQC");
+        let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+        for p in raw_peaks {
+            if root_hsqc_priority(&p.exp) == Some(prio) {
+                *counts.entry(p.exp.trim()).or_insert(0) += 1;
+            }
         }
-        labels.sort_unstable();
-        labels.first().copied()
+        counts
+            .into_iter()
+            .min_by(|(la, ca), (lb, cb)| {
+                cb.cmp(ca)
+                    .then_with(|| usize::from(*la != "HSQC").cmp(&usize::from(*lb != "HSQC")))
+                    .then_with(|| la.cmp(lb))
+            })
+            .map(|(label, _)| label)
     });
+    if let Some(chosen_label) = chosen_raw_label {
+        let mut kept_count = 0usize;
+        let mut dropped_counts: std::collections::BTreeMap<&str, usize> =
+            std::collections::BTreeMap::new();
+        for p in raw_peaks {
+            if root_hsqc_priority(&p.exp).is_some() {
+                let lbl = p.exp.trim();
+                if lbl == chosen_label {
+                    kept_count += 1;
+                } else {
+                    *dropped_counts.entry(lbl).or_insert(0) += 1;
+                }
+            }
+        }
+        if !dropped_counts.is_empty() {
+            let dropped_desc: Vec<String> = dropped_counts
+                .iter()
+                .map(|(lbl, cnt)| format!("{lbl} ({cnt} peaks)"))
+                .collect();
+            warnings.push(format!(
+                "Kept root peak list '{chosen_label}' ({kept_count} peaks) and dropped duplicate/secondary root peak list(s): {}",
+                dropped_desc.join(", ")
+            ));
+        }
+    }
     let normalized_raw: Vec<Peak> = match chosen_raw_label {
         Some(chosen_label) => raw_peaks
             .iter()
@@ -1123,6 +1155,7 @@ pub fn preprocess_peaks_with_options(
         n_nh2_pairs_merged,
         kept_hsqc_indices,
         merged_nh2_coords,
+        warnings,
     })
 }
 
@@ -2339,5 +2372,37 @@ mod tests {
             .find(|s| (s.n - 112.31).abs() < 0.05)
             .expect("merged NH2 placeholder");
         assert!(!merged_nh2.has_observed_carbons());
+    }
+
+    #[test]
+    fn test_root_family_prefers_largest_list_and_warns() {
+        let tol = Tolerances::default();
+        let mut peaks: Vec<Peak> = Vec::new();
+        // 3 peaks labeled `15N-TROSY` (lexicographically BEFORE `TROSY`)
+        for i in 0..3 {
+            let mut p = Peak::hsqc(7.5 + 0.05 * i as f64, 115.0 + i as f64);
+            p.exp = "15N-TROSY".to_string();
+            peaks.push(p);
+        }
+        // 20 peaks labeled `TROSY` (full root list, lexicographically AFTER `15N-TROSY`)
+        for i in 0..20 {
+            let mut p = Peak::hsqc(7.8 + 0.05 * i as f64, 118.0 + 0.4 * i as f64);
+            p.exp = "TROSY".to_string();
+            peaks.push(p);
+        }
+
+        let prep =
+            preprocess_peaks_with_options(&peaks, &tol, SpinSystemBuildOptions::default()).unwrap();
+        assert_eq!(prep.n_raw_roots, 20);
+        assert_eq!(prep.peaks.iter().filter(|p| p.exp == "HSQC").count(), 20);
+        assert_eq!(prep.warnings.len(), 1);
+        assert!(
+            prep.warnings[0].contains("TROSY")
+                && prep.warnings[0].contains("20 peaks")
+                && prep.warnings[0].contains("15N-TROSY")
+                && prep.warnings[0].contains("3 peaks"),
+            "unexpected warning: {:?}",
+            prep.warnings
+        );
     }
 }

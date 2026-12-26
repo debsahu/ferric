@@ -1021,6 +1021,7 @@ fn entry_approx_bytes(key: &str, art: &CachedArtifact) -> usize {
 
 /// Content-addressed artifact cache shared across incremental executions.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DagArtifactCache {
     pub entries: BTreeMap<String, CachedArtifact>,
     /// Monotonic insertion sequence per key for oldest-first eviction (`S2`).
@@ -1202,6 +1203,8 @@ pub struct DagExecutionTrace {
     pub steps: Vec<DagStepProvenance>,
     pub executed_count: usize,
     pub cache_hit_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 fn contains_control_chars(s: &str) -> bool {
@@ -2252,6 +2255,7 @@ where
         steps,
         executed_count,
         cache_hit_count,
+        warnings: Vec::new(),
     })
 }
 
@@ -2745,26 +2749,77 @@ pub fn write_safe_output_file(
 /// every file's actual contents (including in-sandbox symlink targets) and `false` when caching
 /// must be bypassed (escaping/dangling/cyclic symlink, unreadable entry, depth >
 /// `MAX_FINGERPRINT_DEPTH`, or file count > `MAX_FINGERPRINT_FILES`; Round 2 `B1` & `S1`).
-fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String) -> bool {
+fn push_unique_warning(warnings: &mut Vec<String>, msg: String) {
+    if !warnings.contains(&msg) {
+        warnings.push(msg);
+    }
+}
+
+fn format_cache_bypass_warning(rel_path: &str, reason: &str) -> String {
+    let detail = match reason {
+        "invalid" => "dataset path is invalid or escapes data_root",
+        "missing_root" => "data_root directory does not exist or cannot be canonicalized",
+        "missing_target" => "dataset path does not exist",
+        "unreadable" => "dataset path cannot be canonicalized or read",
+        "escaped" => "dataset path escapes sandboxed data_root",
+        "file_unreadable" => "dataset file is unreadable",
+        "dir_unreadable" => "dataset directory is unreadable",
+        "unreadable_dir_entry" => "dataset directory contains an unreadable entry",
+        "entry_stat_failed" => "failed to stat a dataset directory entry",
+        "dangling_symlink" => "dataset contains a dangling symlink",
+        "escaping_symlink" => "dataset contains a symlink escaping data_root",
+        "symlink_target_unreadable" => "dataset symlink target is unreadable",
+        "symlink_cycle" => "dataset contains a symlink directory cycle",
+        "dir_canonicalize_failed" => "failed to canonicalize a subdirectory",
+        "dir_cycle" => "dataset contains a directory cycle",
+        "max_depth_exceeded" => "dataset directory nesting exceeds MAX_FINGERPRINT_DEPTH",
+        "max_files_exceeded" => "dataset file count exceeds MAX_FINGERPRINT_FILES",
+        "special_file" => "dataset contains a special (non-regular) file",
+        "special_target" => "dataset path is neither a regular file nor a directory",
+        _ => reason,
+    };
+    format!("DAG cache bypassed for '{rel_path}': {detail} ({reason})")
+}
+
+fn fingerprint_sandboxed_data_path(
+    root: &Path,
+    rel_path: &str,
+    out: &mut String,
+    warnings: &mut Vec<String>,
+) -> bool {
     if validate_safe_relative_path("<fingerprint>", "dataset_path", rel_path).is_err() {
         out.push_str("disk=invalid;uncacheable=1;");
+        push_unique_warning(warnings, format_cache_bypass_warning(rel_path, "invalid"));
         return false;
     }
     let Ok(canon_root) = std::fs::canonicalize(root) else {
         out.push_str("disk=missing_root;uncacheable=1;");
+        push_unique_warning(
+            warnings,
+            format_cache_bypass_warning(rel_path, "missing_root"),
+        );
         return false;
     };
     let joined = canon_root.join(rel_path);
     if !joined.exists() {
         out.push_str("disk=missing_target;uncacheable=1;");
+        push_unique_warning(
+            warnings,
+            format_cache_bypass_warning(rel_path, "missing_target"),
+        );
         return false;
     }
     let Ok(canon_target) = std::fs::canonicalize(&joined) else {
         out.push_str("disk=unreadable;uncacheable=1;");
+        push_unique_warning(
+            warnings,
+            format_cache_bypass_warning(rel_path, "unreadable"),
+        );
         return false;
     };
     if !canon_target.starts_with(&canon_root) {
         out.push_str("disk=escaped;uncacheable=1;");
+        push_unique_warning(warnings, format_cache_bypass_warning(rel_path, "escaped"));
         return false;
     }
     if canon_target.is_file() {
@@ -2781,6 +2836,10 @@ fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String
             }
             Err(_) => {
                 out.push_str("disk_file_unreadable=1;uncacheable=1;");
+                push_unique_warning(
+                    warnings,
+                    format_cache_bypass_warning(rel_path, "file_unreadable"),
+                );
                 false
             }
         }
@@ -2799,7 +2858,20 @@ fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String
                 uncacheable_reason = Some("dir_unreadable");
                 break;
             };
-            let mut batch: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
+            let mut batch: Vec<PathBuf> = Vec::new();
+            for entry in entries {
+                match entry {
+                    Ok(e) => batch.push(e.path()),
+                    Err(_) => {
+                        cacheable = false;
+                        uncacheable_reason = Some("unreadable_dir_entry");
+                        break;
+                    }
+                }
+            }
+            if !cacheable {
+                break;
+            }
             batch.sort();
             for p in batch {
                 let Some(fname) = p.file_name() else {
@@ -2889,9 +2961,11 @@ fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String
         }
 
         if !cacheable {
+            let reason = uncacheable_reason.unwrap_or("unknown");
             out.push_str("uncacheable=");
-            out.push_str(uncacheable_reason.unwrap_or("unknown"));
+            out.push_str(reason);
             out.push(';');
+            push_unique_warning(warnings, format_cache_bypass_warning(rel_path, reason));
             return false;
         }
 
@@ -2911,6 +2985,10 @@ fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String
                 }
                 Err(_) => {
                     out.push_str("uncacheable=file_unreadable];");
+                    push_unique_warning(
+                        warnings,
+                        format_cache_bypass_warning(rel_path, "file_unreadable"),
+                    );
                     return false;
                 }
             }
@@ -2919,21 +2997,22 @@ fn fingerprint_sandboxed_data_path(root: &Path, rel_path: &str, out: &mut String
         true
     } else {
         out.push_str("disk=special_target;uncacheable=1;");
+        push_unique_warning(
+            warnings,
+            format_cache_bypass_warning(rel_path, "special_target"),
+        );
         false
     }
 }
 
-/// Compute `(input_fingerprint, cacheable)` over all real execution inputs and options.
-///
-/// When `cacheable` is `false` (e.g., dataset directory exceeds [`MAX_FINGERPRINT_FILES`] or
-/// [`MAX_FINGERPRINT_DEPTH`], or contains escaping/dangling/cyclic symlinks or unreadable entries),
-/// callers MUST bypass both cache lookup and cache insertion rather than trusting a partial hash.
-pub fn compute_real_input_fingerprint_checked(
+/// Compute `(input_fingerprint, cacheable, bypass_warnings)` over all real execution inputs and options.
+pub fn compute_real_input_fingerprint_with_warnings(
     manifest: &DagManifest,
     opts: &DagRunOptions,
-) -> (String, bool) {
+) -> (String, bool, Vec<String>) {
     let mut material = String::new();
     let mut cacheable = true;
+    let mut warnings: Vec<String> = Vec::new();
     material.push_str("ferric-dag-input-fp-v2\n");
     material.push_str(if opts.use_demo_fixture {
         "use_demo=1;"
@@ -2976,13 +3055,26 @@ pub fn compute_real_input_fingerprint_checked(
             }
         }
         for ds in ds_paths {
-            if !fingerprint_sandboxed_data_path(root, ds, &mut material) {
+            if !fingerprint_sandboxed_data_path(root, ds, &mut material, &mut warnings) {
                 cacheable = false;
             }
         }
     }
 
-    (sha256_hex(material.as_bytes()), cacheable)
+    (sha256_hex(material.as_bytes()), cacheable, warnings)
+}
+
+/// Compute `(input_fingerprint, cacheable)` over all real execution inputs and options.
+///
+/// When `cacheable` is `false` (e.g., dataset directory exceeds [`MAX_FINGERPRINT_FILES`] or
+/// [`MAX_FINGERPRINT_DEPTH`], or contains escaping/dangling/cyclic symlinks or unreadable entries),
+/// callers MUST bypass both cache lookup and cache insertion rather than trusting a partial hash.
+pub fn compute_real_input_fingerprint_checked(
+    manifest: &DagManifest,
+    opts: &DagRunOptions,
+) -> (String, bool) {
+    let (fp, cacheable, _warnings) = compute_real_input_fingerprint_with_warnings(manifest, opts);
+    (fp, cacheable)
 }
 
 /// Compute a deterministic SHA-256 fingerprint over all real execution inputs and options
@@ -3015,6 +3107,8 @@ struct DagRealRuntime {
     nef_text: Option<String>,
     report_html: Option<String>,
     metrics_json: Option<serde_json::Value>,
+    cache_bypassed: bool,
+    warnings: Vec<String>,
 }
 
 impl DagRealRuntime {
@@ -3042,6 +3136,8 @@ impl DagRealRuntime {
             nef_text: None,
             report_html: None,
             metrics_json: None,
+            cache_bypassed: false,
+            warnings: Vec::new(),
         }
     }
 
@@ -3344,8 +3440,27 @@ impl DagRealRuntime {
 
                     // Also scan known NMR-STAR / NEF / TSV / 2D spectrum files inside the directory.
                     if let Ok(entries) = std::fs::read_dir(&path) {
-                        let mut paths: Vec<PathBuf> = entries.flatten().map(|e| e.path()).collect();
-                        paths.sort();
+                        let mut paths: Vec<PathBuf> = Vec::new();
+                        let mut scan_ok = true;
+                        for entry in entries {
+                            match entry {
+                                Ok(e) => paths.push(e.path()),
+                                Err(_) => {
+                                    scan_ok = false;
+                                    self.cache_bypassed = true;
+                                    push_unique_warning(
+                                        &mut self.warnings,
+                                        format_cache_bypass_warning(rel, "unreadable_dir_entry"),
+                                    );
+                                    break;
+                                }
+                            }
+                        }
+                        if scan_ok {
+                            paths.sort();
+                        } else {
+                            paths.clear();
+                        }
                         for fpath in paths {
                             if !fpath.is_file() {
                                 continue;
@@ -4084,7 +4199,8 @@ pub fn execute_dag_manifest_real(
         .and_then(|v| v.as_str())
         .map(ToOwned::to_owned);
 
-    let (input_fingerprint, cacheable) = compute_real_input_fingerprint_checked(manifest, opts);
+    let (input_fingerprint, mut cacheable, mut warnings) =
+        compute_real_input_fingerprint_with_warnings(manifest, opts);
     let mut rt = DagRealRuntime::new();
     let mut node_output_digests: BTreeMap<String, String> = BTreeMap::new();
     let mut steps = Vec::with_capacity(manifest.nodes.len());
@@ -4159,6 +4275,12 @@ pub fn execute_dag_manifest_real(
             ingest_dataset_path.as_deref(),
             opts,
         )?;
+        if rt.cache_bypassed {
+            cacheable = false;
+        }
+        for w in rt.warnings.drain(..) {
+            push_unique_warning(&mut warnings, w);
+        }
 
         let payload_json =
             serde_json::to_string(&payload).map_err(|e| DagError::ExecutionFailed {
@@ -4203,6 +4325,7 @@ pub fn execute_dag_manifest_real(
         steps,
         executed_count,
         cache_hit_count,
+        warnings,
     };
 
     Ok(DagRunOutput {

@@ -6199,23 +6199,37 @@ fn try_parse_n_aryl_amide(core: &str) -> Result<Option<AnalytMol>, String> {
     } else {
         return Ok(None);
     };
-    let mut mol = AnalytMol::from_smiles("Nc1ccccc1")?;
-    let n_idx = 0usize;
-    let ring_carbons: Vec<usize> = (0..mol.atoms.len())
-        .filter(|&i| mol.atoms[i].element == "C" && mol.aromatic_atoms()[i])
-        .collect();
-    let sub_prefix = aryl_part
-        .strip_suffix("phenyl")
-        .ok_or_else(|| format!("expected phenyl group in '{core}'"))?
-        .trim_end_matches('-');
-    if !sub_prefix.is_empty() {
-        for (loc, sub) in parse_substituent_list(sub_prefix)? {
-            if loc == 0 || loc > ring_carbons.len() {
-                return Err(format!("invalid aryl locant {loc} in '{core}'"));
+    if let Some(sub_prefix) = aryl_part.strip_suffix("phenyl") {
+        let mut mol = AnalytMol::from_smiles("Nc1ccccc1")?;
+        let n_idx = 0usize;
+        let ring_carbons: Vec<usize> = (0..mol.atoms.len())
+            .filter(|&i| mol.atoms[i].element == "C" && mol.aromatic_atoms()[i])
+            .collect();
+        let sub_prefix = sub_prefix.trim_end_matches('-');
+        if !sub_prefix.is_empty() {
+            for (loc, sub) in parse_substituent_list(sub_prefix)? {
+                if loc == 0 || loc > ring_carbons.len() {
+                    return Err(format!("invalid aryl locant {loc} in '{core}'"));
+                }
+                attach_substituent(&mut mol, ring_carbons[loc - 1], &sub)?;
             }
-            attach_substituent(&mut mol, ring_carbons[loc - 1], &sub)?;
         }
+        let co = mol.add_atom(AnalytAtom::new("C"));
+        let o = mol.add_atom(AnalytAtom::new("O"));
+        dec_implicit_h(&mut mol, n_idx, 1);
+        mol.add_bond(AnalytBond::single(n_idx, co));
+        mol.add_bond(AnalytBond::double(co, o));
+        let mut prev = co;
+        for _ in 0..acyl_len {
+            let c = mol.add_atom(AnalytAtom::new("C"));
+            mol.add_bond(AnalytBond::single(prev, c));
+            prev = c;
+        }
+        return Ok(Some(mol));
     }
+    let mut mol = AnalytMol::from_smiles("N")?;
+    let n_idx = 0usize;
+    attach_substituent(&mut mol, n_idx, aryl_part)?;
     let co = mol.add_atom(AnalytAtom::new("C"));
     let o = mol.add_atom(AnalytAtom::new("O"));
     dec_implicit_h(&mut mol, n_idx, 1);
@@ -6528,9 +6542,11 @@ fn describe_ring_substituent(
                     })
                 });
                 if no_other_exo {
-                    if let Some(pos) = ord.iter().position(|&a| a == start) {
+                    if let Some(locant) =
+                        canonical_fused_radical_locant(tname, mol, &ord, &comp_set, start, adj)
+                    {
                         let stem = tname.strip_suffix('e').unwrap_or(tname);
-                        return Some(format!("{stem}-{}-yl", pos + 1));
+                        return Some(format!("{stem}-{locant}-yl"));
                     }
                 }
             }
@@ -11419,12 +11435,109 @@ fn fused_templates() -> &'static [(&'static str, &'static str)] {
     ]
 }
 
+fn canonical_fused_radical_locant(
+    tname: &str,
+    mol: &AnalytMol,
+    ord: &[usize],
+    comp_set: &HashSet<usize>,
+    start: usize,
+    adj: &[Vec<(usize, usize)>],
+) -> Option<usize> {
+    let rdeg_comp = |a: usize| {
+        adj[a]
+            .iter()
+            .filter(|&&(x, _)| comp_set.contains(&x))
+            .count()
+    };
+    let is_bh = |a: usize| rdeg_comp(a) >= 3;
+    let bh_nbrs = |a: usize| {
+        adj[a]
+            .iter()
+            .filter(|&&(x, _)| comp_set.contains(&x) && is_bh(x))
+            .count()
+    };
+    match tname {
+        "naphthalene" => {
+            if is_bh(start) {
+                None
+            } else if bh_nbrs(start) >= 1 {
+                Some(1)
+            } else {
+                Some(2)
+            }
+        }
+        "anthracene" => {
+            if is_bh(start) {
+                None
+            } else {
+                match bh_nbrs(start) {
+                    n if n >= 2 => Some(9),
+                    1 => Some(1),
+                    _ => Some(2),
+                }
+            }
+        }
+        "quinoxaline" => {
+            let pos = ord.iter().position(|&a| a == start)?;
+            match pos + 1 {
+                2 | 3 => Some(2),
+                5 | 8 => Some(5),
+                6 | 7 => Some(6),
+                other => Some(other),
+            }
+        }
+        "9H-carbazole" => {
+            if mol.atoms[start].element == "N" {
+                return Some(9);
+            }
+            if is_bh(start) {
+                return None;
+            }
+            let n_atom = *comp_set.iter().find(|&&a| mol.atoms[a].element == "N")?;
+            let mut bh_n_list: Vec<usize> = adj[n_atom]
+                .iter()
+                .map(|&(x, _)| x)
+                .filter(|&x| comp_set.contains(&x) && is_bh(x))
+                .collect();
+            bh_n_list.sort_unstable();
+            for bh_n in bh_n_list {
+                let Some(first) = adj[bh_n]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| comp_set.contains(&x) && x != n_atom && !is_bh(x))
+                else {
+                    continue;
+                };
+                let mut cur = first;
+                let mut prev = bh_n;
+                for loc in 1..=4 {
+                    if cur == start {
+                        return Some(loc);
+                    }
+                    let Some(nxt) = adj[cur]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| comp_set.contains(&x) && x != prev && !is_bh(x))
+                    else {
+                        break;
+                    };
+                    prev = cur;
+                    cur = nxt;
+                }
+            }
+            ord.iter().position(|&a| a == start).map(|p| p + 1)
+        }
+        _ => ord.iter().position(|&a| a == start).map(|p| p + 1),
+    }
+}
+
 fn canonical_template_order(name: &str, mol: &AnalytMol) -> Option<Vec<usize>> {
     let rings = mol.sssr_rings();
     let rset: HashSet<usize> = rings.iter().flat_map(|r| r.iter().copied()).collect();
     let adj = mol.adjacency();
     let rdeg = |a: usize| adj[a].iter().filter(|&&(x, _)| rset.contains(&x)).count();
-    let bhs: Vec<usize> = rset.iter().copied().filter(|&a| rdeg(a) >= 3).collect();
+    let mut bhs: Vec<usize> = rset.iter().copied().filter(|&a| rdeg(a) >= 3).collect();
+    bhs.sort_unstable();
     match name {
         "quinoline" | "isoquinoline" | "quinoxaline" | "quinazoline" | "1H-indole"
         | "1H-indazole" | "1H-benzimidazole" | "1-benzofuran" | "1-benzothiophene"
@@ -11570,16 +11683,131 @@ fn canonical_template_order(name: &str, mol: &AnalytMol) -> Option<Vec<usize>> {
                 None
             }
         }
-        "anthracene" | "9H-carbazole" => {
-            let mut ord: Vec<usize> = Vec::new();
-            for r in &rings {
-                for &a in r {
-                    if !ord.contains(&a) {
-                        ord.push(a);
-                    }
-                }
+        "anthracene" => {
+            if bhs.len() != 4 || rings.len() != 3 {
+                return None;
             }
-            if ord.len() == rset.len() {
+            let bh_set: HashSet<usize> = bhs.iter().copied().collect();
+            let mut meso: Vec<usize> = rset
+                .iter()
+                .copied()
+                .filter(|&a| {
+                    !bh_set.contains(&a)
+                        && adj[a].iter().filter(|&&(x, _)| bh_set.contains(&x)).count() == 2
+                })
+                .collect();
+            meso.sort_unstable();
+            if meso.len() != 2 {
+                return None;
+            }
+            let (m0, m1) = (meso[0], meso[1]);
+            let mut outer: Vec<&Vec<usize>> = rings
+                .iter()
+                .filter(|r| !r.contains(&m0) && !r.contains(&m1))
+                .collect();
+            if outer.len() != 2 {
+                return None;
+            }
+            outer.sort_by_key(|r| r.iter().copied().min().unwrap_or(usize::MAX));
+            let r0s: HashSet<usize> = outer[0].iter().copied().collect();
+            let r1s: HashSet<usize> = outer[1].iter().copied().collect();
+            let walk_outer = |rs: &HashSet<usize>,
+                              start_m: usize,
+                              end_m: usize|
+             -> Option<(Vec<usize>, usize, usize)> {
+                let bh_s = adj[start_m]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| rs.contains(&x) && bh_set.contains(&x))?;
+                let bh_e = adj[end_m]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| rs.contains(&x) && bh_set.contains(&x))?;
+                let mut cur = adj[bh_s]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| rs.contains(&x) && x != bh_e)?;
+                let mut prev = bh_s;
+                let mut path = Vec::with_capacity(4);
+                while cur != bh_e {
+                    path.push(cur);
+                    let nxt = adj[cur]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| rs.contains(&x) && x != prev)?;
+                    prev = cur;
+                    cur = nxt;
+                }
+                if path.len() == 4 {
+                    Some((path, bh_s, bh_e))
+                } else {
+                    None
+                }
+            };
+            // Standard IUPAC P-25.3.3 anthracene numbering: 1..4 (outer 0), 5..8 (outer 1),
+            // 9 (m0), 10 (m1), followed by bridgeheads 4a, 8a, 9a, 10a.
+            let (p0, bh9a, bh10a) = walk_outer(&r0s, m0, m1)?;
+            let (p1, bh4a, bh8a) = walk_outer(&r1s, m1, m0)?;
+            let mut ord = Vec::with_capacity(14);
+            ord.extend_from_slice(&p0);
+            ord.extend_from_slice(&p1);
+            ord.push(m0);
+            ord.push(m1);
+            ord.extend_from_slice(&[bh4a, bh8a, bh9a, bh10a]);
+            if ord.len() == 14 {
+                Some(ord)
+            } else {
+                None
+            }
+        }
+        "9H-carbazole" => {
+            if bhs.len() != 4 || rings.len() != 3 {
+                return None;
+            }
+            let bh_set: HashSet<usize> = bhs.iter().copied().collect();
+            let n_atom = *rset.iter().find(|&&a| mol.atoms[a].element == "N")?;
+            let mut bh_n_list: Vec<usize> = adj[n_atom]
+                .iter()
+                .map(|&(x, _)| x)
+                .filter(|&x| bh_set.contains(&x))
+                .collect();
+            bh_n_list.sort_unstable();
+            if bh_n_list.len() != 2 {
+                return None;
+            }
+            let walk_bz = |bh_n: usize| -> Option<(Vec<usize>, usize)> {
+                let mut cur = adj[bh_n]
+                    .iter()
+                    .map(|&(x, _)| x)
+                    .find(|&x| rset.contains(&x) && x != n_atom && !bh_set.contains(&x))?;
+                let mut prev = bh_n;
+                let mut path = Vec::with_capacity(4);
+                while !bh_set.contains(&cur) {
+                    path.push(cur);
+                    let nxt = adj[cur]
+                        .iter()
+                        .map(|&(x, _)| x)
+                        .find(|&x| rset.contains(&x) && x != prev)?;
+                    prev = cur;
+                    cur = nxt;
+                }
+                if path.len() == 4 {
+                    Some((path, cur))
+                } else {
+                    None
+                }
+            };
+            // Standard IUPAC P-25.3.3 9H-carbazole numbering: 1..4 (from 9a to 4a),
+            // 5..8 (from 4b to 8a), 9 (N), followed by bridgeheads 4a, 4b, 8a, 9a.
+            let (p0, bh4a) = walk_bz(bh_n_list[0])?;
+            let (mut p1, bh4b) = walk_bz(bh_n_list[1])?;
+            p1.reverse();
+            let mut ord = Vec::with_capacity(13);
+            ord.extend_from_slice(&p0);
+            ord.extend_from_slice(&p1);
+            ord.push(n_atom);
+            ord.extend_from_slice(&[bh4a, bh4b, bh_n_list[1], bh_n_list[0]]);
+            if ord.len() == 13 {
                 Some(ord)
             } else {
                 None
@@ -16132,4 +16360,96 @@ fn try_parse_r12_general_classes(
     }
 
     Ok(None)
+}
+
+#[cfg(test)]
+mod v0241_fused_radical_tests {
+    use super::*;
+
+    fn permute_mol(mol: &AnalytMol, perm: &[usize]) -> AnalytMol {
+        let mut inv = vec![0usize; perm.len()];
+        for (new_i, &old_i) in perm.iter().enumerate() {
+            inv[old_i] = new_i;
+        }
+        let mut out = AnalytMol::new();
+        for &old_i in perm {
+            out.add_atom(mol.atoms[old_i].clone());
+        }
+        for b in &mol.bonds {
+            let mut nb = b.clone();
+            nb.a = inv[b.a];
+            nb.b = inv[b.b];
+            out.add_bond(nb);
+        }
+        out
+    }
+
+    fn test_permutations(n: usize) -> Vec<Vec<usize>> {
+        let id: Vec<usize> = (0..n).collect();
+        let rev: Vec<usize> = (0..n).rev().collect();
+        let rot1: Vec<usize> = (0..n).map(|i| (i + 3) % n).collect();
+        let rot2: Vec<usize> = (0..n).map(|i| (i + n / 2) % n).collect();
+        let odd_even: Vec<usize> = (0..n).step_by(2).chain((1..n).step_by(2)).collect();
+        vec![id, rev, rot1, rot2, odd_even]
+    }
+
+    #[test]
+    fn test_symmetric_fused_ring_radical_locants_are_canonical_and_permutation_invariant() {
+        let cases: &[(&str, &str)] = &[
+            ("OC(=O)Cc1cccc2ccccc12", "naphthalen-1-yl"),
+            ("OC(=O)Cc1ccc2ccccc2c1", "naphthalen-2-yl"),
+            ("CC(=O)Nc1cccc2ccccc12", "naphthalen-1-yl"),
+            ("CC(=O)c1ccc2ccccc2c1", "naphthalen-2-yl"),
+            ("OC(=O)Cc1c2ccccc2cc2ccccc12", "anthracen-9-yl"),
+        ];
+        for &(smiles, expected_frag) in cases {
+            let base = AnalytMol::from_smiles(smiles).expect("parse smiles");
+            for (pi, perm) in test_permutations(base.atoms.len()).iter().enumerate() {
+                let pm = permute_mol(&base, perm);
+                let name = mol_to_iupac_name(&pm)
+                    .unwrap_or_else(|e| panic!("smiles={smiles} perm={pi} failed: {e}"));
+                assert!(
+                    name.contains(expected_frag),
+                    "smiles={smiles} perm={pi}: expected {expected_frag:?} in {name:?}"
+                );
+                for forbidden in [
+                    "naphthalen-3-yl",
+                    "naphthalen-4-yl",
+                    "naphthalen-5-yl",
+                    "naphthalen-6-yl",
+                    "naphthalen-7-yl",
+                    "naphthalen-8-yl",
+                ] {
+                    assert!(
+                        !name.contains(forbidden),
+                        "smiles={smiles} perm={pi}: got non-canonical {forbidden:?} in {name:?}"
+                    );
+                }
+                verify_iupac_round_trip(&pm, &name)
+                    .unwrap_or_else(|e| panic!("round-trip failed for {name:?}: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_quinoxaline_and_carbazole_radical_locants_canonical() {
+        let cases: &[(&str, &str)] = &[
+            ("OC(=O)Cc1cnc2ccccc2n1", "quinoxalin-2-yl"),
+            ("OC(=O)Cn1c2ccccc2c2ccccc12", "9H-carbazol-9-yl"),
+        ];
+        for &(smiles, expected_frag) in cases {
+            let base = AnalytMol::from_smiles(smiles).expect("parse smiles");
+            for (pi, perm) in test_permutations(base.atoms.len()).iter().enumerate() {
+                let pm = permute_mol(&base, perm);
+                let name = mol_to_iupac_name(&pm)
+                    .unwrap_or_else(|e| panic!("smiles={smiles} perm={pi} failed: {e}"));
+                assert!(
+                    name.contains(expected_frag),
+                    "smiles={smiles} perm={pi}: expected {expected_frag:?} in {name:?}"
+                );
+                verify_iupac_round_trip(&pm, &name)
+                    .unwrap_or_else(|e| panic!("round-trip failed for {name:?}: {e}"));
+            }
+        }
+    }
 }

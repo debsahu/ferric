@@ -92,6 +92,19 @@ for sig in pred["h1"]:
 
 > [!TIP]
 > Pass real arrays produced by `nmrglue` directly into `pick_peaks_2d`, `fit_dosy_1d`, or `fit_1d_multiplets` without intermediate text files. `float64`, `float32`, and integer NumPy arrays are accepted; complex arrays are rejected explicitly for peak/1D fitting (pass `.real` after phasing) and accepted by `process_fid_1d`/`2d`/`3d`. When passing raw **Bruker 1D FIDs** from `nmrglue.bruker.read` into `process_fid_1d`, always forward `group_delay` (or load via `ferric_nmr.read_fid` and pass `axes=raw["axes"]`) so the digital-filter delay is removed before FFT. For **NUS 2D/3D** NumPy arrays, pass `nus_schedule=raw["nus_schedule"]`.
+>
+> For **Varian/Agilent** hand-built `axes` dicts passed to `process_fid_1d`/`2d`/`3d`, specify `vendor="Varian"` as a keyword argument and/or `"vendor": "Varian"` inside each axis dict. Stored phases (`stored_proc` with `p0_deg` or `p1_deg`) are vendor-dependent: omitting vendor when stored phases are set raises `ValueError`, and contradicting `vendor=` vs `axes[*]["vendor"]` also raises `ValueError`.
+
+```python
+spec2d = ferric_nmr.process_fid_2d(
+    hypercomplex_2d,
+    vendor="Varian",
+    axes=[
+        {"label": "1H", "vendor": "Varian", "sw_hz": 8000.0, "obs_mhz": 600.0, "carrier_ppm": 4.7},
+        {"label": "15N", "vendor": "Varian", "sw_hz": 2000.0, "obs_mhz": 60.8, "carrier_ppm": 118.0, "quadrature": "states"},
+    ],
+)
+```
 
 ---
 

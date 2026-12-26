@@ -809,3 +809,116 @@ fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
         "S2: dropping oversized entry must preserve all 4 small entries"
     );
 }
+
+#[test]
+fn test_dag_clean_refuses_unknown_top_level_keys() {
+    let tmp = ScopedTempDir::new("dag_clean_unknown_keys");
+    let custom_json = tmp.path.join("lab_notes.json");
+    let body = r#"{"entries":{},"my_lab_notes":"keep"}"#;
+    fs::write(&custom_json, body).expect("write custom json");
+
+    let output = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &custom_json.to_string_lossy(),
+            "--all",
+        ])
+        .output()
+        .expect("run ferric dag clean --all");
+    assert!(
+        !output.status.success(),
+        "clean --all must refuse JSON with unknown top-level keys"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("my_lab_notes"),
+        "expected unknown key name in stderr, got: {stderr}"
+    );
+    assert!(
+        custom_json.is_file(),
+        "clean --all must NOT delete file with unknown top-level keys"
+    );
+    assert_eq!(
+        fs::read_to_string(&custom_json).expect("read intact file"),
+        body
+    );
+}
+
+#[test]
+fn test_dag_run_warns_on_stderr_when_cache_bypassed() {
+    let tmp = ScopedTempDir::new("dag_run_cache_bypass_warn");
+    let data_root = tmp.path.join("data");
+    let ds_dir = data_root.join("ds");
+    fs::create_dir_all(&ds_dir).expect("mkdir ds");
+    // Create a dangling symlink inside ds/ to trigger deterministic cache bypass.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            tmp.path.join("nonexistent_target"),
+            ds_dir.join("dangling.txt"),
+        )
+        .expect("create dangling symlink");
+    }
+    #[cfg(not(unix))]
+    {
+        // Trigger depth > MAX_FINGERPRINT_DEPTH fallback on non-Unix platforms.
+        let mut deep = ds_dir.clone();
+        for i in 0..6 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).expect("mkdir deep");
+        fs::write(deep.join("leaf.txt"), "x").expect("write leaf");
+    }
+
+    let mut dag = nmr_core::workflow_dag::preset_backbone_assignment_dag();
+    dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("ds"));
+    let dag_path = tmp.path.join("dag.json");
+    let trace_path = tmp.path.join("trace.json");
+    fs::write(
+        &dag_path,
+        nmr_core::workflow_dag::dag_to_json(&dag).expect("serialize dag"),
+    )
+    .expect("write dag");
+
+    let run = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "run",
+            "--in",
+            &dag_path.to_string_lossy(),
+            "--data-dir",
+            &data_root.to_string_lossy(),
+            "--demo",
+            "--runs",
+            "1",
+            "--steps",
+            "100",
+            "--json-out",
+            &trace_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("run ferric dag run with cache bypass");
+    assert!(
+        run.status.success(),
+        "dag run should still succeed when cache is bypassed: stderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("Warning: DAG cache bypassed"),
+        "expected cache-bypass warning on stderr, got: {stderr}"
+    );
+    let trace: Value = serde_json::from_str(&fs::read_to_string(&trace_path).expect("read trace"))
+        .expect("parse trace");
+    let warnings = trace["warnings"]
+        .as_array()
+        .expect("trace JSON must include warnings array");
+    assert!(
+        !warnings.is_empty(),
+        "trace JSON warnings must be non-empty when cache is bypassed"
+    );
+}

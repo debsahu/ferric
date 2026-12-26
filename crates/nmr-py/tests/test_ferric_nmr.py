@@ -1036,6 +1036,54 @@ def test_r7_varian_vendor_si_caps_infer_and_cas(tmp_path: Path):
     with pytest.raises(ValueError):
         ferric_nmr.process_fid_2d(vraw["data"], axes=bad_axes)
 
+    # M2 (v0.24.1): contradicting vendor= kwarg vs axes[idx]['vendor'] raises ValueError
+    with pytest.raises(ValueError, match="contradicts"):
+        ferric_nmr.process_fid_2d(vraw["data"], axes=vraw["axes"], vendor="Bruker")
+    arr1_m = np.ones(64, dtype=np.complex128)
+    with pytest.raises(ValueError, match="contradicts"):
+        ferric_nmr.process_fid_1d(
+            arr1_m,
+            axes=[
+                {
+                    "vendor": "Varian",
+                    "sw_hz": 5000.0,
+                    "obs_mhz": 500.0,
+                    "carrier_ppm": 5.0,
+                }
+            ],
+            vendor="Bruker",
+        )
+
+    # M1 (v0.24.1): omitted vendor with stored_proc phases (p0_deg/p1_deg) raises ValueError
+    axes_no_vendor_p0 = [
+        {k: v for k, v in vraw["axes"][0].items() if k != "vendor"},
+        {k: v for k, v in vraw["axes"][1].items() if k != "vendor"},
+    ]
+    axes_no_vendor_p0[0]["stored_proc"] = {
+        **axes_no_vendor_p0[0]["stored_proc"],
+        "p0_deg": 15.0,
+    }
+    with pytest.raises(ValueError, match="vendor-dependent"):
+        ferric_nmr.process_fid_2d(vraw["data"], axes=axes_no_vendor_p0)
+    # Explicit vendor= or axes[*]['vendor'] succeeds
+    ok_v = ferric_nmr.process_fid_2d(vraw["data"], axes=axes_no_vendor_p0, vendor="Varian")
+    assert ok_v["metadata"]["vendor"] == "Varian"
+    ok_b = ferric_nmr.process_fid_2d(vraw["data"], axes=axes_no_vendor_p0, vendor="Bruker")
+    assert ok_b["metadata"]["vendor"] == "Bruker"
+    # 1D omitted vendor with p1_deg also fails closed
+    with pytest.raises(ValueError, match="vendor-dependent"):
+        ferric_nmr.process_fid_1d(
+            arr1_m,
+            axes=[
+                {
+                    "sw_hz": 5000.0,
+                    "obs_mhz": 500.0,
+                    "carrier_ppm": 5.0,
+                    "stored_proc": {"p1_deg": 5.0, "reverse": False},
+                }
+            ],
+        )
+
     # M2: process_fid_1d rejects sw_hz/obs_mhz/carrier_ppm together with axes
     arr1 = np.ones(64, dtype=np.complex128)
     ax1 = [{"sw_hz": 5000.0, "obs_mhz": 500.0, "carrier_ppm": 5.0}]

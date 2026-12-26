@@ -2981,15 +2981,31 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
             let c_n = col_idx(ltags, "n_ppm")
                 .ok_or_else(|| "missing _nmrassign_spin_system.n_ppm".to_string())?;
             for r in rows {
+                if spin_system_coords.len() >= crate::session::MAX_SESSION_SPIN_SYSTEM_COORDS {
+                    return Err(format!(
+                        "_nmrassign_spin_system row count exceeds maximum ({})",
+                        crate::session::MAX_SESSION_SPIN_SYSTEM_COORDS
+                    ));
+                }
                 let spin_system_id = r[c_ss]
                     .parse::<usize>()
                     .map_err(|e| format!("invalid _nmrassign_spin_system.spin_system_id: {e}"))?;
                 let h_ppm = r[c_h]
                     .parse::<f64>()
                     .map_err(|e| format!("invalid _nmrassign_spin_system.h_ppm: {e}"))?;
+                if !h_ppm.is_finite() {
+                    return Err(format!(
+                        "invalid non-finite _nmrassign_spin_system.h_ppm: {h_ppm}"
+                    ));
+                }
                 let n_ppm = r[c_n]
                     .parse::<f64>()
                     .map_err(|e| format!("invalid _nmrassign_spin_system.n_ppm: {e}"))?;
+                if !n_ppm.is_finite() {
+                    return Err(format!(
+                        "invalid non-finite _nmrassign_spin_system.n_ppm: {n_ppm}"
+                    ));
+                }
                 spin_system_coords.push(NefWorkbenchSpinSystemRow {
                     spin_system_id,
                     h_ppm,
@@ -3008,6 +3024,12 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
                 .or_else(|| col_idx(ltags, "val"))
                 .ok_or_else(|| "missing _nmrassign_reference_shift.value".to_string())?;
             for r in rows {
+                if reference_shifts.len() >= crate::session::MAX_SESSION_REFERENCE_SHIFTS {
+                    return Err(format!(
+                        "_nmrassign_reference_shift row count exceeds maximum ({})",
+                        crate::session::MAX_SESSION_REFERENCE_SHIFTS
+                    ));
+                }
                 let residue_seq_idx = r[c_res].parse::<usize>().map_err(|e| {
                     format!("invalid _nmrassign_reference_shift.residue_seq_idx: {e}")
                 })?;
@@ -3015,6 +3037,11 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
                 let value = r[c_val]
                     .parse::<f64>()
                     .map_err(|e| format!("invalid _nmrassign_reference_shift.value: {e}"))?;
+                if !value.is_finite() {
+                    return Err(format!(
+                        "invalid non-finite _nmrassign_reference_shift.value: {value}"
+                    ));
+                }
                 reference_shifts.push(NefWorkbenchReferenceShiftRow {
                     residue_seq_idx,
                     atom_name,
@@ -4440,5 +4467,72 @@ save_
             .ferric_provisional_status
             .as_deref()
             .is_some_and(|s| s.contains("PROVISIONAL (QC=ABSTAIN)")));
+    }
+
+    #[test]
+    fn test_nef_rejects_non_finite_and_oversized_spin_system_and_reference_shift_tables() {
+        let make_nef = |loop_block: &str| -> String {
+            format!(
+                "data_test\n\
+save_nmrassign_workbench_state\n\
+   _nmrassign_workbench_state.sf_category nmrassign_workbench_state\n\
+   _nmrassign_workbench_state.sf_framecode nmrassign_workbench_state\n\
+   _nmrassign_workbench_state.schema_version 1\n\
+{loop_block}\n\
+save_\n"
+            )
+        };
+
+        for bad in ["NaN", "inf", "-inf"] {
+            let ss_nef = make_nef(&format!(
+                "   loop_\n      _nmrassign_spin_system.spin_system_id\n      _nmrassign_spin_system.h_ppm\n      _nmrassign_spin_system.n_ppm\n      1 {bad} 120.0\n   stop_"
+            ));
+            assert!(
+                read_nef_str(&ss_nef).is_err(),
+                "spin_system h_ppm={bad} must be rejected"
+            );
+
+            let ss_nef_n = make_nef(&format!(
+                "   loop_\n      _nmrassign_spin_system.spin_system_id\n      _nmrassign_spin_system.h_ppm\n      _nmrassign_spin_system.n_ppm\n      1 8.2 {bad}\n   stop_"
+            ));
+            assert!(
+                read_nef_str(&ss_nef_n).is_err(),
+                "spin_system n_ppm={bad} must be rejected"
+            );
+
+            let ref_nef = make_nef(&format!(
+                "   loop_\n      _nmrassign_reference_shift.residue_seq_idx\n      _nmrassign_reference_shift.atom_name\n      _nmrassign_reference_shift.value\n      0 CA {bad}\n   stop_"
+            ));
+            assert!(
+                read_nef_str(&ref_nef).is_err(),
+                "reference_shift value={bad} must be rejected"
+            );
+        }
+
+        let mut ss_rows = String::from(
+            "   loop_\n      _nmrassign_spin_system.spin_system_id\n      _nmrassign_spin_system.h_ppm\n      _nmrassign_spin_system.n_ppm\n",
+        );
+        for i in 0..=crate::session::MAX_SESSION_SPIN_SYSTEM_COORDS {
+            ss_rows.push_str(&format!("      {i} 8.0 120.0\n"));
+        }
+        ss_rows.push_str("   stop_");
+        let err = read_nef_str(&make_nef(&ss_rows)).unwrap_err();
+        assert!(
+            err.contains("_nmrassign_spin_system row count exceeds maximum"),
+            "unexpected err: {err}"
+        );
+
+        let mut ref_rows = String::from(
+            "   loop_\n      _nmrassign_reference_shift.residue_seq_idx\n      _nmrassign_reference_shift.atom_name\n      _nmrassign_reference_shift.value\n",
+        );
+        for i in 0..=crate::session::MAX_SESSION_REFERENCE_SHIFTS {
+            ref_rows.push_str(&format!("      {i} CA 55.0\n"));
+        }
+        ref_rows.push_str("   stop_");
+        let err_ref = read_nef_str(&make_nef(&ref_rows)).unwrap_err();
+        assert!(
+            err_ref.contains("_nmrassign_reference_shift row count exceeds maximum"),
+            "unexpected err: {err_ref}"
+        );
     }
 }
