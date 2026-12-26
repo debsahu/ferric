@@ -9157,11 +9157,12 @@ impl Stack1dState {
 
         let active_id = self.active_trace_id().map(str::to_string);
         let trace_changed = self.fitted_signals_trace_id != active_id;
-        let preserve_foreign_refined = !allow_replace_foreign_refined
-            && self.active_trace_does_not_own_signals()
-            && self.fitted_signals.iter().any(|s| s.qm_refined);
+        // S2: A passive sync must NEVER replace QM-refined fits — not even on the owner's own
+        // page. Keep refined fits intact until the user explicitly clicks `2. Predict`.
+        let preserve_refined =
+            !allow_replace_foreign_refined && self.fitted_signals.iter().any(|s| s.qm_refined);
         let need_signal_rebuild = !protect_1h_on_non_1h
-            && !preserve_foreign_refined
+            && !preserve_refined
             && (self.fitted_signals.is_empty()
                 || self.last_synced_octet_revision != octet.prediction_revision
                 || trace_changed);
@@ -9413,7 +9414,7 @@ impl Stack1dState {
             self.rebuild_global_fitted_and_residual_traces();
             self.rebuild_residual_windows();
             self.last_synced_octet_revision = octet.prediction_revision;
-        } else if !preserve_foreign_refined
+        } else if !preserve_refined
             && !self.active_trace_is_non_1h()
             && !self.fitted_signals.is_empty()
             && (self.fitted_trace_ppm.is_empty()
@@ -14247,6 +14248,7 @@ fn draw_small_molecule_zone2_inspector(
                                 || octet.prediction_revision != prev_rev
                             {
                                 state.last_synced_octet_revision = 0;
+                                refresh_predicted_overlay_if_enabled(state, octet);
                             }
                         }
                     }
@@ -14257,6 +14259,7 @@ fn draw_small_molecule_zone2_inspector(
                         {
                             if octet.sprout_functional_group(grp) {
                                 state.last_synced_octet_revision = 0;
+                                refresh_predicted_overlay_if_enabled(state, octet);
                             } else if !octet.status_msg.is_empty() {
                                 state.status_message = octet.status_msg.clone();
                                 state.export_toast =
@@ -14874,6 +14877,27 @@ fn draw_small_molecule_zone2_inspector(
                 });
             }
         });
+}
+
+fn refresh_predicted_overlay_if_enabled(state: &mut Stack1dState, octet: &mut ChemDrawPanel) {
+    // M1: never turn Predicted overlay back on when the user switched it off.
+    if !state.show_predicted_overlay {
+        return;
+    }
+    let is_c13 = state.active_trace_is_13c();
+    let proton_mhz = match (is_c13, state.active_measured_obs_mhz()) {
+        (true, Some(c_mhz)) if c_mhz > 0.0 => c_mhz / nmr_core::chem_assign::C13_TO_H1_LARMOR_RATIO,
+        (false, Some(h_mhz)) if h_mhz > 0.0 => h_mhz,
+        _ => octet.spectrometer_mhz.max(60.0),
+    };
+    let solv = octet.prediction_solvent_opt().map(str::to_string);
+    match octet.predict_1d_from_current_scene_with_solvent(is_c13, proton_mhz, solv.as_deref()) {
+        Ok((spec, lbl)) => state.set_predicted_overlay(spec, lbl),
+        Err(_) => {
+            state.predicted_overlay_spectrum = None;
+            state.show_predicted_overlay = false;
+        }
+    }
 }
 
 /// Render the Unified 3-Zone Small-Molecule QM Workbench (`Spec 24 T30.3 + T30.6 + R3`):

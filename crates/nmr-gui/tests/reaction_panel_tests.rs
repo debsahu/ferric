@@ -669,4 +669,13 @@ fn test_compute_nice_ticks_uses_1_2_5_steps() {
         labels.iter().any(|l| l == "10.05" || l == "10.15"),
         "M2: expected 2-decimal tick label for 10.0..10.2, got {labels:?}"
     );
+
+    // M5: consistent notation across an entire axis (no mixing 5.0e-4 with 0.0010).
+    use nmr_gui::reaction_panel::format_axis_ticks_consistent;
+    let small_labels = format_axis_ticks_consistent(&[0.0, 0.0005, 0.0010, 0.0015], 0.0005);
+    assert_eq!(
+        small_labels,
+        vec!["0", "0.0005", "0.0010", "0.0015"],
+        "M5: axis must not mix scientific notation and fixed decimals"
+    );
 }

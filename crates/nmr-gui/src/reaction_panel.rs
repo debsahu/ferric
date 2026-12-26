@@ -295,22 +295,54 @@ fn format_axis_tick(val: f64) -> String {
     }
 }
 
-/// Format an axis tick value using decimal precision derived from the tick step (`M2`).
-pub fn format_axis_tick_for_step(val: f64, step: f64) -> String {
-    let av = val.abs();
-    if av == 0.0 {
-        "0".to_string()
-    } else if !(1e-3..1e5).contains(&av) {
-        format!("{val:.1e}")
+/// Format all ticks on one axis using a single consistent notation (`M5`).
+/// Avoids mixing scientific notation with fixed decimals on the same axis (e.g.
+/// `0, 5.0e-4, 0.0010, 0.0015` -> `0, 0.0005, 0.0010, 0.0015`).
+pub fn format_axis_ticks_consistent(ticks: &[f64], step: f64) -> Vec<String> {
+    let max_abs = ticks
+        .iter()
+        .copied()
+        .filter(|v| v.is_finite())
+        .map(f64::abs)
+        .fold(0.0_f64, f64::max);
+    let use_sci = (step.is_finite() && step > 0.0 && step < 1e-4) || max_abs >= 1e5;
+    if use_sci {
+        ticks
+            .iter()
+            .map(|&val| {
+                if val.abs() <= step * 1e-9 || val == 0.0 {
+                    "0".to_string()
+                } else {
+                    format!("{val:.1e}")
+                }
+            })
+            .collect()
     } else {
         let decimals = tick_decimals_from_step(step);
-        let s = format!("{val:.decimals$}");
-        if s == "-0" || s == "-0.0" {
-            "0".to_string()
-        } else {
-            s
-        }
+        ticks
+            .iter()
+            .map(|&val| {
+                if val.abs() <= step * 1e-9 || val == 0.0 {
+                    "0".to_string()
+                } else {
+                    let s = format!("{val:.decimals$}");
+                    if s == "-0" || s == "-0.0" {
+                        "0".to_string()
+                    } else {
+                        s
+                    }
+                }
+            })
+            .collect()
     }
+}
+
+/// Format an axis tick value using decimal precision derived from the tick step (`M2`).
+pub fn format_axis_tick_for_step(val: f64, step: f64) -> String {
+    format_axis_ticks_consistent(&[val], step)
+        .into_iter()
+        .next()
+        .unwrap_or_else(|| "0".to_string())
 }
 
 fn draw_dashed_hline(
@@ -2520,8 +2552,11 @@ impl ReactionPanelState {
             .find(|&d| d > 0.0)
             .unwrap_or(1.0);
 
+        let y_labels = format_axis_ticks_consistent(&y_ticks, y_step);
+        let x_labels = format_axis_ticks_consistent(&x_ticks, x_step);
+
         // Plot gridlines and "nice" rounded numeric ticks (1, 2, 5 × 10^k)
-        for &y_val in &y_ticks {
+        for (&y_val, y_lbl) in y_ticks.iter().zip(y_labels.iter()) {
             let frac = (y_val / y_max).clamp(0.0, 1.0) as f32;
             let y = plot.bottom() - frac * plot.height();
             painter.line_segment(
@@ -2531,12 +2566,12 @@ impl ReactionPanelState {
             painter.text(
                 egui::pos2(plot.left() - 6.0, y),
                 egui::Align2::RIGHT_CENTER,
-                format_axis_tick_for_step(y_val, y_step),
+                y_lbl,
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
         }
-        for &t_val in &x_ticks {
+        for (&t_val, x_lbl) in x_ticks.iter().zip(x_labels.iter()) {
             let frac = ((t_val - t_disp_min) / (t_disp_max - t_disp_min).max(1e-12)).clamp(0.0, 1.0)
                 as f32;
             let x = plot.left() + frac * plot.width();
@@ -2547,7 +2582,7 @@ impl ReactionPanelState {
             painter.text(
                 egui::pos2(x, plot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,
-                format_axis_tick_for_step(t_val, x_step),
+                x_lbl,
                 egui::FontId::monospace(11.0),
                 tick_color,
             );
@@ -2619,7 +2654,7 @@ impl ReactionPanelState {
         );
 
         // X-axis ticks and label on residual plot (matching "nice" rounded time ticks)
-        for &t_val in &x_ticks {
+        for (&t_val, x_lbl) in x_ticks.iter().zip(x_labels.iter()) {
             let frac = ((t_val - t_disp_min) / (t_disp_max - t_disp_min).max(1e-12)).clamp(0.0, 1.0)
                 as f32;
             let x = rplot.left() + frac * rplot.width();
@@ -2630,7 +2665,7 @@ impl ReactionPanelState {
             rp.text(
                 egui::pos2(x, rplot.bottom() + 2.0),
                 egui::Align2::CENTER_TOP,
-                format_axis_tick_for_step(t_val, x_step),
+                x_lbl,
                 egui::FontId::monospace(11.0),
                 tick_color,
             );

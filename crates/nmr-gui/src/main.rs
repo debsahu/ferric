@@ -9368,7 +9368,7 @@ impl NmrWorkbenchApp {
 
     fn load_text_in_memory(&mut self, text: &str, source_label: &str) {
         let lower_label = source_label.to_ascii_lowercase();
-        let trimmed = text.trim();
+        let trimmed = text.trim_start_matches('\u{FEFF}').trim();
         if trimmed.is_empty() {
             self.status_msg = if lower_label.ends_with(".smi") || lower_label.ends_with(".smiles") {
                 format!("SMILES file '{source_label}' is empty — no molecule loaded")
@@ -9419,11 +9419,19 @@ impl NmrWorkbenchApp {
                 Ok(mut m) => {
                     clean_2d(&mut m);
                     let sc = CoreChemBackendAdapter::mol_with_cip_to_scene(m);
+                    self.octet_app.push_undo();
                     self.octet_app.set_scene(sc);
                     self.octet_app.recompute_live_analytics();
+                    self.sync_octet_undo_seqs();
                     self.refresh_predicted_overlay_after_molecule_change();
+                    let was_in_sm_wb = self.workbench_mode == WorkbenchMode::SmallMolecule
+                        && self.small_molecule_view == SmallMoleculeView::Workbench;
+                    let prev_show_pred = self.stack1d_panel.show_predicted_overlay;
                     self.small_molecule_view = SmallMoleculeView::Workbench;
                     self.set_workbench_mode(WorkbenchMode::SmallMolecule);
+                    if was_in_sm_wb {
+                        self.stack1d_panel.show_predicted_overlay = prev_show_pred;
+                    }
                     let multi_note = if entries.len() > 1 {
                         format!(" (loaded 1 of {} molecules)", entries.len())
                     } else {
@@ -9709,10 +9717,18 @@ impl NmrWorkbenchApp {
             return;
         }
 
-        if lower_label.ends_with(".seq")
-            || lower_label.ends_with(".fasta")
-            || lower_label.ends_with(".fa")
-            || lower_label.ends_with(".faa")
+        let looks_like_star = trimmed.contains("loop_")
+            || trimmed.contains("_Atom_chem_shift")
+            || trimmed.contains("_Chem_shift_value")
+            || trimmed.contains("_Entity_comp_index")
+            || trimmed.starts_with("data_")
+            || trimmed.starts_with("save_");
+
+        if !looks_like_star
+            && (lower_label.ends_with(".seq")
+                || lower_label.ends_with(".fasta")
+                || lower_label.ends_with(".fa")
+                || lower_label.ends_with(".faa"))
         {
             match nmr_core::sequence::parse_sequence_text(
                 trimmed,
@@ -9733,11 +9749,6 @@ impl NmrWorkbenchApp {
             }
             return;
         }
-
-        let looks_like_star = trimmed.contains("loop_")
-            || trimmed.contains("_Atom_chem_shift")
-            || trimmed.contains("_Chem_shift_value")
-            || trimmed.starts_with("data_");
 
         if looks_like_star {
             match read_star_str_all_atoms(trimmed, None) {
@@ -12356,9 +12367,8 @@ impl NmrWorkbenchApp {
     }
 
     fn refresh_predicted_overlay_after_molecule_change(&mut self) {
-        if self.stack1d_panel.predicted_overlay_spectrum.is_none()
-            && !self.stack1d_panel.show_predicted_overlay
-        {
+        // M1: never turn Predicted overlay back on when the user switched it off.
+        if !self.stack1d_panel.show_predicted_overlay {
             return;
         }
         let is_c13 = self.stack1d_panel.active_trace_is_13c();
@@ -13464,94 +13474,121 @@ impl NmrWorkbenchApp {
         } else {
             "Load Pasted Text & Solve"
         };
-        egui::Window::new(title)
+        let mut win = egui::Window::new(title)
             .open(&mut open)
             .default_width(560.0_f32.min(max_modal_w))
             .max_width(max_modal_w)
-            .resizable(true)
-            .show(ctx, |ui| {
-                ui.label(egui::RichText::new(hint).small());
-                ui.horizontal(|ui| {
-                    if !self.text_io_sequence_only_mode
-                        && ui.small_button("Fill Synthetic Ubiquitin .str").clicked()
-                    {
-                        self.paste_text_buf = SYNTHETIC_UBIQUITIN_STR.to_string();
-                    }
-                    if ui.small_button(load_btn_lbl).clicked() {
-                        let buf = self.paste_text_buf.clone();
-                        let src_lbl = if self.text_io_sequence_only_mode {
-                            "pasted.fasta"
+            .resizable(true);
+        if self.text_io_sequence_only_mode {
+            win = win.anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0));
+        }
+        let mut close_after_load = false;
+        win.show(ctx, |ui| {
+            ui.label(egui::RichText::new(hint).small());
+            ui.horizontal(|ui| {
+                if !self.text_io_sequence_only_mode
+                    && ui.small_button("Fill Synthetic Ubiquitin .str").clicked()
+                {
+                    self.paste_text_buf = SYNTHETIC_UBIQUITIN_STR.to_string();
+                }
+                if ui.small_button(load_btn_lbl).clicked() {
+                    let buf = self.paste_text_buf.clone();
+                    let t = buf.trim_start_matches('\u{FEFF}').trim();
+                    let is_star = t.contains("loop_")
+                        || t.contains("_Atom_chem_shift")
+                        || t.contains("_Chem_shift_value")
+                        || t.contains("_Entity_comp_index")
+                        || t.starts_with("data_")
+                        || t.starts_with("save_");
+                    let src_lbl = if self.text_io_sequence_only_mode {
+                        if is_star {
+                            "pasted.str"
                         } else {
-                            "pasted text"
-                        };
-                        self.load_text_in_memory(&buf, src_lbl);
-                    }
-                    if ui.small_button("Clear").clicked() {
-                        self.paste_text_buf.clear();
-                    }
-                });
-                egui::ScrollArea::vertical()
-                    .id_salt("paste_text_scroll")
-                    .max_height(180.0)
-                    .show(ui, |ui| {
-                        ui.add(
-                            egui::TextEdit::multiline(&mut self.paste_text_buf)
-                                .font(egui::TextStyle::Monospace)
-                                .desired_rows(8)
-                                .desired_width(f32::INFINITY),
-                        );
-                    });
-
-                if !self.export_text_buf.is_empty() || self.pred_ref.is_some() {
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            egui::RichText::new("Exported NMR-STAR / TSV / Peaks:")
-                                .small()
-                                .strong(),
-                        );
-                        if !self.export_text_buf.is_empty()
-                            && ui.small_button("Copy All to Clipboard").clicked()
-                        {
-                            ui.ctx().copy_text(self.export_text_buf.clone());
+                            "pasted.fasta"
                         }
-                        if self.pred_ref.is_some() {
-                            if ui.small_button("Export Assigned Peaks (.tsv)").clicked() {
-                                let ctx = ui.ctx().clone();
-                                self.export_assigned_peaks_tsv_action(&ctx);
-                            }
-                            if ui.small_button("Export Assigned Sparky (.list)").clicked() {
-                                let ctx = ui.ctx().clone();
-                                self.export_assigned_sparky_action(&ctx);
-                            }
-                        }
-                        if self.can_export_xeasy()
-                            && ui
-                                .small_button("Export XEASY/CARA (.prot/.peaks)")
-                                .clicked()
-                        {
-                            let ctx = ui.ctx().clone();
-                            self.export_xeasy_action(&ctx);
-                        }
-                    });
-                    if !self.export_text_buf.is_empty() {
-                        egui::ScrollArea::vertical()
-                            .id_salt("export_text_scroll")
-                            .max_height(180.0)
-                            .show(ui, |ui| {
-                                let mut preview = self.export_text_buf.as_str();
-                                ui.add(
-                                    egui::TextEdit::multiline(&mut preview)
-                                        .font(egui::TextStyle::Monospace)
-                                        .desired_rows(8)
-                                        .desired_width(f32::INFINITY),
-                                );
-                            });
+                    } else {
+                        "pasted text"
+                    };
+                    let prev_seq = self.sequence.clone();
+                    let prev_ids = self.seq_ids.clone();
+                    let prev_origin = self.sequence_origin;
+                    self.load_text_in_memory(&buf, src_lbl);
+                    if self.text_io_sequence_only_mode
+                        && (self.sequence != prev_seq
+                            || self.seq_ids != prev_ids
+                            || (self.sequence_origin == DataOrigin::User
+                                && prev_origin != DataOrigin::User))
+                        && !self.sequence.is_empty()
+                    {
+                        close_after_load = true;
                     }
                 }
+                if ui.small_button("Clear").clicked() {
+                    self.paste_text_buf.clear();
+                }
             });
-        self.show_text_io_modal = open;
-        if !open {
+            egui::ScrollArea::vertical()
+                .id_salt("paste_text_scroll")
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut self.paste_text_buf)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+
+            if !self.export_text_buf.is_empty() || self.pred_ref.is_some() {
+                ui.separator();
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new("Exported NMR-STAR / TSV / Peaks:")
+                            .small()
+                            .strong(),
+                    );
+                    if !self.export_text_buf.is_empty()
+                        && ui.small_button("Copy All to Clipboard").clicked()
+                    {
+                        ui.ctx().copy_text(self.export_text_buf.clone());
+                    }
+                    if self.pred_ref.is_some() {
+                        if ui.small_button("Export Assigned Peaks (.tsv)").clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.export_assigned_peaks_tsv_action(&ctx);
+                        }
+                        if ui.small_button("Export Assigned Sparky (.list)").clicked() {
+                            let ctx = ui.ctx().clone();
+                            self.export_assigned_sparky_action(&ctx);
+                        }
+                    }
+                    if self.can_export_xeasy()
+                        && ui
+                            .small_button("Export XEASY/CARA (.prot/.peaks)")
+                            .clicked()
+                    {
+                        let ctx = ui.ctx().clone();
+                        self.export_xeasy_action(&ctx);
+                    }
+                });
+                if !self.export_text_buf.is_empty() {
+                    egui::ScrollArea::vertical()
+                        .id_salt("export_text_scroll")
+                        .max_height(180.0)
+                        .show(ui, |ui| {
+                            let mut preview = self.export_text_buf.as_str();
+                            ui.add(
+                                egui::TextEdit::multiline(&mut preview)
+                                    .font(egui::TextStyle::Monospace)
+                                    .desired_rows(8)
+                                    .desired_width(f32::INFINITY),
+                            );
+                        });
+                }
+            }
+        });
+        self.show_text_io_modal = open && !close_after_load;
+        if !self.show_text_io_modal {
             self.text_io_sequence_only_mode = false;
         }
     }
@@ -24802,6 +24839,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
             let now_s = ui.input(|i| i.time);
             if self.octet_app.tick_debounced_prediction(now_s) {
                 self.stack1d_panel.last_synced_octet_revision = 0;
+                self.refresh_predicted_overlay_after_molecule_change();
                 self.refresh_live_sketch_1d_trace_if_active();
             } else if self.stack1d_panel.traces.is_empty() && !self.octet_app.cached_1h.is_empty() {
                 self.refresh_live_sketch_1d_trace_if_active();
@@ -38450,5 +38488,222 @@ _Atom_chem_shift.Val\n\
             });
         }
         assert!(saw_seq_title, "M3: expected sequence-specific modal title");
+    }
+
+    #[test]
+    fn test_r3_s1_s2_m1_m2_m3_m4_m6() {
+        use eframe::egui;
+
+        // S1: "Load Protein Sequence" accepts NMR-STAR, FASTA, 1-letter, and numbered 3-letter.
+        let star_txt = "\
+data_s1\n\
+loop_\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 MET N N 120.0\n\
+1 MET H H 8.20\n\
+2 ALA N N 123.5\n\
+2 ALA H H 8.40\n\
+3 GLY N N 109.2\n\
+3 GLY H H 8.10\n";
+        for (lbl, body, expected_len) in [
+            ("pasted.fasta", star_txt, 3usize), // pasted as .fasta from sequence modal — must still detect STAR!
+            ("pasted.fasta", ">pep\nATGSK\n", 5),
+            ("pasted.fasta", "ATGSK\n", 5),
+            ("pasted.fasta", "ALA 42\nTHR 43\nGLY 44\n", 3),
+        ] {
+            let mut a = super::NmrWorkbenchApp::default();
+            a.load_text_in_memory(body, lbl);
+            assert_eq!(
+                a.sequence.len(),
+                expected_len,
+                "S1: failed loading {lbl} ({body:?}), status={}",
+                a.status_msg
+            );
+            assert!(
+                !a.status_msg.contains("unexpected character '_'"),
+                "S1: STAR must never hit FASTA parser error: {}",
+                a.status_msg
+            );
+        }
+
+        // M4: clicking "Load Sequence" in the sequence-only modal closes it on success.
+        let ctx = egui::Context::default();
+        let mut app_m4 = super::NmrWorkbenchApp {
+            text_io_sequence_only_mode: true,
+            show_text_io_modal: true,
+            paste_text_buf: ">ok\nMAG\n".to_string(),
+            ..Default::default()
+        };
+        let mut btn_pos = None;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1280.0, 820.0),
+                    )),
+                    ..Default::default()
+                },
+                |_| app_m4.draw_text_io_window(&ctx),
+            );
+            out.textures_delta.clear();
+            btn_pos = out.shapes.iter().find_map(|c| match &c.shape {
+                egui::Shape::Text(t) if t.galley.text() == "Load Sequence" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            });
+        }
+        let bp = btn_pos.expect("Load Sequence button");
+        let mut out_click = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 820.0),
+                )),
+                events: vec![
+                    egui::Event::PointerMoved(bp),
+                    egui::Event::PointerButton {
+                        pos: bp,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerButton {
+                        pos: bp,
+                        button: egui::PointerButton::Primary,
+                        pressed: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                ..Default::default()
+            },
+            |_| app_m4.draw_text_io_window(&ctx),
+        );
+        out_click.textures_delta.clear();
+        assert_eq!(app_m4.sequence.len(), 3);
+        assert!(
+            !app_m4.show_text_io_modal,
+            "M4: sequence-only modal must auto-close after loading a sequence"
+        );
+
+        // S2: refine Sample C -> open Workbench on Ibuprofen -> change molecule to ethanol -> Undo -> return to Sample C -> draw Workbench -> ALL refined fits survive!
+        let make_1h = |label: &str, peaks: &[(f64, f64)]| {
+            let n = 512usize;
+            let axis = nmr_core::spectrum::AxisPpm::from_bounds("1H", n, 10.0, 0.0, 500.0);
+            let mut real = vec![0.0_f64; n];
+            for (i, slot) in real.iter_mut().enumerate().take(n) {
+                let p = axis.index_to_ppm(i as f64);
+                for &(cp, amp) in peaks {
+                    let dx = (p - cp) / 0.05;
+                    *slot += amp / (1.0 + dx * dx);
+                }
+            }
+            nmr_core::nmr1d::Spectrum1D::new(
+                label.to_string(),
+                nmr_core::nmr1d::Experiment1DKind::Proton1D,
+                axis,
+                real,
+                None,
+            )
+        };
+        let mut app = super::NmrWorkbenchApp::default();
+        app.octet_app.recompute_live_analytics();
+        app.stack1d_panel.load_user_spectra(vec![make_1h(
+            "Ibuprofen",
+            &[(7.2, 1.0), (3.7, 0.9), (1.85, 0.7), (0.9, 1.3)],
+        )]);
+        let ibu_idx = app.stack1d_panel.ref_trace_idx;
+        app.stack1d_panel.load_user_spectra(vec![make_1h(
+            "Sample C",
+            &[(8.2, 1.0), (6.5, 0.8), (2.15, 1.2)],
+        )]);
+        let c_idx = app.stack1d_panel.ref_trace_idx;
+        let c_id = app
+            .stack1d_panel
+            .active_trace_id()
+            .expect("Sample C id")
+            .to_string();
+        app.stack1d_panel
+            .sync_from_octet_workbench(&app.octet_app, &[]);
+        assert!(app.stack1d_panel.refine_all_signals_with_qm() > 0);
+        let refined_n = app
+            .stack1d_panel
+            .fitted_signals
+            .iter()
+            .filter(|s| s.qm_refined)
+            .count();
+        assert!(refined_n > 0);
+
+        // Open Workbench on Ibuprofen
+        app.stack1d_panel.activate_trace_page(ibu_idx);
+        app.small_molecule_view = super::SmallMoleculeView::Workbench;
+        app.set_workbench_mode(super::WorkbenchMode::SmallMolecule);
+
+        // M1 + M2 + M3: turn Predicted overlay OFF, load UTF-8 BOM ethanol .smi, assert overlay stays OFF and undo restores molecule!
+        app.stack1d_panel.show_predicted_overlay = false;
+        let atoms_before = app.octet_app.scene.atoms.len();
+        app.load_text_in_memory("\u{FEFF}CCO ethanol\n", "ethanol_bom.smi");
+        assert!(
+            !app.stack1d_panel.show_predicted_overlay,
+            "M1: loading .smi must NOT turn Predicted overlay back ON when user disabled it"
+        );
+        assert_eq!(
+            app.octet_app.scene.atoms.len(),
+            3,
+            "M3: leading UTF-8 BOM in .smi must parse cleanly as ethanol"
+        );
+        app.undo_unified();
+        assert_eq!(
+            app.octet_app.scene.atoms.len(),
+            atoms_before,
+            "M2: undo after .smi load must restore previous molecule"
+        );
+
+        // Return to Sample C and draw 3-zone Workbench — ALL refined fits must survive!
+        app.stack1d_panel.activate_trace_page(c_idx);
+        let mut out_wb = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1440.0, 900.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    nmr_gui::stack1d_panel::render_small_molecule_3zone_workbench(
+                        ui,
+                        &mut app.stack1d_panel,
+                        &mut app.octet_app,
+                    );
+                });
+            },
+        );
+        out_wb.textures_delta.clear();
+        assert_eq!(
+            app.stack1d_panel.fitted_signals_trace_id.as_deref(),
+            Some(c_id.as_str())
+        );
+        assert_eq!(
+            app.stack1d_panel
+                .fitted_signals
+                .iter()
+                .filter(|s| s.qm_refined)
+                .count(),
+            refined_n,
+            "S2: returning to Sample C after molecule edit + Undo + Workbench draw must preserve ALL refined fits"
+        );
+
+        // M6: when Predicted overlay IS enabled, molecule edit (+CF3) refreshes Predicted overlay.
+        app.stack1d_panel.show_predicted_overlay = true;
+        let _ = app.octet_app.sprout_functional_group("CF3");
+        app.refresh_predicted_overlay_after_molecule_change();
+        assert!(app.stack1d_panel.show_predicted_overlay);
+        assert!(app.stack1d_panel.predicted_overlay_spectrum.is_some());
     }
 }
