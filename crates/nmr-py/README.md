@@ -3,8 +3,8 @@
 Pure-Rust (`PyO3` + `maturin`, `abi3-py39`) Python bindings exposing FERRIC's `nmr-core`
 engines with NumPy-friendly interfaces. Licensed under **MIT**.
 
-All heavy compute calls release the Python GIL (`allow_threads`) so multi-threaded Python
-code and Jupyter notebooks remain responsive.
+All heavy compute and I/O calls release the Python GIL (`allow_threads`) so multi-threaded
+Python code and Jupyter notebooks remain responsive.
 
 ## Install / Build
 
@@ -12,23 +12,22 @@ From the repository root with `maturin` installed:
 
 ```bash
 pip install maturin numpy pytest
-maturin develop --release
+maturin build --release --out dist
+pip install dist/*.whl
 ```
 
 Prebuilt wheels (`manylinux_2_28`, macOS `arm64`/`x86_64`, Windows `x86_64`) and source
 distributions (`sdist`) are built and verified by `.github/workflows/python-wheels.yml`.
 
-## Scope Note
+## Features Exposed
 
-Currently exposed: small-molecule ${}^{1}\text{H}/{}^{13}\text{C}$ and heteronucleus
-(${}^{19}\text{F}/{}^{31}\text{P}/{}^{11}\text{B}/{}^{29}\text{Si}$) shift prediction,
-random-coil protein shift prediction, 2D ${}^{15}\text{N}$-HSQC peak picking (classical and
-neural), backbone assignment (`evo-graph` and `standard`), 1D Stejskal–Tanner DOSY fitting,
-1D multiplet $J$-coupling analysis, and NMR-STAR v3 / XEASY / NEF interchange.
-
-Deferred to a follow-up release: 1D/2D/3D raw FID & spectrum processing bindings and the
-`idp-joint` backbone assignment solver (passing `solver="idp-joint"` currently raises
-`ValueError`).
+- **1D/2D/3D FID reading & processing:** `read_fid`, `process_fid_1d`, `process_fid_2d`, `process_fid_3d` (Bruker/Varian directories or raw NumPy complex/real arrays; defaults match `ferric process`).
+- **Processed spectrum I/O:** `read_spectrum_2d`, `read_spectrum_3d` (Bruker `pdata`, NMRPipe `.ft2`/`.ft3`, Sparky `.ucsf`).
+- **Small-molecule & protein shift prediction:** `predict_small_molecule_shifts` (${}^{1}\text{H}/{}^{13}\text{C}$), `predict_heteronucleus_shifts` (${}^{19}\text{F}/{}^{31}\text{P}/{}^{11}\text{B}/{}^{29}\text{Si}$), `predict_protein_coil_shifts` (`POTENCI`-grade pH/T/I model).
+- **2D peak picking:** `pick_peaks_2d` (classical MAD and separable neural picker; accepts `float64`, `float32`, or integer NumPy arrays; rejects complex arrays).
+- **Backbone assignment:** `assign_backbone` with `solver="evo-graph"`, `solver="standard"`, and `solver="idp-joint"` (unified ${}^{1}\text{H}$ + ${}^{13}\text{C}$-detected IDP solver with gapped `seq_ids`, `CON`/`CACO`/`CANCO`/`CBCACON`/`CCCON`/`NCACO`/`HNCACON`/`BT_HNCACONH`/`CAS` support).
+- **1D fitting:** `fit_dosy_1d` (mono/bi/tri-exponential Stejskal–Tanner with bootstrap 95% CIs) and `fit_1d_multiplets` (recursive $J$-tree extraction).
+- **Interchange:** `read_nmrstar` / `write_nmrstar`, `read_xeasy_prot` / `write_xeasy_prot`, `read_xeasy_peaks`, `read_nef`.
 
 ## Quickstart (NumPy & Jupyter)
 
@@ -38,26 +37,41 @@ import ferric_nmr
 
 print("FERRIC version:", ferric_nmr.version())
 
-# 1. Small-molecule 1H and 13C chemical shifts (ensemble / gnn / hose / additivity)
+# 1. Process a 1D FID from a complex NumPy array
+t = np.arange(1024, dtype=np.float64) / 5000.0
+fid = np.exp(1j * 2 * np.pi * 500.0 * t) * np.exp(-t * 15.0)
+spec1d = ferric_nmr.process_fid_1d(
+    fid, sw_hz=5000.0, obs_mhz=500.0, carrier_ppm=5.0, zerofill=2048
+)
+print("1D peak ppm:", spec1d["ppm"][int(np.argmax(spec1d["intensity"]))])
+
+# 2. Read & process a Bruker 2D/3D FID directory (matching `ferric process`)
+# raw = ferric_nmr.read_fid("path/to/hsqc_dir")
+# spec2d = ferric_nmr.process_fid_2d("path/to/hsqc_dir")
+# spec3d = ferric_nmr.process_fid_3d("path/to/hnco_dir", exp_hint="HNCO")
+# loaded = ferric_nmr.read_spectrum_2d("path/to/pdata/1")
+
+# 3. Unified joint HN + 13C IDP backbone assignment (with optional gapped seq_ids)
+res = ferric_nmr.assign_backbone(
+    "MQIFVKTLTG",
+    [
+        {"exp": "HSQC", "h": 8.15, "n": 122.0, "height": 100.0},
+        {"exp": "CON", "c": 173.8, "n": 122.0, "height": 80.0},
+        {"exp": "HNCACB", "h": 8.15, "n": 122.0, "c": 56.2, "sign": 1, "height": 80.0},
+    ],
+    solver="idp-joint",
+    seq_ids=[1, 2, 3, 4, 5, 10, 11, 12, 13, 14],
+    seeds=2,
+)
+print("QC:", res["qc_verdict"], "root used:", res["root_experiment_used"])
+
+# 4. Small-molecule 1H and 13C chemical shifts
 pred = ferric_nmr.predict_small_molecule_shifts("CC(=O)OCC", solvent="CDCl3", mode="ensemble")
 print("1H signals:", len(pred["h1"]), "13C signals:", len(pred["c13"]))
 
-# 2. Heteronucleus shifts (19F, 31P, 11B, 29Si)
+# 5. Heteronucleus shifts (19F, 31P, 11B, 29Si)
 f19 = ferric_nmr.predict_heteronucleus_shifts("FC(F)(F)c1ccccc1", nucleus="19F")
 print("19F shift (ppm):", f19[0]["shift_ppm"], "±", f19[0]["sigma_ppm"])
-
-# 3. Random-coil protein backbone shifts (POTENCI-grade pH/T/I model)
-coil = ferric_nmr.predict_protein_coil_shifts("MQIFVKTLTG", ph=6.5, temp_k=298.15, ionic_strength=0.15)
-print("Gly10 CA (ppm):", coil[-1]["ca"])
-
-# 4. 2D 15N-HSQC peak picking from a NumPy array (float64, float32, or integer)
-axis_h = np.linspace(10.5, 6.5, 128)
-axis_n = np.linspace(132.0, 108.0, 128)
-matrix = np.zeros((128, 128), dtype=np.float32)
-hh, nn = np.meshgrid(axis_h, axis_n)
-matrix += 100.0 * np.exp(-(((hh - 8.2) / 0.04) ** 2 + ((nn - 120.5) / 0.35) ** 2))
-peaks = ferric_nmr.pick_peaks_2d(matrix, axis_h, axis_n, snr=5.0, method="classical")
-print("Picked peaks:", peaks)
 ```
 
 ## Interoperability with `nmrglue`
@@ -79,34 +93,13 @@ peaks = ferric_nmr.pick_peaks_2d(
 )
 ```
 
-## DOSY & 1D Multiplet Fitting
+## HSQC Root Selection Rule
 
-```python
-import numpy as np
-import ferric_nmr
+When multiple HSQC root labels appear in a single `assign_backbone` call (for example
+`HSQC` alongside `15N-HSQC` or `TROSY`), `ferric_nmr` keeps **only one** winning root list
+using the priority order:
 
-b = np.linspace(1.0e8, 2.0e10, 16)
-y = 1.0 * np.exp(-b * 2.5e-10) + 0.5 * np.exp(-b * 9.0e-10)
-dosy = ferric_nmr.fit_dosy_1d(b, y, max_components=3, criterion="bic", bootstrap_samples=40)
-print("Selected K:", dosy["selected_k"])
+`HSQC` > `15N-HSQC` / `N15-HSQC` > `TROSY` / `15N-TROSY` / `N15-TROSY` / `HSQC-TROSY`
 
-# 1D doublet centered at 4.10 ppm with J = 7.0 Hz at 500 MHz
-ppm = np.linspace(4.02, 4.18, 400)
-j_ppm = 7.0 / 500.0
-lw_ppm = 1.2 / 500.0
-spec = (
-    1.0 / (1.0 + ((ppm - (4.10 - 0.5 * j_ppm)) / (0.5 * lw_ppm)) ** 2)
-    + 1.0 / (1.0 + ((ppm - (4.10 + 0.5 * j_ppm)) / (0.5 * lw_ppm)) ** 2)
-)
-mult = ferric_nmr.fit_1d_multiplets(ppm, spec, 4.03, 4.17, spectrometer_mhz=500.0)
-print("Multiplet:", mult["label"], mult["couplings"])
-```
-
-## Interchange Helpers
-
-All file-path parameters accept both `str` and `os.PathLike` (such as `pathlib.Path`):
-
-- `read_nmrstar(path_or_text, entity=None, all_atoms=False)` / `write_nmrstar(path, data, header_comment=None)`
-- `read_xeasy_prot(path_or_text)` / `write_xeasy_prot(path, data)`
-- `read_xeasy_peaks(path_or_text)`
-- `read_nef(path_or_text)`
+(first-seen tie-break within a tier). The winning label is returned under
+`result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).

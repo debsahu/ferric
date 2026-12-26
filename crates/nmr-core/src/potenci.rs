@@ -401,26 +401,43 @@ pub fn predict_potenci_coil_shifts(
     sequence: &str,
     conditions: &PotenciConditions,
 ) -> Result<Vec<PotenciResidueShifts>, String> {
+    predict_potenci_coil_shifts_with_seq_ids(sequence, None, conditions)
+}
+
+/// Variant of [`predict_potenci_coil_shifts`] that breaks `i±1` and `i±2` sequence-neighbor
+/// corrections across gaps when `seq_ids` is non-contiguous (`seq_ids[b] != seq_ids[a] + (b - a)`).
+pub fn predict_potenci_coil_shifts_with_seq_ids(
+    sequence: &str,
+    seq_ids: Option<&[i32]>,
+    conditions: &PotenciConditions,
+) -> Result<Vec<PotenciResidueShifts>, String> {
     validate_conditions(conditions)?;
     let seq = parse_sequence(sequence)?;
     let len = seq.len();
+    let ids_opt = seq_ids.filter(|ids| ids.len() == len);
+    let is_contig = |a: usize, b: usize| -> bool {
+        ids_opt.is_none_or(|ids| {
+            let delta = (b as i64) - (a as i64);
+            i64::from(ids[b]) - i64::from(ids[a]) == delta
+        })
+    };
     let dt = conditions.temperature_k - REF_TEMP_K;
 
     let mut out = Vec::with_capacity(len);
     for (i, &aa) in seq.iter().enumerate() {
         let mut s = baseline_coil_shifts(aa);
 
-        // 1. Sequence-neighbor corrections (`i - 2`, `i - 1`, `i + 1`, `i + 2`).
-        if i >= 2 {
+        // 1. Sequence-neighbor corrections (`i - 2`, `i - 1`, `i + 1`, `i + 2`), broken at gaps.
+        if i >= 2 && is_contig(i - 2, i) {
             s.add_scaled(prev2_neighbor_corr(seq[i - 2]), 1.0);
         }
-        if i >= 1 {
+        if i >= 1 && is_contig(i - 1, i) {
             s.add_scaled(prev1_neighbor_corr(seq[i - 1]), 1.0);
         }
-        if i + 1 < len {
+        if i + 1 < len && is_contig(i, i + 1) {
             s.add_scaled(next1_neighbor_corr(aa, seq[i + 1]), 1.0);
         }
-        if i + 2 < len {
+        if i + 2 < len && is_contig(i, i + 2) {
             s.add_scaled(next2_neighbor_corr(seq[i + 2]), 1.0);
         }
 

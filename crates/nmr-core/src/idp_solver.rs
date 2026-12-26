@@ -232,6 +232,10 @@ pub struct IdpSolverConfig {
     pub cas_match_llr: f64,
     /// Optional reciprocal `HN(CA)CONH` `N-N` adjacency pairs `(N_a, N_b)` in ppm (`RD-13`).
     pub reciprocal_nn_pairs: Vec<(f64, f64)>,
+    /// Optional 1-to-1 residue numbers (`seq_ids.len() == sequence.len()`).
+    /// Non-contiguous steps (`seq_ids[k] != seq_ids[k - 1] + 1`) break sequence-neighbor
+    /// shift corrections, `CON` dipeptide slots, and sequential pair links across gaps.
+    pub seq_ids: Option<Vec<i32>>,
 }
 
 impl Default for IdpSolverConfig {
@@ -265,6 +269,7 @@ impl Default for IdpSolverConfig {
             cas_n_tol_ppm: CAS_MATCH_TOL_N15_PPM,
             cas_match_llr: CAS_LOG_LIKELIHOOD_NATS,
             reciprocal_nn_pairs: Vec::new(),
+            seq_ids: None,
         }
     }
 }
@@ -494,21 +499,37 @@ pub fn expected_aliphatic_sidechain_c(aa: &str) -> &'static [f64] {
     }
 }
 
+#[inline]
+pub(crate) fn is_seq_bonded(seq_ids: Option<&[i32]>, k_prev: usize, k_curr: usize) -> bool {
+    match seq_ids {
+        None => true,
+        Some(ids) => match (ids.get(k_prev), ids.get(k_curr)) {
+            (Some(&a), Some(&b)) => b == a.saturating_add(1),
+            _ => false,
+        },
+    }
+}
+
 /// Predict temperature-, pH-, and sequence-neighbor-corrected `ncIDP` random-coil shifts across
 /// `sequence[0..L]` (including `Pro` `15N` ~ `136.8 ppm` and pre-Proline corrections on `k - 1`).
+/// When `cfg.seq_ids` contains gaps (`seq_ids[k] != seq_ids[k - 1] + 1`), neighbor corrections
+/// and pre-Proline shifts are broken across the gap.
 pub fn predict_ncidp_shifts(
     sequence: &[String],
     cfg: &IdpSolverConfig,
 ) -> Vec<NcIdpResiduePrediction> {
     let seq = normalize_seq_3(sequence);
     let len = seq.len();
+    let seq_ids = cfg.seq_ids.as_deref().filter(|ids| ids.len() == len);
     let mut out = Vec::with_capacity(len);
 
     for k in 0..len {
         let aa = seq[k].as_str();
         let (mut n_ppm, mut c_ppm, mut ca_ppm, mut cb_opt) = ncidp_base_shifts(aa);
+        let has_prev = k > 0 && is_seq_bonded(seq_ids, k - 1, k);
+        let has_next = k + 1 < len && is_seq_bonded(seq_ids, k, k + 1);
 
-        if k > 0 {
+        if has_prev {
             let (dn, dc, dca, dcb) = ncidp_prev_neighbor_delta(&seq[k - 1], aa);
             n_ppm += dn;
             c_ppm += dc;
@@ -522,7 +543,7 @@ pub fn predict_ncidp_shifts(
                 n_ppm += 2.20 * f_nt;
             }
         }
-        if k + 1 < len {
+        if has_next {
             let (dn, dc, dca, dcb) = ncidp_next_neighbor_delta(aa, &seq[k + 1]);
             n_ppm += dn;
             c_ppm += dc;
@@ -2154,6 +2175,7 @@ pub fn idp_unary_matrix(
         return u;
     }
 
+    let seq_ids = cfg.seq_ids.as_deref().filter(|ids| ids.len() == k_len);
     let preds = predict_ncidp_shifts(sequence, cfg);
     let dn = offsets.d_n as f32;
     let dc = offsets.d_c as f32;
@@ -2182,10 +2204,14 @@ pub fn idp_unary_matrix(
             let n_hits = hits.iter().filter(|&&h| h).count();
             let seq_type_count = match cas.mode {
                 CasMode::Cacon => (1..k_len)
-                    .filter(|&k| cas.matches_residue(&sequence[k - 1]))
+                    .filter(|&k| {
+                        is_seq_bonded(seq_ids, k - 1, k) && cas.matches_residue(&sequence[k - 1])
+                    })
                     .count(),
                 CasMode::Canco => (1..k_len)
-                    .filter(|&k| cas.matches_residue(&sequence[k]))
+                    .filter(|&k| {
+                        is_seq_bonded(seq_ids, k - 1, k) && cas.matches_residue(&sequence[k])
+                    })
                     .count(),
             };
             (cas, hits, n_hits, seq_type_count)
@@ -2254,6 +2280,9 @@ pub fn idp_unary_matrix(
         };
 
         for k in 1..k_len {
+            if !is_seq_bonded(seq_ids, k - 1, k) {
+                continue;
+            }
             let cur_p = &preds[k];
             let prv_p = &preds[k - 1];
 
@@ -4435,7 +4464,13 @@ pub fn idp_to_reference(
     } else {
         IdpShiftOffsets::default()
     };
-    let preds = predict_ncidp_shifts(sequence, &IdpSolverConfig::default());
+    let preds = predict_ncidp_shifts(
+        sequence,
+        &IdpSolverConfig {
+            seq_ids: Some(seq_ids.to_vec()),
+            ..IdpSolverConfig::default()
+        },
+    );
 
     let mut at: BTreeMap<usize, usize> = BTreeMap::new();
     for (s, &k_i) in result.position.iter().enumerate() {
@@ -4445,6 +4480,9 @@ pub fn idp_to_reference(
     }
 
     for (&k, &s) in &at {
+        if !is_seq_bonded(Some(seq_ids), k - 1, k) {
+            continue;
+        }
         let sys = &systems[s];
         let c = result.confidence[s];
         conf_map.insert(k, c);
@@ -4454,26 +4492,30 @@ pub fn idp_to_reference(
             .insert((k - 1, "C".to_string()), sys.c_prev - off.d_c);
         conf_map.entry(k - 1).or_insert(c);
 
-        // `CA(k)`: corroborate against `at[k+1].ca_prev` when `k + 1` is assigned
+        // `CA(k)`: corroborate against `at[k+1].ca_prev` when `k + 1` is assigned and bonded
         if !sys.ca_curr.is_empty() {
-            let ca_val = if let Some(&s_nxt) = at.get(&(k + 1)) {
-                let nxt_prev = &systems[s_nxt].ca_prev;
-                if !nxt_prev.is_empty() {
-                    sys.ca_curr
-                        .iter()
-                        .copied()
-                        .min_by(|&a, &b| {
-                            let da = nxt_prev
-                                .iter()
-                                .map(|&p| (a - p).abs())
-                                .fold(f64::INFINITY, f64::min);
-                            let db = nxt_prev
-                                .iter()
-                                .map(|&p| (b - p).abs())
-                                .fold(f64::INFINITY, f64::min);
-                            da.total_cmp(&db)
-                        })
-                        .unwrap_or(sys.ca_curr[0])
+            let ca_val = if is_seq_bonded(Some(seq_ids), k, k + 1) {
+                if let Some(&s_nxt) = at.get(&(k + 1)) {
+                    let nxt_prev = &systems[s_nxt].ca_prev;
+                    if !nxt_prev.is_empty() {
+                        sys.ca_curr
+                            .iter()
+                            .copied()
+                            .min_by(|&a, &b| {
+                                let da = nxt_prev
+                                    .iter()
+                                    .map(|&p| (a - p).abs())
+                                    .fold(f64::INFINITY, f64::min);
+                                let db = nxt_prev
+                                    .iter()
+                                    .map(|&p| (b - p).abs())
+                                    .fold(f64::INFINITY, f64::min);
+                                da.total_cmp(&db)
+                            })
+                            .unwrap_or(sys.ca_curr[0])
+                    } else {
+                        sys.ca_curr[0]
+                    }
                 } else {
                     sys.ca_curr[0]
                 }

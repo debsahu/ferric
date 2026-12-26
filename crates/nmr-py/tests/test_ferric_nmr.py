@@ -358,15 +358,11 @@ def test_validation_and_pathlike_support(tmp_path: Path):
     with pytest.raises(ValueError):
         ferric_nmr.fit_dosy_1d(b, y, max_components=9)
 
-    # S5: NaN peak shift and unknown experiment rejected; S2: idp-joint deferred message
+    # S5: NaN peak shift and unknown experiment rejected
     with pytest.raises(ValueError):
         ferric_nmr.assign_backbone("ALA", [{"exp": "HSQC", "h": float("nan"), "n": 120.0}])
     with pytest.raises(ValueError):
         ferric_nmr.assign_backbone("ALA", [{"exp": "TOTALLYWRONG", "h": 8.2, "n": 120.0}])
-    with pytest.raises(ValueError):
-        ferric_nmr.assign_backbone(
-            "ALA", [{"exp": "HSQC", "h": 8.2, "n": 120.0}], solver="idp-joint"
-        )
 
     # M1: seeds=0 rejected
     with pytest.raises(ValueError):
@@ -430,6 +426,7 @@ def test_validation_and_pathlike_support(tmp_path: Path):
     ]
     res_single = ferric_nmr.assign_backbone("ALAG", hsqc_only, solver="evo-graph", seeds=1)
     res_mixed = ferric_nmr.assign_backbone("ALAG", mixed_roots, solver="evo-graph", seeds=1)
+    assert res_mixed["root_experiment_used"] == "HSQC"
     assert len(res_single["assignments"]) == 3
     assert len(res_mixed["assignments"]) == 3
     assert res_mixed["position"] == res_single["position"]
@@ -437,6 +434,7 @@ def test_validation_and_pathlike_support(tmp_path: Path):
 
     res_std_single = ferric_nmr.assign_backbone("ALAG", hsqc_only, solver="standard", seeds=1)
     res_std_mixed = ferric_nmr.assign_backbone("ALAG", mixed_roots, solver="standard", seeds=1)
+    assert res_std_mixed["root_experiment_used"] == "HSQC"
     assert len(res_std_mixed["assignments"]) == 3
     assert res_std_mixed["position"] == res_std_single["position"]
     assert res_std_mixed["confidence"] == res_std_single["confidence"]
@@ -451,6 +449,7 @@ def test_validation_and_pathlike_support(tmp_path: Path):
         solver="evo-graph",
         seeds=1,
     )
+    assert res_alias["root_experiment_used"] == "15NHSQC"
     assert len(res_alias["assignments"]) == 1
     assert abs(res_alias["assignments"][0]["h"] - 8.25) < 1e-6
 
@@ -506,4 +505,261 @@ def test_gil_released_during_dosy_fit():
     base_ticks, _ = count_ticks(lambda: time.sleep(fit_elapsed))
     assert base_ticks >= 10
     assert fit_ticks >= max(5, int(0.25 * base_ticks))
+
+
+def _write_bruker_1d_fixture(fid_dir: Path, n_cplx: int = 256, sw_hz: float = 5000.0):
+    fid_dir.mkdir(parents=True, exist_ok=True)
+    t = np.arange(n_cplx, dtype=np.float64) / sw_hz
+    sig = np.exp(1j * 2.0 * np.pi * 600.0 * t) * np.exp(-t * 25.0)
+    interleaved = np.empty(n_cplx * 2, dtype="<i4")
+    interleaved[0::2] = np.rint(sig.real * 1_000_000.0).astype("<i4")
+    interleaved[1::2] = np.rint(sig.imag * 1_000_000.0).astype("<i4")
+    (fid_dir / "fid").write_bytes(interleaved.tobytes())
+    (fid_dir / "acqus").write_text(
+        "\n".join([
+            "##TITLE= Synthetic 1D FID",
+            "##$BYTORDA= 0",
+            "##$DTYPA= 0",
+            f"##$TD= {n_cplx * 2}",
+            f"##$SW_h= {sw_hz}",
+            "##$SFO1= 500.0025",
+            "##$BF1= 500.0",
+            "##$O1= 2500.0",
+            "##$GRPDLY= 0.0",
+            "##$AQ_mod= 3",
+            "##$PULPROG= <zg30>",
+            "##END=",
+        ])
+    )
+
+
+def _write_bruker_2d_fixture(fid_dir: Path, n0: int = 128, n1_cplx: int = 16):
+    fid_dir.mkdir(parents=True, exist_ok=True)
+    t0 = np.arange(n0, dtype=np.float64) / 4000.0
+    t1 = np.arange(n1_cplx, dtype=np.float64) / 1500.0
+    rows = []
+    for k1 in range(n1_cplx):
+        c1 = np.cos(2.0 * np.pi * 150.0 * t1[k1]) * np.exp(-t1[k1] * 20.0)
+        s1 = np.sin(2.0 * np.pi * 150.0 * t1[k1]) * np.exp(-t1[k1] * 20.0)
+        base = np.exp(-1j * 2.0 * np.pi * 400.0 * t0) * np.exp(-t0 * 25.0)
+        for ch in (c1 * base, s1 * base):
+            row = np.empty(n0 * 2, dtype="<i4")
+            row[0::2] = np.rint(ch.real * 100_000.0).astype("<i4")
+            row[1::2] = np.rint(ch.imag * 100_000.0).astype("<i4")
+            rows.append(row)
+    (fid_dir / "ser").write_bytes(np.concatenate(rows).tobytes())
+    (fid_dir / "acqus").write_text(
+        "\n".join([
+            "##$BYTORDA= 0",
+            "##$DTYPA= 0",
+            f"##$TD= {n0 * 2}",
+            "##$SW_h= 4000.0",
+            "##$SFO1= 600.00492",
+            "##$BF1= 600.0",
+            "##$O1= 4920.0",
+            "##$GRPDLY= 0.0",
+            "##$AQ_mod= 3",
+            "##$PULPROG= <hsqcfpf3gpphwg>",
+            "##END=",
+        ])
+    )
+    (fid_dir / "acqu2s").write_text(
+        "\n".join([
+            "##$BYTORDA= 0",
+            "##$DTYPA= 0",
+            f"##$TD= {n1_cplx * 2}",
+            "##$SW_h= 1500.0",
+            "##$SFO1= 60.807296",
+            "##$BF1= 60.8",
+            "##$O1= 7296.0",
+            "##$FnMODE= 4",
+            "##END=",
+        ])
+    )
+
+
+def _write_nmrpipe_2d(path: Path, ny: int = 16, nx: int = 32):
+    hdr = np.zeros(512, dtype="<f4")
+    hdr[0] = 0.0  # FDMAGIC
+    hdr[2] = 2.3456789  # FDFLTORDER
+    hdr[9] = 2.0  # FDDIMCOUNT
+    hdr[24] = 2.0  # FDDIMORDER1 (X)
+    hdr[25] = 1.0  # FDDIMORDER2 (Y)
+    hdr[99] = float(nx)  # FDSIZE
+    hdr[219] = float(ny)  # FDSPECNUM
+    hdr[220] = 1.0  # FDQUADFLAG (real)
+    hdr[221] = 0.0  # FDTRANSPOSED
+    hdr[100] = 2400.0  # FDF2SW
+    hdr[119] = 600.0  # FDF2OBS
+    hdr[101] = 3600.0  # FDF2ORIG (6.0 ppm)
+    hdr[229] = 1500.0  # FDF1SW
+    hdr[218] = 60.8  # FDF1OBS
+    hdr[249] = 6566.4  # FDF1ORIG (108.0 ppm)
+    data = np.zeros((ny, nx), dtype="<f4")
+    data[ny // 2, nx // 2] = 42.0
+    path.write_bytes(hdr.tobytes() + data.tobytes())
+
+
+def _write_nmrpipe_3d(path: Path, nz: int = 8, ny: int = 12, nx: int = 16):
+    hdr = np.zeros(512, dtype="<f4")
+    hdr[0] = 0.0
+    hdr[2] = 2.3456789
+    hdr[9] = 3.0  # FDDIMCOUNT
+    hdr[24] = 2.0
+    hdr[25] = 1.0
+    hdr[26] = 3.0
+    hdr[99] = float(nx)
+    hdr[219] = float(ny)
+    hdr[15] = float(nz)  # FDF3SIZE
+    hdr[220] = 1.0
+    hdr[100] = 2400.0
+    hdr[119] = 600.0
+    hdr[101] = 3600.0
+    hdr[229] = 1500.0
+    hdr[218] = 60.8
+    hdr[249] = 6566.4
+    hdr[11] = 1800.0  # FDF3SW
+    hdr[10] = 150.9  # FDF3OBS
+    hdr[12] = 25653.0  # FDF3ORIG
+    data = np.zeros((nz, ny, nx), dtype="<f4")
+    data[2, 3, 4] = 17.5
+    path.write_bytes(hdr.tobytes() + data.tobytes())
+
+
+def test_read_and_process_fid_1d_2d_3d(tmp_path: Path):
+    # 1D Bruker FID directory
+    d1 = tmp_path / "fid1d"
+    _write_bruker_1d_fixture(d1)
+    raw1 = ferric_nmr.read_fid(d1)
+    assert raw1["ndim"] == 1
+    assert raw1["vendor"] == "Bruker"
+    assert raw1["data"].ndim == 1
+    assert raw1["data"].dtype == np.complex128
+    assert raw1["axes"][0]["sw_hz"] == 5000.0
+
+    p1_dir = ferric_nmr.process_fid_1d(d1, zerofill=512, auto_phase=True, baseline=True)
+    assert p1_dir["ppm"].shape == p1_dir["intensity"].shape
+    assert np.all(np.isfinite(p1_dir["intensity"]))
+
+    # 1D raw complex NumPy array
+    t = np.arange(512, dtype=np.float64) / 5000.0
+    arr1 = np.exp(1j * 2.0 * np.pi * 500.0 * t) * np.exp(-t * 20.0)
+    p1_arr = ferric_nmr.process_fid_1d(arr1, sw_hz=5000.0, obs_mhz=500.0, carrier_ppm=5.0, zerofill=1024)
+    assert p1_arr["ppm"].shape == (1024,)
+    assert np.all(np.isfinite(p1_arr["intensity"]))
+
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_1d(arr1, sw_hz=-10.0, obs_mhz=500.0, carrier_ppm=5.0)
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_1d(arr1, sw_hz=5000.0, obs_mhz=0.0, carrier_ppm=5.0)
+
+    # 2D Bruker FID directory
+    d2 = tmp_path / "fid2d"
+    _write_bruker_2d_fixture(d2)
+    raw2 = ferric_nmr.read_fid(d2)
+    assert raw2["ndim"] == 2
+    assert raw2["data"].shape == (32, 128)
+    p2_dir = ferric_nmr.process_fid_2d(d2)
+    assert p2_dir["data"].ndim == 2
+    assert p2_dir["axis_h"].shape[0] == p2_dir["data"].shape[1]
+    assert p2_dir["axis_n"].shape[0] == p2_dir["data"].shape[0]
+    assert np.all(np.isfinite(p2_dir["data"]))
+
+    # 2D raw complex hypercomplex array
+    arr2 = raw2["data"].copy()
+    p2_arr = ferric_nmr.process_fid_2d(
+        arr2,
+        axes=[
+            {"label": "1H", "sw_hz": 4000.0, "obs_mhz": 600.0, "carrier_ppm": 8.2, "quadrature": "dqd"},
+            {"label": "15N", "sw_hz": 1500.0, "obs_mhz": 60.8, "carrier_ppm": 120.0, "quadrature": "states"},
+        ],
+    )
+    assert p2_arr["data"].ndim == 2
+    assert np.all(np.isfinite(p2_arr["data"]))
+
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_2d(d2, nus_method="bogus")
+    with pytest.raises(ValueError):
+        ferric_nmr.process_fid_2d(d2, nus_method="fidnet")
+
+    # 3D raw complex hypercomplex array
+    rng = np.random.default_rng(7)
+    arr3 = (rng.normal(0.0, 0.01, (8, 8, 16)) + 1j * rng.normal(0.0, 0.01, (8, 8, 16))).astype(np.complex128)
+    arr3[0, 0, 0] = 10.0 + 0.0j
+    p3 = ferric_nmr.process_fid_3d(
+        arr3,
+        exp_hint="HNCO",
+        axes=[
+            {"label": "1H", "sw_hz": 4000.0, "obs_mhz": 600.0, "carrier_ppm": 8.2, "quadrature": "dqd"},
+            {"label": "15N", "sw_hz": 1500.0, "obs_mhz": 60.8, "carrier_ppm": 120.0, "quadrature": "states"},
+            {"label": "13C", "sw_hz": 1800.0, "obs_mhz": 150.9, "carrier_ppm": 173.0, "quadrature": "states"},
+        ],
+    )
+    assert p3["experiment"] == "HNCO"
+    assert p3["data"].ndim == 3
+    assert p3["axis_h"].shape[0] == p3["data"].shape[2]
+    assert p3["axis_n"].shape[0] == p3["data"].shape[1]
+    assert p3["axis_c"].shape[0] == p3["data"].shape[0]
+
+    # Processed 2D / 3D NMRPipe readers
+    ft2 = tmp_path / "test.ft2"
+    _write_nmrpipe_2d(ft2)
+    s2 = ferric_nmr.read_spectrum_2d(ft2)
+    assert s2["data"].shape == (16, 32)
+    assert s2["data"][8, 16] == 42.0
+
+    ft3 = tmp_path / "test.ft3"
+    _write_nmrpipe_3d(ft3)
+    s3 = ferric_nmr.read_spectrum_3d(ft3, exp="HNCO")
+    assert s3["data"].shape == (8, 12, 16)
+    assert s3["data"][2, 3, 4] == 17.5
+    assert s3["experiment"] == "HNCO"
+
+
+def test_assign_backbone_idp_joint_and_seq_id_gaps():
+    # CON-only dataset works without HSQC under solver="idp-joint"
+    con_peaks = [
+        {"exp": "CON", "c": 177.8, "n": 122.6, "height": 100.0},
+        {"exp": "CON", "c": 177.5, "n": 109.7, "height": 100.0},
+        {"exp": "CANCO", "c_prev": 177.8, "n": 122.6, "ca": 55.1, "height": 80.0},
+        {"exp": "CANCO", "c_prev": 177.8, "n": 122.6, "ca": 52.5, "height": 60.0},
+    ]
+    res_con = ferric_nmr.assign_backbone(
+        "MALG", con_peaks, solver="idp-joint", seeds=1, runs=8, steps=300
+    )
+    assert res_con["solver"] == "idp-joint"
+    assert res_con["root_experiment_used"] is None
+    assert "qc_verdict" in res_con
+    assert "fitted_offsets" in res_con
+
+    # Gapped seq_ids (1..=6, 30..=35) with an impossible C'(6) -> N(30) CON bridge:
+    # the gap must prevent claiming residue 30 is covalently linked to residue 6.
+    seq = "MKTLTG" + "AGVSDE"
+    gapped_ids = [1, 2, 3, 4, 5, 6, 30, 31, 32, 33, 34, 35]
+    gap_peaks = [
+        {"exp": "HSQC", "h": 8.15, "n": 122.0, "height": 100.0},
+        {"exp": "HNCO", "h": 8.15, "n": 122.0, "c": 174.0, "height": 90.0},
+        {"exp": "CON", "c": 174.0, "n": 122.0, "height": 90.0},
+        {"exp": "CON", "c": 173.95, "n": 124.5, "height": 90.0},
+    ]
+    res_gap = ferric_nmr.assign_backbone(
+        seq,
+        gap_peaks,
+        solver="idp-joint",
+        seq_ids=gapped_ids,
+        seeds=1,
+        runs=8,
+        steps=300,
+    )
+    assert res_gap["seq_ids"] == gapped_ids
+    assert res_gap["root_experiment_used"] == "HSQC"
+    assert len(res_gap["residue_assignments"]) == len(seq)
+
+    # Strict seq_ids validation
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone("ALA", gap_peaks, solver="idp-joint", seq_ids=[1, 2])
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone("ALAG", gap_peaks, solver="idp-joint", seq_ids=[1, 3, 2, 4])
+    with pytest.raises(ValueError):
+        ferric_nmr.assign_backbone("ALAG", gap_peaks, solver="idp-joint", seq_ids=[1, 2, 2, 4])
 

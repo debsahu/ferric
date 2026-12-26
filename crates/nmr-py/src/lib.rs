@@ -40,12 +40,15 @@ use pyo3::types::{PyBool, PyDict, PyList};
 use serde_json::Value;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
+mod fid_py;
+mod idp_joint_py;
+
 // ============================================================================
 // Internal conversion, validation & GIL/panic safety helpers
 // ============================================================================
 
 /// Release the Python GIL while executing `f`, converting any Rust panic into `PyRuntimeError`.
-fn run_released<T, F>(py: Python<'_>, f: F) -> PyResult<T>
+pub(crate) fn run_released<T, F>(py: Python<'_>, f: F) -> PyResult<T>
 where
     T: Send,
     F: FnOnce() -> PyResult<T> + Send,
@@ -67,7 +70,7 @@ where
 }
 
 /// Extract a filesystem path from a `str` or any `os.PathLike` (e.g. `pathlib.Path`).
-fn extract_path(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
+pub(crate) fn extract_path(py: Python<'_>, obj: &Bound<'_, PyAny>, name: &str) -> PyResult<String> {
     if let Ok(s) = obj.extract::<String>() {
         return Ok(s);
     }
@@ -101,7 +104,7 @@ fn extract_path_or_text(
     Ok((s, true))
 }
 
-fn json_to_py(py: Python<'_>, val: &Value) -> PyResult<PyObject> {
+pub(crate) fn json_to_py(py: Python<'_>, val: &Value) -> PyResult<PyObject> {
     match val {
         Value::Null => Ok(py.None()),
         Value::Bool(b) => Ok(PyBool::new_bound(py, *b).to_owned().into_any().unbind()),
@@ -357,7 +360,7 @@ fn peak_to_pydict(py: Python<'_>, p: &Peak) -> PyResult<PyObject> {
     Ok(d.into_any().unbind())
 }
 
-fn root_label_priority(exp: &str) -> Option<u8> {
+pub(crate) fn root_label_priority(exp: &str) -> Option<u8> {
     match exp {
         "HSQC" => Some(0),
         "15NHSQC" | "N15HSQC" => Some(1),
@@ -389,7 +392,9 @@ fn normalize_and_validate_experiment(raw: &str) -> PyResult<String> {
     Ok(exp)
 }
 
-fn select_single_hsqc_root_list(mut all_peaks: Vec<Peak>) -> PyResult<Vec<Peak>> {
+pub(crate) fn select_single_hsqc_root_list(
+    mut all_peaks: Vec<Peak>,
+) -> PyResult<(Vec<Peak>, String)> {
     let mut best: Option<(u8, String)> = None;
     for p in &all_peaks {
         if let Some(prio) = root_label_priority(&p.exp) {
@@ -413,7 +418,7 @@ fn select_single_hsqc_root_list(mut all_peaks: Vec<Peak>) -> PyResult<Vec<Peak>>
             true
         }
     });
-    Ok(all_peaks)
+    Ok((all_peaks, winner))
 }
 
 fn validate_star_token(token: &str, label: &str) -> PyResult<()> {
@@ -439,7 +444,7 @@ fn validate_star_token(token: &str, label: &str) -> PyResult<()> {
     Ok(())
 }
 
-fn require_finite(val: f64, label: &str) -> PyResult<f64> {
+pub(crate) fn require_finite(val: f64, label: &str) -> PyResult<f64> {
     if !val.is_finite() {
         return Err(PyValueError::new_err(format!(
             "{label} must be finite, got {val}"
@@ -890,46 +895,120 @@ fn pick_peaks_2d(
 
 /// Run automated protein backbone resonance assignment from a sequence and picked peaks.
 ///
+/// When multiple HSQC root labels are supplied (e.g. ``HSQC`` alongside ``15N-HSQC`` or
+/// ``TROSY``), only a single winning root list is retained using priority
+/// ``HSQC > 15N-HSQC/N15-HSQC > TROSY/15N-TROSY/N15-TROSY/HSQC-TROSY`` (first-seen
+/// tie-break within a priority tier). The chosen root label is reported under
+/// ``"root_experiment_used"``.
+///
 /// Args:
 ///     sequence: Protein sequence (FASTA, 1-letter, 3-letter, or numbered ``.seq`` text).
 ///     peaks: Sequence of peak dicts with keys ``exp``, ``h``, ``n``, and optional
-///         ``c``, ``sign``, ``height``, ``volume``, ``h2``.
-///     solver: ``"evo-graph"`` (default) or ``"standard"``.
+///         ``c``, ``sign``, ``height``, ``volume``, ``h2`` (plus ``c_prev``, ``ca``,
+///         ``n_prev``, ``n_partner`` for ``solver="idp-joint"``).
+///     solver: ``"evo-graph"`` (default), ``"standard"``, or ``"idp-joint"``.
 ///     seeds: Number of independent random seeds (default ``3``; best-scoring seed returned).
+///     seq_ids: Optional strictly increasing residue numbers (length must match sequence).
+///     temp_k: Sample temperature in Kelvin for ``"idp-joint"`` (default ``298.15``).
+///     ph: Sample pH for ``"idp-joint"`` (default ``6.5``).
+///     proton_mhz: Spectrometer 1H frequency in MHz for ``"idp-joint"`` (default ``800.0``).
+///     auto_reference: Enable automatic global reference-offset estimation (default ``True``).
+///     runs: Optional replica count override for ``"idp-joint"``.
+///     steps: Optional SA step count override for ``"idp-joint"``.
+///     cas_spectra: Optional list of amino-acid-selective 2D CAS subspectra dicts for ``"idp-joint"``.
 ///
 /// Returns:
-///     Dict with ``solver``, ``score``, ``seed_scores``, ``sequence``, ``seq_ids``,
-///     ``position``, ``confidence``, ``unassigned_count``, and ``assignments``.
+///     Dict with ``solver``, ``root_experiment_used``, ``score``, ``seed_scores``,
+///     ``sequence``, ``seq_ids``, ``position``, ``confidence``, ``unassigned_count``,
+///     and ``assignments`` (plus ``qc_verdict``, ``qc_reasons``, ``fitted_offsets``,
+///     ``proline_bridge_recovery``, ``route_support``, and ``residue_assignments`` for
+///     ``"idp-joint"``).
 #[pyfunction]
-#[pyo3(signature = (sequence, peaks, solver="evo-graph", seeds=3))]
+#[pyo3(signature = (
+    sequence,
+    peaks,
+    solver="evo-graph",
+    seeds=3,
+    *,
+    seq_ids=None,
+    temp_k=298.15,
+    ph=6.5,
+    proton_mhz=800.0,
+    auto_reference=true,
+    runs=None,
+    steps=None,
+    cas_spectra=None
+))]
+#[allow(clippy::too_many_arguments)]
 fn assign_backbone(
     py: Python<'_>,
     sequence: &str,
     peaks: Vec<PyObject>,
     solver: &str,
     seeds: usize,
+    seq_ids: Option<Vec<i32>>,
+    temp_k: f64,
+    ph: f64,
+    proton_mhz: f64,
+    auto_reference: bool,
+    runs: Option<usize>,
+    steps: Option<usize>,
+    cas_spectra: Option<&Bound<'_, PyList>>,
 ) -> PyResult<PyObject> {
-    let (seq_three, seq_ids) =
+    let (seq_three, default_ids) =
         sequence::parse_sequence_text(sequence, 1).map_err(PyValueError::new_err)?;
-    let mut parsed_peaks = Vec::with_capacity(peaks.len());
-    for item in &peaks {
-        parsed_peaks.push(pydict_to_peak(item.bind(py))?);
-    }
-    if parsed_peaks.is_empty() {
+    let seq_ids = if let Some(custom_ids) = seq_ids {
+        if custom_ids.len() != seq_three.len() {
+            return Err(PyValueError::new_err(format!(
+                "seq_ids length ({}) must match sequence length ({})",
+                custom_ids.len(),
+                seq_three.len()
+            )));
+        }
+        for i in 1..custom_ids.len() {
+            if custom_ids[i] <= custom_ids[i - 1] {
+                return Err(PyValueError::new_err(format!(
+                    "seq_ids must be strictly increasing (index {i}: {} <= {})",
+                    custom_ids[i],
+                    custom_ids[i - 1]
+                )));
+            }
+        }
+        custom_ids
+    } else {
+        default_ids
+    };
+    if peaks.is_empty() {
         return Err(PyValueError::new_err("peaks list must not be empty"));
     }
-    let parsed_peaks = select_single_hsqc_root_list(parsed_peaks)?;
     if seeds == 0 {
         return Err(PyValueError::new_err("seeds must be >= 1"));
     }
 
-    let n_seeds = seeds;
     let norm_solver = solver.trim().to_ascii_lowercase();
     if matches!(norm_solver.as_str(), "idp-joint" | "idp_joint" | "idp") {
-        return Err(PyValueError::new_err(
-            "solver 'idp-joint' is deferred to a follow-up release; expected 'evo-graph' or 'standard'",
-        ));
+        return idp_joint_py::run_assign_idp_joint(
+            py,
+            seq_three,
+            seq_ids,
+            peaks,
+            cas_spectra,
+            seeds,
+            temp_k,
+            ph,
+            proton_mhz,
+            auto_reference,
+            runs,
+            steps,
+        );
     }
+
+    let mut parsed_peaks = Vec::with_capacity(peaks.len());
+    for item in &peaks {
+        parsed_peaks.push(pydict_to_peak(item.bind(py))?);
+    }
+    let (parsed_peaks, root_used) = select_single_hsqc_root_list(parsed_peaks)?;
+    let n_seeds = seeds;
     if !matches!(
         norm_solver.as_str(),
         "evo-graph" | "evo_graph" | "evograph" | "standard" | "sa"
@@ -1029,6 +1108,7 @@ fn assign_backbone(
 
     let out = PyDict::new_bound(py);
     out.set_item("solver", norm_solver)?;
+    out.set_item("root_experiment_used", root_used)?;
     out.set_item("score", best_res.score)?;
     out.set_item("seed_scores", seed_scores)?;
     out.set_item("sequence", &seq_three)?;
@@ -1506,5 +1586,11 @@ fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(write_xeasy_prot, m)?)?;
     m.add_function(wrap_pyfunction!(read_xeasy_peaks, m)?)?;
     m.add_function(wrap_pyfunction!(read_nef, m)?)?;
+    m.add_function(wrap_pyfunction!(fid_py::read_fid, m)?)?;
+    m.add_function(wrap_pyfunction!(fid_py::process_fid_1d, m)?)?;
+    m.add_function(wrap_pyfunction!(fid_py::process_fid_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(fid_py::process_fid_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(fid_py::read_spectrum_2d, m)?)?;
+    m.add_function(wrap_pyfunction!(fid_py::read_spectrum_3d, m)?)?;
     Ok(())
 }
