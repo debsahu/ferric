@@ -43,7 +43,10 @@ pub mod stack1d_panel;
 pub mod strip_tiler;
 pub mod undo_journal;
 pub mod vnmrj_rail;
+pub mod web_models;
 pub mod workbench_mode;
 pub mod workbook;
 pub mod workflow_bar;
 pub mod workflow_dag_panel;
+
+pub use web_models::{render_centered_loading_overlay, LoadingOverlayResponse};

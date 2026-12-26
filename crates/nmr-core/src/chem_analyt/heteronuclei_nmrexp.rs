@@ -179,38 +179,95 @@ pub fn assess_hetero_calibration(
     (true, NMREXP_CALIBRATED_UNCERTAINTY_LABEL)
 }
 
+#[cfg(feature = "embedded-models")]
 const EMBEDDED_F19_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_19f_v1.bin");
+#[cfg(feature = "embedded-models")]
 const EMBEDDED_P31_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_31p_v1.bin");
+#[cfg(feature = "embedded-models")]
 const EMBEDDED_B11_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_11b_v1.bin");
+#[cfg(feature = "embedded-models")]
 const EMBEDDED_SI29_GNN_V1: &[u8] = include_bytes!("../../data/nmr_gnn_29si_v1.bin");
 
-static HETERO_GNN_F19: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
-static HETERO_GNN_P31: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
-static HETERO_GNN_B11: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
-static HETERO_GNN_SI29: OnceLock<Result<NmrGnnBundle, String>> = OnceLock::new();
+static HETERO_GNN_F19: OnceLock<NmrGnnBundle> = OnceLock::new();
+static HETERO_GNN_P31: OnceLock<NmrGnnBundle> = OnceLock::new();
+static HETERO_GNN_B11: OnceLock<NmrGnnBundle> = OnceLock::new();
+static HETERO_GNN_SI29: OnceLock<NmrGnnBundle> = OnceLock::new();
 
-/// Total serialized byte size of all four embedded `NMRexp` heteronucleus GNN ensembles.
-pub fn embedded_hetero_gnn_total_bytes() -> usize {
-    EMBEDDED_F19_GNN_V1.len()
-        + EMBEDDED_P31_GNN_V1.len()
-        + EMBEDDED_B11_GNN_V1.len()
-        + EMBEDDED_SI29_GNN_V1.len()
+fn hetero_gnn_cell(nucleus: HeteroNucleus) -> &'static OnceLock<NmrGnnBundle> {
+    match nucleus {
+        HeteroNucleus::F19 => &HETERO_GNN_F19,
+        HeteroNucleus::P31 => &HETERO_GNN_P31,
+        HeteroNucleus::B11 => &HETERO_GNN_B11,
+        HeteroNucleus::Si29 => &HETERO_GNN_SI29,
+    }
 }
 
-/// Lazily decode and SHA-256-verify the embedded `FNMRGN01` V2 ensemble for `nucleus`.
+/// Validate (including SHA-256) and register an `NMRexp` heteronucleus `FNMRGN01` V2 bundle
+/// at runtime. Parse-first so corrupted downloads never poison the cache.
+pub fn register_hetero_gnn_bytes(
+    nucleus: HeteroNucleus,
+    bytes: &[u8],
+) -> Result<(), HeteroNucleusError> {
+    let label = nucleus.as_str();
+    let bundle = NmrGnnBundle::from_bytes(bytes)
+        .map_err(|e| HeteroNucleusError::BundleFormat(format!("{label} GNN bundle failed: {e}")))?;
+    let _ = hetero_gnn_cell(nucleus).set(bundle);
+    Ok(())
+}
+
+/// Returns `true` once the `NMRexp` GNN v1 bundle for `nucleus` is decoded and cached.
+pub fn is_hetero_gnn_loaded(nucleus: HeteroNucleus) -> bool {
+    hetero_gnn_cell(nucleus).get().is_some()
+}
+
+/// Total serialized byte size of all four embedded `NMRexp` heteronucleus GNN ensembles
+/// (`0` when compiled without the `embedded-models` feature).
+pub fn embedded_hetero_gnn_total_bytes() -> usize {
+    #[cfg(feature = "embedded-models")]
+    {
+        EMBEDDED_F19_GNN_V1.len()
+            + EMBEDDED_P31_GNN_V1.len()
+            + EMBEDDED_B11_GNN_V1.len()
+            + EMBEDDED_SI29_GNN_V1.len()
+    }
+    #[cfg(not(feature = "embedded-models"))]
+    {
+        0
+    }
+}
+
+/// Lazily decode and SHA-256-verify the embedded (or runtime-registered) `FNMRGN01` V2 ensemble
+/// for `nucleus`.
 pub fn embedded_hetero_gnn_bundle(
     nucleus: HeteroNucleus,
 ) -> Result<&'static NmrGnnBundle, HeteroNucleusError> {
-    let (cell, bytes, label) = match nucleus {
-        HeteroNucleus::F19 => (&HETERO_GNN_F19, EMBEDDED_F19_GNN_V1, "19F"),
-        HeteroNucleus::P31 => (&HETERO_GNN_P31, EMBEDDED_P31_GNN_V1, "31P"),
-        HeteroNucleus::B11 => (&HETERO_GNN_B11, EMBEDDED_B11_GNN_V1, "11B"),
-        HeteroNucleus::Si29 => (&HETERO_GNN_SI29, EMBEDDED_SI29_GNN_V1, "29Si"),
-    };
-    let res = cell.get_or_init(|| NmrGnnBundle::from_bytes(bytes).map_err(|e| e.to_string()));
-    res.as_ref().map_err(|e| {
-        HeteroNucleusError::BundleFormat(format!("embedded {label} GNN bundle failed: {e}"))
-    })
+    let cell = hetero_gnn_cell(nucleus);
+    let label = nucleus.as_str();
+    if let Some(bundle) = cell.get() {
+        return Ok(bundle);
+    }
+    #[cfg(feature = "embedded-models")]
+    {
+        let bytes = match nucleus {
+            HeteroNucleus::F19 => EMBEDDED_F19_GNN_V1,
+            HeteroNucleus::P31 => EMBEDDED_P31_GNN_V1,
+            HeteroNucleus::B11 => EMBEDDED_B11_GNN_V1,
+            HeteroNucleus::Si29 => EMBEDDED_SI29_GNN_V1,
+        };
+        let bundle = NmrGnnBundle::from_bytes(bytes).map_err(|e| {
+            HeteroNucleusError::BundleFormat(format!("embedded {label} GNN bundle failed: {e}"))
+        })?;
+        let _ = cell.set(bundle);
+        cell.get().ok_or_else(|| {
+            HeteroNucleusError::BundleFormat(format!("failed to cache embedded {label} GNN bundle"))
+        })
+    }
+    #[cfg(not(feature = "embedded-models"))]
+    {
+        Err(HeteroNucleusError::BundleFormat(format!(
+            "{label} GNN bundle is not yet loaded (lazy-load build)"
+        )))
+    }
 }
 
 /// Supported heteronuclei for `T35.5` rule-based shift prediction and `NMREXP-V1` heads.
@@ -2044,4 +2101,39 @@ pub fn count_predictions_by_nucleus(
         *counts.entry(p.nucleus).or_insert(0) += 1;
     }
     counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runtime_register_hetero_rejects_corrupt_bytes() {
+        assert!(register_hetero_gnn_bytes(HeteroNucleus::F19, b"corrupt-gnn").is_err());
+    }
+
+    #[cfg(not(feature = "embedded-models"))]
+    #[test]
+    fn lazy_hetero_build_falls_back_and_registers_cleanly() {
+        assert_eq!(embedded_hetero_gnn_total_bytes(), 0);
+        let mol = AnalytMol::from_smiles("FC(F)(F)c1ccccc1").expect("parse benzotrifluoride");
+        if !is_hetero_gnn_loaded(HeteroNucleus::F19) {
+            assert!(embedded_hetero_gnn_bundle(HeteroNucleus::F19).is_err());
+            let rule_preds =
+                predict_heteronucleus_shifts_in_solvent(&mol, HeteroNucleus::F19, Some("CDCl3"))
+                    .expect("rule fallback");
+            assert!(!rule_preds.is_empty());
+            assert!(rule_preds
+                .iter()
+                .all(|p| p.source == NMREXP_RULE_SOURCE_TAG));
+        }
+        let f19_bytes = include_bytes!("../../data/nmr_gnn_19f_v1.bin");
+        register_hetero_gnn_bytes(HeteroNucleus::F19, f19_bytes).expect("register valid 19F GNN");
+        assert!(is_hetero_gnn_loaded(HeteroNucleus::F19));
+        let gnn_preds =
+            predict_heteronucleus_shifts_in_solvent(&mol, HeteroNucleus::F19, Some("CDCl3"))
+                .expect("GNN prediction after register");
+        assert!(!gnn_preds.is_empty());
+        assert!(gnn_preds.iter().all(|p| p.source == NMREXP_GNN_SOURCE_TAG));
+    }
 }

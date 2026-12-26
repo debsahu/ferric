@@ -158,6 +158,11 @@ jobs:
           cargo test -p nmr-core --test spectrum_hostile_tests
           RUSTFLAGS="-D warnings" cargo test --release -p nmr-core --test spectrum_hostile_tests
 
+      - name: Verify nmr-core lazy-model build (--no-default-features)
+        run: |
+          RUSTFLAGS="-D warnings" cargo check -p nmr-core --no-default-features
+          RUSTFLAGS="-D warnings" cargo test --release -p nmr-core --no-default-features --lib chem_analyt
+
   test-release-gui-cli:
     name: Release Tests (nmr-gui + nmr-cli)
     runs-on: ubuntu-latest
@@ -377,6 +382,9 @@ jobs:
 
       - name: Check nmr-gui for wasm32-unknown-unknown
         run: cargo check --release -p nmr-gui --target wasm32-unknown-unknown
+
+      - name: Check nmr-gui lazy-model build for wasm32-unknown-unknown
+        run: cargo check --release -p nmr-gui --no-default-features --target wasm32-unknown-unknown
 
   windows-check:
     name: Windows Cross-Target Check (x86_64-pc-windows-gnu)

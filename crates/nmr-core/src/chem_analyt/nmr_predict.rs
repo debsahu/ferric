@@ -23,9 +23,16 @@ use std::sync::OnceLock;
 
 pub const HOSE_LEVELS: usize = 6;
 
+#[cfg(feature = "embedded-models")]
 const EMBEDDED_ONMR_V2: &[u8] = include_bytes!("../../data/nmr_hose_v2.onmr");
+#[cfg(feature = "embedded-models")]
 const EMBEDDED_GNN_V2: &[u8] = include_bytes!("../../data/nmr_gnn_v2.bin");
+#[cfg(feature = "embedded-models")]
 const EMBEDDED_TRAIN_SCAFFOLDS_V2: &[u8] = include_bytes!("../../data/nmr_train_scaffolds_v2.bin");
+
+static GNN_V2_CACHE: OnceLock<NmrGnnEnsemble> = OnceLock::new();
+static HOSE_V2_CACHE: OnceLock<OnmrTables> = OnceLock::new();
+static TRAIN_SCAFFOLDS_V2_CACHE: OnceLock<TrainScaffoldTable> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum NmrNucleus {
@@ -1357,20 +1364,97 @@ pub fn student_t5_sigma_band(mu_ppm: f64, sd_ppm: f64, n_sigma: f64) -> (f64, f6
     (mu_ppm - hw, mu_ppm + hw)
 }
 
+/// Validate and register the `nmr_gnn_v2.bin` ensemble at runtime (parse-first so invalid
+/// bytes never poison the cache).
+pub fn register_gnn_v2_bytes(bytes: &[u8]) -> Result<(), NmrGnnError> {
+    let ens = NmrGnnBundle::from_bytes(bytes)?;
+    let _ = GNN_V2_CACHE.set(ens);
+    Ok(())
+}
+
+/// Validate and register the `nmr_hose_v2.onmr` HOSE table at runtime (parse-first so invalid
+/// bytes never poison the cache).
+pub fn register_hose_v2_bytes(bytes: &[u8]) -> Result<(), String> {
+    let tables = OnmrTables::from_bytes(bytes)?;
+    let _ = HOSE_V2_CACHE.set(tables);
+    Ok(())
+}
+
+/// Validate and register the `nmr_train_scaffolds_v2.bin` lookup table at runtime (parse-first
+/// so invalid bytes never poison the cache).
+pub fn register_train_scaffolds_v2_bytes(bytes: &[u8]) -> Result<(), String> {
+    let table = TrainScaffoldTable::from_bytes(bytes)?;
+    let _ = TRAIN_SCAFFOLDS_V2_CACHE.set(table);
+    Ok(())
+}
+
+/// Returns `true` once the GNN v2 ensemble is decoded and cached in memory.
+pub fn is_gnn_v2_loaded() -> bool {
+    GNN_V2_CACHE.get().is_some()
+}
+
+/// Returns `true` once the HOSE v2 table is decoded and cached in memory.
+pub fn is_hose_v2_loaded() -> bool {
+    HOSE_V2_CACHE.get().is_some()
+}
+
+/// Returns `true` once the training scaffold v2 table is decoded and cached in memory.
+pub fn is_train_scaffolds_v2_loaded() -> bool {
+    TRAIN_SCAFFOLDS_V2_CACHE.get().is_some()
+}
+
+/// Returns `true` when the small-molecule predictor has the complete GNN+HOSE+scaffolds suite
+/// available (either compiled with `embedded-models` or all three runtime-registered).
+pub fn is_small_mol_ml_available() -> bool {
+    cfg!(feature = "embedded-models")
+        || (is_gnn_v2_loaded() && is_hose_v2_loaded() && is_train_scaffolds_v2_loaded())
+}
+
+/// Short user-facing label naming the active small-molecule prediction source.
+pub fn small_mol_model_source_tag() -> &'static str {
+    if is_small_mol_ml_available() {
+        "GNN+HOSE"
+    } else {
+        "Rule-based (approx.)"
+    }
+}
+
 pub fn embedded_gnn_ensemble() -> Result<&'static NmrGnnEnsemble, NmrGnnError> {
-    static CACHE: OnceLock<Result<NmrGnnEnsemble, NmrGnnError>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| NmrGnnBundle::from_bytes(EMBEDDED_GNN_V2))
-        .as_ref()
-        .map_err(Clone::clone)
+    if let Some(ens) = GNN_V2_CACHE.get() {
+        return Ok(ens);
+    }
+    #[cfg(feature = "embedded-models")]
+    {
+        let ens = NmrGnnBundle::from_bytes(EMBEDDED_GNN_V2)?;
+        let _ = GNN_V2_CACHE.set(ens);
+        GNN_V2_CACHE.get().ok_or_else(|| {
+            NmrGnnError::InvalidFormat("failed to cache embedded GNN v2 bundle".to_string())
+        })
+    }
+    #[cfg(not(feature = "embedded-models"))]
+    {
+        Err(NmrGnnError::InvalidFormat(
+            "GNN v2 model is not yet loaded (lazy-load build)".to_string(),
+        ))
+    }
 }
 
 pub fn try_embedded_hose_tables() -> Result<&'static OnmrTables, String> {
-    static CACHE: OnceLock<Result<OnmrTables, String>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| OnmrTables::from_bytes(EMBEDDED_ONMR_V2))
-        .as_ref()
-        .map_err(Clone::clone)
+    if let Some(tbl) = HOSE_V2_CACHE.get() {
+        return Ok(tbl);
+    }
+    #[cfg(feature = "embedded-models")]
+    {
+        let tbl = OnmrTables::from_bytes(EMBEDDED_ONMR_V2)?;
+        let _ = HOSE_V2_CACHE.set(tbl);
+        HOSE_V2_CACHE
+            .get()
+            .ok_or_else(|| "failed to cache embedded HOSE v2 tables".to_string())
+    }
+    #[cfg(not(feature = "embedded-models"))]
+    {
+        Err("HOSE v2 table is not yet loaded (lazy-load build)".to_string())
+    }
 }
 
 pub fn embedded_hose_tables() -> Option<&'static OnmrTables> {
@@ -1378,11 +1462,21 @@ pub fn embedded_hose_tables() -> Option<&'static OnmrTables> {
 }
 
 pub fn try_embedded_train_scaffolds() -> Result<&'static TrainScaffoldTable, String> {
-    static CACHE: OnceLock<Result<TrainScaffoldTable, String>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| TrainScaffoldTable::from_bytes(EMBEDDED_TRAIN_SCAFFOLDS_V2))
-        .as_ref()
-        .map_err(Clone::clone)
+    if let Some(tbl) = TRAIN_SCAFFOLDS_V2_CACHE.get() {
+        return Ok(tbl);
+    }
+    #[cfg(feature = "embedded-models")]
+    {
+        let tbl = TrainScaffoldTable::from_bytes(EMBEDDED_TRAIN_SCAFFOLDS_V2)?;
+        let _ = TRAIN_SCAFFOLDS_V2_CACHE.set(tbl);
+        TRAIN_SCAFFOLDS_V2_CACHE
+            .get()
+            .ok_or_else(|| "failed to cache embedded train scaffolds v2 table".to_string())
+    }
+    #[cfg(not(feature = "embedded-models"))]
+    {
+        Err("train scaffolds v2 table is not yet loaded (lazy-load build)".to_string())
+    }
 }
 
 pub fn embedded_train_scaffolds() -> Option<&'static TrainScaffoldTable> {
@@ -9084,45 +9178,49 @@ mod s2_hose_guard_tests {
         );
 
         // Embedded table still guards the imine CH3 end-to-end.
-        let omol = crate::chem_mol::parse_smiles(r"C=CC/N=C(\C)c1ccccc1").expect("parse imine");
-        let mol = AnalytMol::from(&omol);
-        let env = perceive_topological_env(&mol);
-        let ch3_idx = (0..env.atoms.len())
-            .find(|&i| env.atoms[i].element == "C" && env.atoms[i].h_count == 3)
-            .expect("CH3 carbon");
-        let ch3_code = all_hose_codes(&env, ch3_idx).last().cloned().unwrap();
-        let custom_tbl = OnmrTables {
-            c13: OnmrShiftTable {
-                hashes: vec![fnv1a_code_hash(NmrNucleus::C13, &ch3_code)],
-                shifts_centi_ppm: vec![7010],
-                sds_centi_ppm: vec![80],
-                counts: vec![50],
-            },
-            h1: OnmrShiftTable::default(),
-            solvent_c13: None,
-            solvent_h1: None,
-        };
-        let p_custom = predict_nmr_with_options(
-            &mol,
-            NmrNucleus::C13,
-            Some("CDCl3"),
-            &NmrPredictOptions {
-                mode: NmrPredictorMode::Ensemble,
-                custom_hose: Some(&custom_tbl),
-                custom_gnn: None,
-            },
-        );
-        let ch3_custom = p_custom
-            .signals
-            .iter()
-            .find(|s| s.group_label == "CH3")
-            .expect("custom CH3 signal");
-        assert_eq!(ch3_custom.source, ShiftSource::Ensemble);
-        assert_eq!(ch3_custom.sphere_level, 6);
-        assert!(ch3_custom.shift_ppm > 35.0);
-        assert!(ch3_custom.sd_ppm > 10.0);
+        #[cfg(feature = "embedded-models")]
+        {
+            let omol = crate::chem_mol::parse_smiles(r"C=CC/N=C(\C)c1ccccc1").expect("parse imine");
+            let mol = AnalytMol::from(&omol);
+            let env = perceive_topological_env(&mol);
+            let ch3_idx = (0..env.atoms.len())
+                .find(|&i| env.atoms[i].element == "C" && env.atoms[i].h_count == 3)
+                .expect("CH3 carbon");
+            let ch3_code = all_hose_codes(&env, ch3_idx).last().cloned().unwrap();
+            let custom_tbl = OnmrTables {
+                c13: OnmrShiftTable {
+                    hashes: vec![fnv1a_code_hash(NmrNucleus::C13, &ch3_code)],
+                    shifts_centi_ppm: vec![7010],
+                    sds_centi_ppm: vec![80],
+                    counts: vec![50],
+                },
+                h1: OnmrShiftTable::default(),
+                solvent_c13: None,
+                solvent_h1: None,
+            };
+            let p_custom = predict_nmr_with_options(
+                &mol,
+                NmrNucleus::C13,
+                Some("CDCl3"),
+                &NmrPredictOptions {
+                    mode: NmrPredictorMode::Ensemble,
+                    custom_hose: Some(&custom_tbl),
+                    custom_gnn: None,
+                },
+            );
+            let ch3_custom = p_custom
+                .signals
+                .iter()
+                .find(|s| s.group_label == "CH3")
+                .expect("custom CH3 signal");
+            assert_eq!(ch3_custom.source, ShiftSource::Ensemble);
+            assert_eq!(ch3_custom.sphere_level, 6);
+            assert!(ch3_custom.shift_ppm > 35.0);
+            assert!(ch3_custom.sd_ppm > 10.0);
+        }
     }
 
+    #[cfg(feature = "embedded-models")]
     #[test]
     fn imine_ch3_rejects_discordant_hose_end_to_end() {
         let omol = crate::chem_mol::parse_smiles(r"C=CC/N=C(\C)c1ccccc1").expect("parse imine");
@@ -9173,5 +9271,47 @@ mod s2_hose_guard_tests {
             ens_ch3.sd_ppm
         );
         assert!((ens_ch3.shift_ppm - 16.2).abs() < 0.5);
+    }
+
+    #[test]
+    fn runtime_register_rejects_corrupt_bytes_without_poisoning() {
+        let bad = b"not-a-valid-model-bundle";
+        assert!(register_gnn_v2_bytes(bad).is_err());
+        assert!(register_hose_v2_bytes(bad).is_err());
+        assert!(register_train_scaffolds_v2_bytes(bad).is_err());
+    }
+
+    #[cfg(not(feature = "embedded-models"))]
+    #[test]
+    fn lazy_build_falls_back_gracefully_to_additivity() {
+        let omol = crate::chem_mol::parse_smiles("CCO").expect("parse ethanol");
+        let mol = AnalytMol::from(&omol);
+        if !is_gnn_v2_loaded() && !is_hose_v2_loaded() {
+            assert!(embedded_gnn_ensemble().is_err());
+            assert!(try_embedded_hose_tables().is_err());
+            assert!(try_embedded_train_scaffolds().is_err());
+            let pred = predict_nmr(&mol, NmrNucleus::C13, Some("CDCl3"), None);
+            assert!(!pred.signals.is_empty());
+            assert!(pred
+                .signals
+                .iter()
+                .all(|s| s.source == ShiftSource::Additivity));
+        }
+        // Now register real bytes from disk and verify prediction upgrades cleanly.
+        let gnn_bytes = include_bytes!("../../data/nmr_gnn_v2.bin");
+        let hose_bytes = include_bytes!("../../data/nmr_hose_v2.onmr");
+        let scaf_bytes = include_bytes!("../../data/nmr_train_scaffolds_v2.bin");
+        register_gnn_v2_bytes(gnn_bytes).expect("register valid GNN v2");
+        register_hose_v2_bytes(hose_bytes).expect("register valid HOSE v2");
+        register_train_scaffolds_v2_bytes(scaf_bytes).expect("register valid train scaffolds v2");
+        assert!(is_gnn_v2_loaded());
+        assert!(is_hose_v2_loaded());
+        assert!(is_train_scaffolds_v2_loaded());
+        let upgraded = predict_nmr(&mol, NmrNucleus::C13, Some("CDCl3"), None);
+        assert!(!upgraded.signals.is_empty());
+        assert!(upgraded
+            .signals
+            .iter()
+            .any(|s| s.source != ShiftSource::Additivity));
     }
 }

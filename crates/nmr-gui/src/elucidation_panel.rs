@@ -909,7 +909,19 @@ fn render_hetero_tab(
     });
 
     ui.add_space(4.0);
-    let total_mb = embedded_hetero_gnn_total_bytes() as f64 / (1024.0 * 1024.0);
+    let total_bytes = embedded_hetero_gnn_total_bytes();
+    let header_line = if total_bytes > 0 {
+        let total_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        format!(
+            "Embedded NMRexp GNN v1 (4-member int8 ensembles) — {total_mb:.2} MB bundled, SHA-256 verified | solvent: {}",
+            state.hetero_solvent
+        )
+    } else {
+        format!(
+            "Lazy-load NMRexp GNN v1 (4-member int8 ensembles, fetched on demand when F/P/B/Si present) | solvent: {}",
+            state.hetero_solvent
+        )
+    };
     let (is_cal, cal_note) = (
         state.hetero_uncertainty_calibrated,
         state.hetero_calibration_note,
@@ -926,13 +938,10 @@ fn render_hetero_tab(
         .inner_margin(egui::Margin::same(8))
         .show(ui, |ui| {
             ui.label(
-                egui::RichText::new(format!(
-                    "Embedded NMRexp GNN v1 (4-member int8 ensembles) — {total_mb:.2} MB bundled, SHA-256 verified | solvent: {}",
-                    state.hetero_solvent
-                ))
-                .strong()
-                .size(TYPE_BODY_PX)
-                .color(egui::Color32::from_rgb(15, 23, 42)),
+                egui::RichText::new(header_line)
+                    .strong()
+                    .size(TYPE_BODY_PX)
+                    .color(egui::Color32::from_rgb(15, 23, 42)),
             );
             ui.label(
                 egui::RichText::new(format!(
