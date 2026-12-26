@@ -40489,9 +40489,10 @@ _Atom_chem_shift.Val\n\
 
             // Route 1: direct export_xeasy_action (check no file, no buf change, no clipboard)
             let prev_buf = app.export_text_buf.clone();
-            let out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.export_xeasy_action(ui.ctx());
             });
+            out1.textures_delta.clear();
             assert_eq!(app.status_msg, expected_msg, "{tag}: direct export msg");
             assert_eq!(app.export_text_buf, prev_buf, "{tag}: buf must not change");
             assert!(list_ext(d, "prot").is_empty(), "{tag}: 0 .prot files");
@@ -40506,9 +40507,10 @@ _Atom_chem_shift.Val\n\
             );
 
             // Route 2: command palette dispatch_workbench_action
-            let out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let mut out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.dispatch_workbench_action(ui.ctx(), WorkbenchAction::ExportXeasyCara);
             });
+            out2.textures_delta.clear();
             assert_eq!(app.status_msg, expected_msg, "{tag}: palette export msg");
             assert_eq!(
                 app.export_text_buf, prev_buf,

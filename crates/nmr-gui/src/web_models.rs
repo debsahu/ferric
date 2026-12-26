@@ -1173,6 +1173,7 @@ mod tests {
                     true,
                 );
             });
+            out.textures_delta.clear();
         }
         assert!(!resp.cancelled);
 
@@ -1284,6 +1285,7 @@ mod tests {
                     render_web_model_corner_notice(ui, &mgr, None);
                 },
             );
+            out_dl.textures_delta.clear();
         }
         assert!(find_text_rect(&out_dl.shapes, "Cancel").is_some());
         mgr.cancel_download(WebModelKey::SmallMoleculeSuite);
@@ -1301,6 +1303,7 @@ mod tests {
                     render_web_model_corner_notice(ui, &mgr, None);
                 },
             );
+            out_fail.textures_delta.clear();
         }
         assert!(find_text_rect(&out_fail.shapes, "Retry").is_some());
         assert!(find_text_rect(&out_fail.shapes, "Dismiss").is_some());
@@ -1354,6 +1357,7 @@ mod tests {
                     render_web_model_corner_notice(ui, &mgr, None);
                 },
             );
+            out_het.textures_delta.clear();
         }
         assert!(find_text_rect(&out_het.shapes, "Retry 19F model").is_some());
     }
@@ -1378,7 +1382,7 @@ mod tests {
             egui::Rect::from_min_max(egui::pos2(900.0, 0.0), egui::pos2(1500.0, 140.0));
         let mut strip_rect = None;
         for _ in 0..2 {
-            let _ = ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(desktop_vp),
                     ..Default::default()
@@ -1387,6 +1391,7 @@ mod tests {
                     strip_rect = render_web_model_corner_notice(ui, &mgr, None);
                 },
             );
+            out.textures_delta.clear();
         }
         let dr = strip_rect.expect("desktop strip rect must be returned");
         assert!(
@@ -1413,7 +1418,7 @@ mod tests {
         let mut phone_strip = None;
         let mut phone_nav = None;
         for _ in 0..2 {
-            let _ = ctx.run_ui(
+            let mut out = ctx.run_ui(
                 egui::RawInput {
                     screen_rect: Some(phone_vp),
                     ..Default::default()
@@ -1425,6 +1430,7 @@ mod tests {
                     phone_nav = Some(nav.response.rect);
                 },
             );
+            out.textures_delta.clear();
         }
         let nr = phone_strip.expect("phone strip rect must be returned");
         let nav_r = phone_nav.expect("phone nav rect must be returned");
