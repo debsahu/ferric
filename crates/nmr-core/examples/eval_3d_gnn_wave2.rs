@@ -795,7 +795,11 @@ fn eval_holdout_c(
                         mah2.push((am - y_mean).abs());
                         mah3.push((am + (m3_mean - m2) - y_mean).abs());
                     }
-                    if ys.len() == 2 && hs3.len() == 2 && (ys[1] - ys[0]).abs() >= 0.05 {
+                    if mol.atoms[hi].element == "C"
+                        && ys.len() == 2
+                        && hs3.len() == 2
+                        && (ys[1] - ys[0]).abs() >= 0.05
+                    {
                         let true_split = (ys[1] - ys[0]).abs();
                         let pred_split_pure = (hs3p[1].0 - hs3p[0].0).abs();
                         let pred_split = (hs3[1].0 - hs3[0].0).abs();
