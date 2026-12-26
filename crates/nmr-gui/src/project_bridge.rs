@@ -153,6 +153,8 @@ pub struct SmallMolSnapshot {
     pub formatted_journal_report: String,
     pub fitted_signals: Vec<FittedSignalSnapshot>,
     pub fitted_signals_trace_id: Option<String>,
+    pub fit_structure_smiles: Option<String>,
+    pub fit_structure_sig: Option<u64>,
     pub signals_sync_stale: bool,
     pub selected_signal_idx: Option<usize>,
     pub residual_windows: Vec<ResidualWindowSnapshot>,
@@ -991,6 +993,16 @@ impl SmallMolSnapshot {
             formatted_journal_report: stack1d.formatted_journal_report.clone(),
             fitted_signals,
             fitted_signals_trace_id: stack1d.fitted_signals_trace_id.clone(),
+            fit_structure_smiles: stack1d.fit_structure_smiles.clone().or_else(|| {
+                (!stack1d.fitted_signals.is_empty())
+                    .then(|| Stack1dState::current_octet_canonical_smiles(octet))
+                    .flatten()
+            }),
+            fit_structure_sig: stack1d.fit_structure_sig.or_else(|| {
+                (!stack1d.fitted_signals.is_empty())
+                    .then(|| Stack1dState::current_octet_structure_sig(octet))
+                    .flatten()
+            }),
             signals_sync_stale,
             selected_signal_idx: stack1d.selected_signal_idx,
             residual_windows,
@@ -1150,6 +1162,8 @@ impl SmallMolSnapshot {
             "formatted_journal_report": self.formatted_journal_report,
             "fitted_signals": fitted_val,
             "fitted_signals_trace_id": self.fitted_signals_trace_id,
+            "fit_structure_smiles": self.fit_structure_smiles,
+            "fit_structure_sig": self.fit_structure_sig,
             "signals_sync_stale": self.signals_sync_stale,
             "selected_signal_idx": self.selected_signal_idx,
             "residual_windows": res_win_val,
@@ -1368,6 +1382,11 @@ impl SmallMolSnapshot {
             formatted_journal_report: get_string(obj, "formatted_journal_report"),
             fitted_signals,
             fitted_signals_trace_id: get_opt_string(obj, "fitted_signals_trace_id"),
+            fit_structure_smiles: get_opt_string(obj, "fit_structure_smiles"),
+            fit_structure_sig: obj.get("fit_structure_sig").and_then(|v| {
+                v.as_u64()
+                    .or_else(|| v.as_str().and_then(|s| s.parse::<u64>().ok()))
+            }),
             signals_sync_stale: get_bool(obj, "signals_sync_stale", false),
             selected_signal_idx: get_usize(obj, "selected_signal_idx"),
             residual_windows,
@@ -2014,8 +2033,25 @@ pub fn apply_project_to_workbench(
         next_stack.rebuild_global_fitted_and_residual_traces();
         next_stack.rebuild_residual_windows();
     }
+    let active_sub = octet.active_molecule_subgraph();
+    let topo_scene = if !active_sub.atoms.is_empty() {
+        &active_sub
+    } else {
+        &octet.scene
+    };
+    next_stack.active_structure_molecule = Stack1dState::current_octet_active_molecule(octet);
+    next_stack.fit_structure_smiles = snap.fit_structure_smiles.clone().or_else(|| {
+        (!next_stack.fitted_signals.is_empty())
+            .then(|| Stack1dState::current_octet_canonical_smiles(octet))
+            .flatten()
+    });
+    next_stack.fit_structure_sig = snap.fit_structure_sig.or_else(|| {
+        (!next_stack.fitted_signals.is_empty())
+            .then(|| Stack1dState::current_octet_structure_sig(octet))
+            .flatten()
+    });
     next_stack.structure_h_topology = StructureHTopology::from_scene_and_1h(
-        &octet.scene,
+        topo_scene,
         &octet.cached_1h,
         &next_stack.fitted_signals,
     );

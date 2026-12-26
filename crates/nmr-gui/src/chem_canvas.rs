@@ -705,6 +705,11 @@ impl ChemDrawPanel {
     pub fn set_scene(&mut self, new_scene: RenderScene) {
         self.scene = new_scene;
         self.clear_transient_state();
+        self.active_molecule_index = if self.scene.reaction_arrows.is_empty() {
+            largest_component_index(&self.scene)
+        } else {
+            0
+        };
         self.scene_dirty = true;
         self.fit_camera_to_scene();
         self.recompute_live_analytics();
@@ -1146,6 +1151,36 @@ impl ChemDrawPanel {
         let (sub, _, _) =
             extract_active_molecule_subgraph(&self.scene, &sel, self.active_molecule_index);
         sub
+    }
+
+    /// Map from active-molecule local atom indices (`0..sub.atoms.len()`) to whole-canvas
+    /// atom indices (`0..self.scene.atoms.len()`).
+    pub fn active_molecule_local_to_canvas_map(&self) -> Vec<usize> {
+        let sel: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
+        let (_, _, _, l2c) = extract_active_molecule_subgraph_with_map(
+            &self.scene,
+            &sel,
+            self.active_molecule_index,
+        );
+        l2c
+    }
+
+    /// Convert active-molecule local atom indices into whole-canvas atom indices, dropping any
+    /// out-of-range indices rather than letting them collide with another fragment.
+    pub fn active_local_atoms_to_canvas(&self, local_indices: &[usize]) -> Vec<usize> {
+        let l2c = self.active_molecule_local_to_canvas_map();
+        local_indices
+            .iter()
+            .filter_map(|&li| l2c.get(li).copied())
+            .collect()
+    }
+
+    /// Convert a whole-canvas atom index into an active-molecule local index, or `None` if the
+    /// atom belongs to a different fragment on the canvas.
+    pub fn canvas_atom_to_active_local(&self, canvas_idx: usize) -> Option<usize> {
+        self.active_molecule_local_to_canvas_map()
+            .iter()
+            .position(|&ci| ci == canvas_idx)
     }
 
     pub fn recompute_properties_and_nmr(&mut self) {
@@ -4473,13 +4508,37 @@ fn build_aspirin_hydrolysis_scene(_lib: &TemplateLibrary) -> RenderScene {
     scene
 }
 
+/// Return the connected-component index with the largest atom count (tie-breaking by lowest
+/// component index) so salts and solvates default to the main analyte rather than water or ions.
+pub fn largest_component_index(graph: &ChemGraph) -> usize {
+    if graph.atoms.is_empty() {
+        return 0;
+    }
+    let comps = scene_connected_components(graph);
+    comps
+        .iter()
+        .enumerate()
+        .max_by_key(|(idx, c)| (c.len(), std::cmp::Reverse(*idx)))
+        .map_or(0, |(idx, _)| idx)
+}
+
 pub fn extract_active_molecule_subgraph(
     graph: &ChemGraph,
     selected_atoms: &BTreeSet<u32>,
     active_component_idx: usize,
 ) -> (ChemGraph, usize, usize) {
+    let (sub, chosen_idx, total, _) =
+        extract_active_molecule_subgraph_with_map(graph, selected_atoms, active_component_idx);
+    (sub, chosen_idx, total)
+}
+
+pub fn extract_active_molecule_subgraph_with_map(
+    graph: &ChemGraph,
+    selected_atoms: &BTreeSet<u32>,
+    active_component_idx: usize,
+) -> (ChemGraph, usize, usize, Vec<usize>) {
     if graph.atoms.is_empty() {
-        return (RenderScene::new(), 0, 0);
+        return (RenderScene::new(), 0, 0, Vec::new());
     }
     let comps = scene_connected_components(graph);
     let total = comps.len();
@@ -4493,13 +4552,15 @@ pub fn extract_active_molecule_subgraph(
         active_component_idx.min(total.saturating_sub(1))
     };
     let Some(comp) = comps.get(chosen_idx) else {
-        return (RenderScene::new(), 0, 0);
+        return (RenderScene::new(), 0, 0, Vec::new());
     };
     let mut sub = RenderScene::new();
     let mut remap: BTreeMap<usize, usize> = BTreeMap::new();
+    let mut local_to_canvas: Vec<usize> = Vec::with_capacity(comp.len());
     for &old_i in comp {
         if let Some(a) = graph.atoms.get(old_i) {
             remap.insert(old_i, sub.atoms.len());
+            local_to_canvas.push(old_i);
             sub.atoms.push(a.clone());
         }
     }
@@ -4518,7 +4579,7 @@ pub fn extract_active_molecule_subgraph(
             sub.bonds.push(nbnd);
         }
     }
-    (sub, chosen_idx, total)
+    (sub, chosen_idx, total, local_to_canvas)
 }
 
 pub fn predict_builtin_nmr_1h_13c(

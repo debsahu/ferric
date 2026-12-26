@@ -4371,16 +4371,30 @@ impl NmrWorkbenchApp {
                 }
             }
             WorkbenchMode::SmallMolecule => {
+                let returning_from_sketcher = self.workbench_mode == WorkbenchMode::SmallMolecule
+                    && !self.octet_app.show_unified_workbench;
                 self.show_stack1d_panel = false;
                 self.show_mol3d_viewport = false;
                 self.show_strips_dock = false;
                 match self.small_molecule_view {
                     SmallMoleculeView::Workbench => {
+                        let prev_sig = self
+                            .stack1d_panel
+                            .active_structure_molecule
+                            .as_ref()
+                            .map(Stack1dState::hash_ordered_molecule);
+                        let cur_sig = Stack1dState::current_octet_structure_sig(&self.octet_app);
+                        let active_mol_changed = prev_sig != cur_sig;
                         self.workspace_mode = WorkspaceMode::OctetChem;
                         self.octet_app.show_unified_workbench = true;
                         self.octet_app.show_right_drawer = false;
                         self.stack1d_panel.small_mol_3zone_mode = true;
-                        self.stack1d_panel.show_predicted_overlay = true;
+                        if !returning_from_sketcher {
+                            self.stack1d_panel.show_predicted_overlay = true;
+                        }
+                        if active_mol_changed {
+                            self.octet_app.recompute_live_analytics();
+                        }
                         if self.stack1d_panel.traces.is_empty()
                             && !self.octet_app.cached_1h.is_empty()
                         {
@@ -4391,6 +4405,9 @@ impl NmrWorkbenchApp {
                                 &self.octet_app,
                                 &[],
                             );
+                        if active_mol_changed || returning_from_sketcher {
+                            self.refresh_predicted_overlay_after_molecule_change();
+                        }
                         self.status_msg = "Small molecule mode — 3-zone QM workbench".to_string();
                     }
                     SmallMoleculeView::Sketcher => {
@@ -40192,5 +40209,350 @@ save_\n";
         assert!(list_ext(&dir, "peaks").is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_r6_s1_s2_m1_m2_snapshot_guard_and_multifragment_mapping() {
+        use eframe::egui;
+        use nmr_core::nmr1d::{Experiment1DKind, Spectrum1D};
+        use nmr_core::project::{
+            load_project_bytes, ProjectKind, StorageMode, DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+        };
+        use nmr_core::spectrum::AxisPpm;
+        use nmr_gui::chem_canvas::largest_component_index;
+        use nmr_gui::project_bridge::{
+            apply_project_to_workbench, create_share_link_from_workbench,
+            project_from_share_fragment, SmallMolSnapshot,
+        };
+        use nmr_gui::project_hub_modal::{ProjectHubUiCommand, SaveProjectRequest};
+        use nmr_gui::stack1d_panel::Stack1dState;
+
+        let make_1h_spec = |name: &str, peaks: &[(f64, f64)]| -> Spectrum1D {
+            let n = 4096;
+            let axis = AxisPpm::from_bounds("1H", n, 10.0, 0.0, 500.0);
+            let mut y = vec![0.0_f64; n];
+            for (i, y_slot) in y.iter_mut().enumerate() {
+                let p = 10.0 - (i as f64) * 10.0 / ((n - 1) as f64);
+                for &(c, a) in peaks {
+                    let dx = (p - c) / 0.008;
+                    *y_slot += a / (1.0 + dx * dx);
+                }
+            }
+            Spectrum1D::new(name.to_string(), Experiment1DKind::Proton1D, axis, y, None)
+        };
+
+        let ctx = egui::Context::default();
+        let dir = std::env::temp_dir().join(format!("ferric_r6_s1s2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // === S1: Persist fit_structure_smiles & fit_structure_sig across .ferric, share links, and legacy JSON ===
+        let mut app = super::NmrWorkbenchApp::default();
+        app.load_text_in_memory("CCOC(=O)c1ccccc1\n", "ethyl_benzoate.smi");
+        let spec = make_1h_spec(
+            "ethyl_benzoate_1h",
+            &[(8.05, 2.0), (7.50, 3.0), (4.37, 2.0), (1.37, 3.0)],
+        );
+        app.stack1d_panel.load_user_spectra(vec![spec]);
+        app.stack1d_panel.small_mol_3zone_mode = true;
+        app.octet_app.recompute_live_analytics();
+        app.stack1d_panel.last_synced_octet_revision = 0;
+        app.stack1d_panel
+            .sync_from_octet_workbench(&app.octet_app, &[]);
+        let refined = app.stack1d_panel.refine_all_signals_with_qm();
+        assert!(
+            refined > 0,
+            "expected refined signals on ethyl benzoate, got {refined}"
+        );
+        let orig_smi = app.stack1d_panel.fit_structure_smiles.clone();
+        let orig_sig = app.stack1d_panel.fit_structure_sig;
+        assert!(orig_smi.is_some() && orig_sig.is_some());
+
+        // Save as .ferric via SaveNow and reopen in fresh app
+        let ferric_path = dir.join("eb_refined.ferric");
+        app.save_target_override = Some(ferric_path.clone());
+        let save_req = SaveProjectRequest {
+            title: "EB Refined".to_string(),
+            description: String::new(),
+            authors: vec![],
+            tags: vec![],
+            kind: ProjectKind::Project,
+            storage_mode: StorageMode::AutoHybrid {
+                max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+            },
+            lossy_bit_grooming: false,
+            keep_mantissa_bits: nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+            sanitize_for_blind_review: false,
+            suggested_filename: "eb_refined.ferric".to_string(),
+        };
+        app.handle_project_hub_command(&ctx, ProjectHubUiCommand::SaveNow(save_req));
+        let proj = load_project_bytes(&std::fs::read(&ferric_path).unwrap()).unwrap();
+
+        let mut app_reopen = super::NmrWorkbenchApp::default();
+        app_reopen
+            .apply_loaded_ferric_project(&proj, Some(ferric_path.clone()), false)
+            .unwrap();
+        assert_eq!(app_reopen.stack1d_panel.fit_structure_smiles, orig_smi);
+        assert_eq!(app_reopen.stack1d_panel.fit_structure_sig, orig_sig);
+
+        // Load decanol over reopened project -> 0 atoms highlighted & Refine all refuses
+        app_reopen.load_text_in_memory("CCCCCCCCCCO\n", "decanol.smi");
+        assert!(
+            !app_reopen
+                .stack1d_panel
+                .fitted_signals_match_structure(&app_reopen.octet_app),
+            "S1: decanol must NOT match reopened ethyl benzoate fits"
+        );
+        for i in 0..app_reopen.stack1d_panel.fitted_signals.len() {
+            app_reopen
+                .stack1d_panel
+                .select_signal_and_cross_highlight(i, &mut app_reopen.octet_app);
+            assert!(
+                app_reopen.stack1d_panel.highlighted_atom_indices.is_empty(),
+                "S1: fit {i} must highlight 0 atoms on decanol"
+            );
+            assert!(app_reopen.octet_app.highlighted_nmr_atoms.is_empty());
+        }
+        let decanol_refined = app_reopen.stack1d_panel.refine_all_signals_with_qm();
+        assert_eq!(
+            decanol_refined, 0,
+            "S1: Refine all must refuse mismatched decanol"
+        );
+        assert!(
+            app_reopen
+                .stack1d_panel
+                .status_message
+                .contains("earlier structure"),
+            "S1: expected mismatch warning, got: {}",
+            app_reopen.stack1d_panel.status_message
+        );
+
+        // Load reordered ester over reopened project -> 0 atoms highlighted
+        let mut app_reord = super::NmrWorkbenchApp::default();
+        app_reord
+            .apply_loaded_ferric_project(&proj, Some(ferric_path), false)
+            .unwrap();
+        app_reord.load_text_in_memory("c1ccccc1C(=O)OCC\n", "reordered_eb.smi");
+        assert!(
+            !app_reord
+                .stack1d_panel
+                .fitted_signals_match_structure(&app_reord.octet_app),
+            "S1: reordered ester must NOT match reopened ethyl benzoate fits"
+        );
+        for i in 0..app_reord.stack1d_panel.fitted_signals.len() {
+            app_reord
+                .stack1d_panel
+                .select_signal_and_cross_highlight(i, &mut app_reord.octet_app);
+            assert!(app_reord.stack1d_panel.highlighted_atom_indices.is_empty());
+        }
+
+        // Share link round-trip preserves fit_structure_smiles & fit_structure_sig
+        let share_out = create_share_link_from_workbench(
+            "https://ferric.nmr/",
+            &app.session.state,
+            &app.stack1d_panel,
+            &app.octet_app,
+            "Share EB",
+            true,
+        )
+        .unwrap();
+        let share_back = project_from_share_fragment(&share_out.fragment).unwrap();
+        let share_snap =
+            SmallMolSnapshot::from_json_value(share_back.small_molecule.as_ref().unwrap()).unwrap();
+        assert_eq!(share_snap.fit_structure_smiles, orig_smi);
+        assert_eq!(share_snap.fit_structure_sig, orig_sig);
+
+        // Older snapshot JSON missing both fields derives them on open, then blocks decanol
+        let mut legacy_proj = proj.clone();
+        if let Some(serde_json::Value::Object(ref mut obj)) = legacy_proj.small_molecule {
+            obj.remove("fit_structure_smiles");
+            obj.remove("fit_structure_sig");
+        }
+        let mut app_legacy = super::NmrWorkbenchApp::default();
+        apply_project_to_workbench(
+            &legacy_proj,
+            &mut app_legacy.session.state,
+            &mut app_legacy.stack1d_panel,
+            &mut app_legacy.octet_app,
+        )
+        .unwrap();
+        assert_eq!(app_legacy.stack1d_panel.fit_structure_smiles, orig_smi);
+        assert_eq!(app_legacy.stack1d_panel.fit_structure_sig, orig_sig);
+        app_legacy.load_text_in_memory("CCCCCCCCCCO\n", "decanol.smi");
+        assert!(!app_legacy
+            .stack1d_panel
+            .fitted_signals_match_structure(&app_legacy.octet_app));
+
+        // Direct guard: missing fields with refined fits MUST NOT match
+        let mut unguarded = app.stack1d_panel.clone();
+        unguarded.fit_structure_smiles = None;
+        unguarded.fit_structure_sig = None;
+        assert!(!unguarded.fitted_signals_match_structure(&app.octet_app));
+
+        // === S2: Bidirectional local <-> canvas atom index mapping on O.CCOC(=O)c1ccccc1 ===
+        let mut app_mf = super::NmrWorkbenchApp::default();
+        app_mf.load_text_in_memory("O.CCOC(=O)c1ccccc1\n", "water_eb.smi");
+        // M1 also verified here: ester (component 1) is larger than water (component 0)
+        assert_eq!(
+            app_mf.octet_app.active_molecule_index, 1,
+            "M1: O.CCOC(=O)c1ccccc1 must default to ester (component 1)"
+        );
+        assert_eq!(app_mf.octet_app.scene.atoms[0].label, "O");
+        let l2c = app_mf.octet_app.active_molecule_local_to_canvas_map();
+        assert!(!l2c.contains(&0), "ester map must not include water atom 0");
+        let spec_mf = make_1h_spec(
+            "water_eb_1h",
+            &[(8.05, 2.0), (7.50, 3.0), (4.37, 2.0), (1.37, 3.0)],
+        );
+        app_mf.stack1d_panel.load_user_spectra(vec![spec_mf]);
+        app_mf.stack1d_panel.small_mol_3zone_mode = true;
+        app_mf.octet_app.recompute_live_analytics();
+        app_mf.stack1d_panel.last_synced_octet_revision = 0;
+        app_mf
+            .stack1d_panel
+            .sync_from_octet_workbench(&app_mf.octet_app, &[]);
+        let mf_refined = app_mf.stack1d_panel.refine_all_signals_with_qm();
+        assert!(mf_refined > 0);
+        for i in 0..app_mf.stack1d_panel.fitted_signals.len() {
+            app_mf
+                .stack1d_panel
+                .select_signal_and_cross_highlight(i, &mut app_mf.octet_app);
+            assert!(
+                !app_mf.stack1d_panel.highlighted_atom_indices.contains(&0),
+                "S2: signal {i} ({:.2} ppm) must NEVER highlight water atom 0",
+                app_mf.stack1d_panel.fitted_signals[i].center_ppm
+            );
+            for &ci in &app_mf.stack1d_panel.highlighted_atom_indices {
+                assert!(
+                    l2c.contains(&ci),
+                    "S2: highlighted canvas atom {ci} must belong to active ester"
+                );
+                assert_eq!(
+                    app_mf.octet_app.scene.atoms[ci].label, "C",
+                    "S2: CH signal must highlight a carbon atom"
+                );
+            }
+        }
+        // Highlighting CH3 signal (~1.37 ppm) highlights ester methyl C (bonded to 1 heavy atom)
+        let ch3_idx = app_mf
+            .stack1d_panel
+            .fitted_signals
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| {
+                (a.center_ppm - 1.37)
+                    .abs()
+                    .total_cmp(&(b.center_ppm - 1.37).abs())
+            })
+            .map(|(i, _)| i)
+            .unwrap();
+        app_mf
+            .stack1d_panel
+            .select_signal_and_cross_highlight(ch3_idx, &mut app_mf.octet_app);
+        let ch3_canvas_ai = app_mf.stack1d_panel.highlighted_atom_indices[0];
+        let ch3_deg = app_mf
+            .octet_app
+            .scene
+            .bonds
+            .iter()
+            .filter(|b| b.a == ch3_canvas_ai || b.b == ch3_canvas_ai)
+            .count();
+        assert_eq!(ch3_deg, 1, "S2: 1.37 ppm CH3 must map to terminal methyl C");
+
+        // highlight_from_atom on CH3 canvas atom selects ch3_idx; water oxygen (0) selects nothing
+        app_mf
+            .stack1d_panel
+            .highlight_from_atom(ch3_canvas_ai, &mut app_mf.octet_app);
+        assert_eq!(app_mf.stack1d_panel.selected_signal_idx, Some(ch3_idx));
+        app_mf.stack1d_panel.selected_signal_idx = None;
+        app_mf.stack1d_panel.selected_cross_peak_idx = None;
+        app_mf
+            .stack1d_panel
+            .highlight_from_atom(0, &mut app_mf.octet_app);
+        assert_eq!(
+            app_mf.stack1d_panel.selected_signal_idx, None,
+            "S2: water atom 0 must select no ester signal"
+        );
+        assert_eq!(
+            app_mf.stack1d_panel.selected_cross_peak_idx, None,
+            "S2: water atom 0 must select no ester cross-peak"
+        );
+
+        // highlight_from_cross_peak never highlights atom 0
+        for cp_i in 0..app_mf.stack1d_panel.cross_peaks_2d.len() {
+            app_mf
+                .stack1d_panel
+                .highlight_from_cross_peak(cp_i, &mut app_mf.octet_app);
+            assert!(
+                !app_mf.stack1d_panel.highlighted_atom_indices.contains(&0),
+                "S2: cross-peak {cp_i} must never highlight water atom 0"
+            );
+        }
+
+        // === M1: Salt default active fragment & tie-break ===
+        let mut app_salt = super::NmrWorkbenchApp::default();
+        app_salt.load_text_in_memory("[Na+].CC(=O)[O-]\n", "na_acetate.smi");
+        assert_eq!(
+            app_salt.octet_app.active_molecule_index, 1,
+            "M1: [Na+].CC(=O)[O-] must default to acetate (component 1)"
+        );
+        let tie_mol = nmr_core::chem_mol::parse_smiles("CO.CC").unwrap();
+        let tie_sc = super::CoreChemBackendAdapter::mol_with_cip_to_scene(tie_mol);
+        assert_eq!(largest_component_index(&tie_sc), 0);
+
+        // === M2: Switching active_molecule_index in Sketcher and returning refreshes HSQC & predicted overlay without clobbering refined fits ===
+        let mut app_m2 = super::NmrWorkbenchApp::default();
+        app_m2.load_text_in_memory("O.CCOC(=O)c1ccccc1\n", "m2_water_eb.smi");
+        app_m2.octet_app.active_molecule_index = 0; // force water first
+        app_m2.octet_app.recompute_live_analytics();
+        app_m2.stack1d_panel.show_predicted_overlay = true;
+        app_m2.refresh_predicted_overlay_after_molecule_change();
+        app_m2
+            .stack1d_panel
+            .sync_from_octet_workbench(&app_m2.octet_app, &[]);
+        let water_cp_count = app_m2.stack1d_panel.cross_peaks_2d.len();
+        assert_eq!(water_cp_count, 0, "water has 0 CH HSQC cross-peaks");
+        let saved_refined_ppm = 1.37_f64;
+        app_m2
+            .stack1d_panel
+            .fitted_signals
+            .push(nmr_gui::stack1d_panel::FittedSignalRecord {
+                signal_id: "foreign_ref".to_string(),
+                center_ppm: saved_refined_ppm,
+                qm_refined: true,
+                ..Default::default()
+            });
+        // Switch to Sketcher, select ester (1), return to Workbench
+        app_m2.small_molecule_view = super::SmallMoleculeView::Sketcher;
+        app_m2.set_workbench_mode(super::WorkbenchMode::SmallMolecule);
+        app_m2.octet_app.active_molecule_index = 1;
+        app_m2.octet_app.recompute_live_analytics();
+        app_m2.small_molecule_view = super::SmallMoleculeView::Workbench;
+        app_m2.set_workbench_mode(super::WorkbenchMode::SmallMolecule);
+        assert!(
+            !app_m2.stack1d_panel.cross_peaks_2d.is_empty(),
+            "M2: returning from Sketcher with ester selected must refresh HSQC cross-peaks"
+        );
+        assert!(
+            app_m2
+                .stack1d_panel
+                .fitted_signals
+                .iter()
+                .any(|s| s.signal_id == "foreign_ref" && s.qm_refined),
+            "M2: returning from Sketcher must preserve refined fits"
+        );
+        // Verify M2 respects show_predicted_overlay == false when returning from Sketcher
+        app_m2.stack1d_panel.show_predicted_overlay = false;
+        app_m2.small_molecule_view = super::SmallMoleculeView::Sketcher;
+        app_m2.set_workbench_mode(super::WorkbenchMode::SmallMolecule);
+        app_m2.small_molecule_view = super::SmallMoleculeView::Workbench;
+        app_m2.set_workbench_mode(super::WorkbenchMode::SmallMolecule);
+        assert!(
+            !app_m2.stack1d_panel.show_predicted_overlay,
+            "M2: returning from Sketcher must keep show_predicted_overlay disabled"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = Stack1dState::default();
     }
 }

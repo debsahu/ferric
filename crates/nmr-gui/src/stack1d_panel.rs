@@ -4050,7 +4050,7 @@ pub struct Stack1dState {
     pub structure_h_topology: Option<StructureHTopology>,
     /// Cached molecular graph (`Molecule`) synchronized from `ChemDrawPanel` for whole-molecule
     /// symmetry-constrained QM fitting (`fit_whole_molecule_1d`).
-    active_structure_molecule: Option<Molecule>,
+    pub active_structure_molecule: Option<Molecule>,
     /// Cached hit rectangles from the most recent rendered peak-flag layout (`placed_peaks`),
     /// `(peak_idx, matched_multiplet_sig_idx, label_hit_rect, delete_btn_rect)`,
     /// ensuring click/drag hit testing matches exact drawn positions after obstacle avoidance.
@@ -6705,9 +6705,6 @@ impl Stack1dState {
         }
         self.push_zoom_window(z_lo, z_hi);
         self.fit_y_to_region(sig.lo_ppm - 0.5 * pad, sig.hi_ppm + 0.5 * pad);
-        if !sig.atom_indices.is_empty() {
-            self.highlighted_atom_indices = sig.atom_indices.clone();
-        }
         self.status_message = format!(
             "Zoomed to signal {} @ {:.3} ppm ({})",
             sig.atom_label, sig.center_ppm, sig.multiplicity
@@ -9054,7 +9051,7 @@ impl Stack1dState {
 
     /// FNV-1a 64-bit hash of the exact ordered atoms and bonds of `mol` (`S2`).
     /// Sensitive to atom-index permutations even when canonical SMILES are identical.
-    fn hash_ordered_molecule(mol: &Molecule) -> u64 {
+    pub fn hash_ordered_molecule(mol: &Molecule) -> u64 {
         let mut h: u64 = 0xcbf2_9ce4_8422_2325;
         let mut feed = |bytes: &[u8]| {
             for &b in bytes {
@@ -9109,13 +9106,14 @@ impl Stack1dState {
         let Some(ref mol) = self.active_structure_molecule else {
             return true;
         };
+        let has_refined = self.fitted_signals.iter().any(|s| s.qm_refined);
         let smiles_ok = match self.fit_structure_smiles.as_deref() {
             Some(fit_smi) => write_canonical_smiles(mol) == fit_smi,
-            None => true,
+            None => !has_refined,
         };
         let sig_ok = match self.fit_structure_sig {
             Some(fit_sig) => Self::hash_ordered_molecule(mol) == fit_sig,
-            None => true,
+            None => !has_refined,
         };
         smiles_ok && sig_ok
     }
@@ -9130,21 +9128,20 @@ impl Stack1dState {
     /// True when the current `octet` structure (canonical SMILES AND exact atom ordering) matches
     /// the structure `fitted_signals` belong to (`S1` / `S2`).
     pub fn fitted_signals_match_structure(&self, octet: &ChemDrawPanel) -> bool {
-        let smiles_ok = match (
-            self.fit_structure_smiles.as_deref(),
-            Self::current_octet_canonical_smiles(octet),
-        ) {
+        let cur_smi = Self::current_octet_canonical_smiles(octet);
+        let cur_sig = Self::current_octet_structure_sig(octet);
+        let has_refined = self.fitted_signals.iter().any(|s| s.qm_refined);
+        let smiles_ok = match (self.fit_structure_smiles.as_deref(), cur_smi.as_deref()) {
             (Some(fit_smi), Some(cur_smi)) => fit_smi == cur_smi,
             (Some(_), None) => false,
-            _ => true,
+            (None, Some(_)) => !has_refined,
+            (None, None) => true,
         };
-        let sig_ok = match (
-            self.fit_structure_sig,
-            Self::current_octet_structure_sig(octet),
-        ) {
+        let sig_ok = match (self.fit_structure_sig, cur_sig) {
             (Some(fit_sig), Some(cur_sig)) => fit_sig == cur_sig,
             (Some(_), None) => false,
-            _ => true,
+            (None, Some(_)) => !has_refined,
+            (None, None) => true,
         };
         smiles_ok && sig_ok
     }
@@ -9161,9 +9158,10 @@ impl Stack1dState {
         };
         let struct_matches = self.fitted_signals_match_structure(octet);
         if struct_matches {
-            self.highlighted_atom_indices = sig.atom_indices.clone();
-            octet.highlighted_nmr_atoms = sig.atom_indices.iter().copied().collect();
-            octet.hovered_atom_idx = sig.atom_indices.first().copied();
+            let canvas_atoms = octet.active_local_atoms_to_canvas(&sig.atom_indices);
+            self.highlighted_atom_indices = canvas_atoms.clone();
+            octet.highlighted_nmr_atoms = canvas_atoms.iter().copied().collect();
+            octet.hovered_atom_idx = canvas_atoms.first().copied();
             self.selected_cross_peak_idx = self.cross_peaks_2d.iter().position(|cp| {
                 cp.atom_indices.iter().any(|a| sig.atom_indices.contains(a))
                     || (cp.f2_ppm - sig.center_ppm).abs() <= 0.12
@@ -9189,44 +9187,49 @@ impl Stack1dState {
         octet.hovered_peak_idx = self.selected_peak_idx;
     }
 
-    /// Bidirectional link: given a 2D atom index, highlight matching 1D peaks, fitted signals,
-    /// and 2D cross-peaks.
+    /// Bidirectional link: given a whole-canvas 2D atom index, highlight matching 1D peaks,
+    /// fitted signals, and 2D cross-peaks (converting to active-molecule local numbering).
     pub fn highlight_from_atom(&mut self, atom_idx: usize, octet: &mut ChemDrawPanel) {
         self.highlighted_atom_indices = vec![atom_idx];
         octet.hovered_atom_idx = Some(atom_idx);
         octet.highlighted_nmr_atoms.clear();
         octet.highlighted_nmr_atoms.insert(atom_idx);
+        let local_idx = octet.canvas_atom_to_active_local(atom_idx);
         if self.fitted_signals_match_structure(octet) {
-            if let Some(sig_idx) = self
-                .fitted_signals
-                .iter()
-                .position(|s| s.atom_indices.contains(&atom_idx))
-            {
-                self.selected_signal_idx = Some(sig_idx);
-                let center = self.fitted_signals[sig_idx].center_ppm;
-                self.selected_peak_idx = self
-                    .picked_peaks
+            if let Some(li) = local_idx {
+                if let Some(sig_idx) = self
+                    .fitted_signals
                     .iter()
-                    .position(|pk| (pk.ppm - center).abs() <= 0.15);
-                octet.hovered_peak_idx = self.selected_peak_idx;
+                    .position(|s| s.atom_indices.contains(&li))
+                {
+                    self.selected_signal_idx = Some(sig_idx);
+                    let center = self.fitted_signals[sig_idx].center_ppm;
+                    self.selected_peak_idx = self
+                        .picked_peaks
+                        .iter()
+                        .position(|pk| (pk.ppm - center).abs() <= 0.15);
+                    octet.hovered_peak_idx = self.selected_peak_idx;
+                }
             }
         }
-        self.selected_cross_peak_idx = self
-            .cross_peaks_2d
-            .iter()
-            .position(|cp| cp.atom_indices.contains(&atom_idx));
+        self.selected_cross_peak_idx = local_idx.and_then(|li| {
+            self.cross_peaks_2d
+                .iter()
+                .position(|cp| cp.atom_indices.contains(&li))
+        });
     }
 
-    /// Bidirectional link: given a 2D HSQC cross-peak index, highlight its 2D atoms, 1D peaks,
-    /// and fitted signal.
+    /// Bidirectional link: given a 2D HSQC cross-peak index, highlight its 2D atoms (mapped to
+    /// whole-canvas numbering), 1D peaks, and fitted signal.
     pub fn highlight_from_cross_peak(&mut self, cp_idx: usize, octet: &mut ChemDrawPanel) {
         self.selected_cross_peak_idx = Some(cp_idx);
         let Some(cp) = self.cross_peaks_2d.get(cp_idx).cloned() else {
             return;
         };
-        self.highlighted_atom_indices = cp.atom_indices.clone();
-        octet.highlighted_nmr_atoms = cp.atom_indices.iter().copied().collect();
-        octet.hovered_atom_idx = cp.atom_indices.first().copied();
+        let canvas_atoms = octet.active_local_atoms_to_canvas(&cp.atom_indices);
+        self.highlighted_atom_indices = canvas_atoms.clone();
+        octet.highlighted_nmr_atoms = canvas_atoms.iter().copied().collect();
+        octet.hovered_atom_idx = canvas_atoms.first().copied();
         self.selected_peak_idx = self
             .picked_peaks
             .iter()
@@ -9303,6 +9306,7 @@ impl Stack1dState {
             .any(|t| crate::workbook::trace_1d_nucleus(t) == "1H");
         let protect_1h_on_non_1h = self.active_trace_is_non_1h() && has_1h_trace;
 
+        let local_to_canvas = octet.active_molecule_local_to_canvas_map();
         if !external_cross_peaks.is_empty() {
             self.cross_peaks_2d = external_cross_peaks.to_vec();
         } else if (!protect_1h_on_non_1h
@@ -9319,8 +9323,9 @@ impl Stack1dState {
                     let label = hs
                         .atom_indices
                         .first()
-                        .and_then(|&ai| octet.scene.atoms.get(ai))
-                        .map(|a| format!("{}{}:CH", a.label, hs.atom_indices[0] + 1))
+                        .and_then(|&li| local_to_canvas.get(li).copied())
+                        .and_then(|ci| octet.scene.atoms.get(ci).map(|a| (a, ci)))
+                        .map(|(a, ci)| format!("{}{}:CH", a.label, ci + 1))
                         .unwrap_or_else(|| format!("HSQC-{}", hi + 1));
                     hsqc.push(CrossPeak2dLink {
                         id: format!("hsqc_{}", hi),
@@ -9442,13 +9447,16 @@ impl Stack1dState {
                                 .and_then(|pi| octet.cached_1h.get(pi))
                                 .and_then(|hs| {
                                     hs.assignment_label.clone().or_else(|| {
-                                        hs.atom_indices.first().and_then(|&ai| {
-                                            octet
-                                                .scene
-                                                .atoms
-                                                .get(ai)
-                                                .map(|a| format!("{}{}", a.label, ai + 1))
-                                        })
+                                        hs.atom_indices
+                                            .first()
+                                            .and_then(|&li| local_to_canvas.get(li).copied())
+                                            .and_then(|ci| {
+                                                octet
+                                                    .scene
+                                                    .atoms
+                                                    .get(ci)
+                                                    .map(|a| format!("{}{}", a.label, ci + 1))
+                                            })
                                     })
                                 })
                         })
@@ -9517,8 +9525,9 @@ impl Stack1dState {
                     let atom_label = hs
                         .atom_indices
                         .first()
-                        .and_then(|&ai| octet.scene.atoms.get(ai))
-                        .map(|a| format!("{}{}", a.label, hs.atom_indices[0] + 1))
+                        .and_then(|&li| local_to_canvas.get(li).copied())
+                        .and_then(|ci| octet.scene.atoms.get(ci).map(|a| (a, ci)))
+                        .map(|(a, ci)| format!("{}{}", a.label, ci + 1))
                         .unwrap_or_else(|| format!("H-{}", hi + 1));
                     let mut sig = FittedSignalRecord {
                         signal_id: format!("pred_sig_{hi}"),
@@ -9631,19 +9640,21 @@ impl Stack1dState {
             if !self.highlighted_atom_indices.contains(&ai) {
                 self.highlighted_atom_indices = vec![ai];
             }
-            if let Some(cp_i) = self
-                .cross_peaks_2d
-                .iter()
-                .position(|cp| cp.atom_indices.contains(&ai))
-            {
-                self.hovered_cross_peak_idx = Some(cp_i);
-            }
-            if let Some(sig_i) = self
-                .fitted_signals
-                .iter()
-                .position(|s| s.atom_indices.contains(&ai))
-            {
-                self.selected_signal_idx = Some(sig_i);
+            if let Some(li) = octet.canvas_atom_to_active_local(ai) {
+                if let Some(cp_i) = self
+                    .cross_peaks_2d
+                    .iter()
+                    .position(|cp| cp.atom_indices.contains(&li))
+                {
+                    self.hovered_cross_peak_idx = Some(cp_i);
+                }
+                if let Some(sig_i) = self
+                    .fitted_signals
+                    .iter()
+                    .position(|s| s.atom_indices.contains(&li))
+                {
+                    self.selected_signal_idx = Some(sig_i);
+                }
             }
         }
     }
@@ -13715,10 +13726,14 @@ fn render_assignments_inspector_tab(
         });
 
     if let Some(atoms) = highlight_atoms {
-        state.highlighted_atom_indices = atoms.clone();
+        let canvas_atoms = octet_opt
+            .as_deref()
+            .map(|o| o.active_local_atoms_to_canvas(&atoms))
+            .unwrap_or_else(|| atoms.clone());
+        state.highlighted_atom_indices = canvas_atoms.clone();
         if let Some(octet) = octet_opt {
-            octet.highlighted_nmr_atoms = atoms.iter().copied().collect();
-            octet.hovered_atom_idx = atoms.first().copied();
+            octet.highlighted_nmr_atoms = canvas_atoms.iter().copied().collect();
+            octet.hovered_atom_idx = canvas_atoms.first().copied();
         }
     }
     if let Some(p) = zoom_ppm {
@@ -13779,31 +13794,35 @@ fn render_simulation_inspector_tab(
                             ui.label(egui::RichText::new(hdr).size(11.5).strong());
                         }
                         ui.end_row();
+                        let local_to_canvas = octet.active_molecule_local_to_canvas_map();
                         for (nuc, list) in [("1H", &octet.cached_1h), ("13C", &octet.cached_13c)] {
                             for s in list {
                                 let at_lbl = s
                                     .atom_indices
                                     .iter()
-                                    .map(|&ai| {
-                                        octet
-                                            .scene
-                                            .atoms
-                                            .get(ai)
-                                            .map(|a| format!("{}{}", a.label, ai + 1))
-                                            .unwrap_or_else(|| format!("#{}", ai + 1))
+                                    .map(|&li| {
+                                        let ci = local_to_canvas.get(li).copied();
+                                        ci.and_then(|idx| {
+                                            octet.scene.atoms.get(idx).map(|a| (a, idx))
+                                        })
+                                        .map(|(a, idx)| format!("{}{}", a.label, idx + 1))
+                                        .unwrap_or_else(|| format!("#{}", li + 1))
                                     })
                                     .collect::<Vec<_>>()
                                     .join(",");
+                                let is_sel = s.atom_indices.iter().any(|&li| {
+                                    state.highlighted_atom_indices.iter().any(|&ci| {
+                                        octet.canvas_atom_to_active_local(ci) == Some(li)
+                                    })
+                                });
                                 if ui
-                                    .selectable_label(
-                                        s.atom_indices
-                                            .iter()
-                                            .any(|a| state.highlighted_atom_indices.contains(a)),
-                                        egui::RichText::new(nuc).size(11.5),
-                                    )
+                                    .selectable_label(is_sel, egui::RichText::new(nuc).size(11.5))
                                     .clicked()
                                 {
-                                    click_atom = s.atom_indices.first().copied();
+                                    click_atom = s
+                                        .atom_indices
+                                        .first()
+                                        .and_then(|&li| local_to_canvas.get(li).copied());
                                 }
                                 ui.label(egui::RichText::new(at_lbl).size(11.5));
                                 ui.label(
@@ -14312,16 +14331,18 @@ fn draw_2d_hsqc_mini_panel(
         state.hovered_cross_peak_idx = hovered_cp;
     }
 
+    let local_hl: Vec<usize> = state
+        .highlighted_atom_indices
+        .iter()
+        .filter_map(|&ci| octet.canvas_atom_to_active_local(ci))
+        .collect();
     let marker_painter = painter.with_clip_rect(plot);
     for (i, cp) in state.cross_peaks_2d.iter().enumerate() {
         let p = to_scr(cp.f2_ppm, cp.f1_ppm);
         state
             .last_hsqc_marker_rects
             .push(egui::Rect::from_center_size(p, egui::vec2(10.0, 10.0)));
-        let atom_hl = cp
-            .atom_indices
-            .iter()
-            .any(|a| state.highlighted_atom_indices.contains(a));
+        let atom_hl = cp.atom_indices.iter().any(|a| local_hl.contains(a));
         let is_hl = atom_hl
             || state.selected_cross_peak_idx == Some(i)
             || state.hovered_cross_peak_idx == Some(i);

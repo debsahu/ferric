@@ -466,6 +466,9 @@ fn test_t30_3_3zone_workbench_overlays_bidirectional_links_and_qm_refine_signed_
         integral: 3.0,
         ..Default::default()
     }];
+    stack.active_structure_molecule = Stack1dState::current_octet_active_molecule(&octet);
+    stack.fit_structure_smiles = Stack1dState::current_octet_canonical_smiles(&octet);
+    stack.fit_structure_sig = Stack1dState::current_octet_structure_sig(&octet);
 
     let fit_res = stack
         .fit_qm_spin_system_in_window(
@@ -825,6 +828,9 @@ fn test_t30_6_and_t30_7_mcp_lasso_evidence_roundtrip_and_gui_dossier_html_pdf() 
         integral: 3.0,
         ..Default::default()
     }];
+    stack.active_structure_molecule = Stack1dState::current_octet_active_molecule(&octet);
+    stack.fit_structure_smiles = Stack1dState::current_octet_canonical_smiles(&octet);
+    stack.fit_structure_sig = Stack1dState::current_octet_structure_sig(&octet);
     let fit_res = stack
         .fit_qm_spin_system_in_window(
             0,
