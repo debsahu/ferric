@@ -36,7 +36,7 @@ use nmr_core::chem_analyt::elucidation::{
     ScoringConfig, SuggestionConfig,
 };
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
-    assess_hetero_calibration, embedded_hetero_gnn_total_bytes,
+    assess_hetero_calibration_with_warning, embedded_hetero_gnn_total_bytes,
     predict_all_heteronucleus_shifts_in_solvent, HeteroNucleus, HeteroShiftPrediction,
     NMREXP_CANONICAL_LICENSE, NMREXP_GNN_SOURCE_TAG, NMREXP_RULE_SOURCE_TAG, NMREXP_SOURCE_DOI,
 };
@@ -145,7 +145,7 @@ pub struct ElucidationPanelState {
     pub hetero_solvent: String,
     pub hetero_predictions: Vec<HeteroShiftPrediction>,
     pub hetero_uncertainty_calibrated: bool,
-    pub hetero_calibration_note: &'static str,
+    pub hetero_calibration_note: String,
     pub hetero_error: Option<String>,
     pub nmrexp_state: LazyModelState,
     // --- Tab 3: 3D Conformer DP4/DP4+ ---
@@ -179,7 +179,7 @@ impl ElucidationPanelState {
             hetero_solvent: "CDCl3".to_string(),
             hetero_predictions: Vec::new(),
             hetero_uncertainty_calibrated: false,
-            hetero_calibration_note: HETERO_RULE_NOTE,
+            hetero_calibration_note: HETERO_RULE_NOTE.to_string(),
             hetero_error: None,
             nmrexp_state: LazyModelState::NotLoaded,
             dp4_temp_k: DEFAULT_TEMPERATURE_K,
@@ -327,7 +327,7 @@ impl ElucidationPanelState {
         if trimmed.is_empty() {
             self.hetero_predictions.clear();
             self.hetero_uncertainty_calibrated = false;
-            self.hetero_calibration_note = HETERO_RULE_NOTE;
+            self.hetero_calibration_note = HETERO_RULE_NOTE.to_string();
             self.hetero_error = Some("SMILES input is empty.".to_string());
             return;
         }
@@ -336,7 +336,7 @@ impl ElucidationPanelState {
             Err(e) => {
                 self.hetero_predictions.clear();
                 self.hetero_uncertainty_calibrated = false;
-                self.hetero_calibration_note = HETERO_RULE_NOTE;
+                self.hetero_calibration_note = HETERO_RULE_NOTE.to_string();
                 self.hetero_error = Some(format!("Invalid SMILES '{trimmed}': {e}"));
                 return;
             }
@@ -344,7 +344,7 @@ impl ElucidationPanelState {
         match predict_all_heteronucleus_shifts_in_solvent(&mol, Some(&self.hetero_solvent)) {
             Ok(preds) => {
                 let count = preds.len();
-                let (is_cal, note) = assess_hetero_calibration(&mol, &preds, true);
+                let (is_cal, note) = assess_hetero_calibration_with_warning(&mol, &preds, true);
                 self.hetero_predictions = preds;
                 self.hetero_uncertainty_calibrated = is_cal;
                 self.hetero_calibration_note = note;
@@ -366,7 +366,7 @@ impl ElucidationPanelState {
             Err(e) => {
                 self.hetero_predictions.clear();
                 self.hetero_uncertainty_calibrated = false;
-                self.hetero_calibration_note = HETERO_RULE_NOTE;
+                self.hetero_calibration_note = HETERO_RULE_NOTE.to_string();
                 self.hetero_error = Some(format!("Heteronuclear prediction failed: {e}"));
             }
         }
@@ -924,7 +924,7 @@ fn render_hetero_tab(
     };
     let (is_cal, cal_note) = (
         state.hetero_uncertainty_calibrated,
-        state.hetero_calibration_note,
+        state.hetero_calibration_note.as_str(),
     );
     let border_col = if is_cal {
         egui::Color32::from_rgb(15, 118, 110)
@@ -970,6 +970,36 @@ fn render_hetero_tab(
         return;
     }
 
+    let unfamiliar_reasons: Vec<String> = state
+        .hetero_predictions
+        .iter()
+        .filter_map(|p| {
+            let f = p.familiarity.as_ref()?;
+            if !f.is_familiar {
+                let atom_s = p
+                    .atom_indices
+                    .first()
+                    .map_or_else(|| "?".to_string(), |i| i.to_string());
+                let r = f.reason.as_deref().unwrap_or("unfamiliar environment");
+                Some(format!(
+                    "{} atom {atom_s}: {r} (σ ×{:.1}, uncalibrated)",
+                    p.nucleus.as_str(),
+                    f.sigma_multiplier
+                ))
+            } else {
+                None
+            }
+        })
+        .collect();
+    if !unfamiliar_reasons.is_empty() {
+        render_amber_banner(
+            ui,
+            "Unfamiliar chemistry warning — uncertainty widened (not calibrated)",
+            &unfamiliar_reasons.join("\n"),
+        );
+        ui.add_space(6.0);
+    }
+
     // Stick plot rendered with egui::Painter.
     ui.label(
         egui::RichText::new("Predicted Heteronuclear Shift Stick Plot (±σ whiskers)")
@@ -996,12 +1026,14 @@ fn render_hetero_tab(
                 "Environment",
                 "Mult.",
                 "J-Couplings (Hz)",
+                "Status",
                 "Reference",
             ] {
                 ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
             }
             ui.end_row();
             for pred in &state.hetero_predictions {
+                let is_unfam = pred.familiarity.as_ref().is_some_and(|f| !f.is_familiar);
                 ui.label(
                     egui::RichText::new(pred.nucleus.as_str())
                         .strong()
@@ -1011,8 +1043,23 @@ fn render_hetero_tab(
                 ui.label(
                     egui::RichText::new(format!("{:.2}", pred.shift_ppm)).size(TYPE_CAPTION_PX),
                 );
+                let sigma_txt = if let Some(ref f) = pred.familiarity {
+                    if !f.is_familiar && f.sigma_multiplier > 1.0 {
+                        format!("±{:.2} (×{:.1})", pred.sigma_ppm, f.sigma_multiplier)
+                    } else {
+                        format!("±{:.2}", pred.sigma_ppm)
+                    }
+                } else {
+                    format!("±{:.2}", pred.sigma_ppm)
+                };
                 ui.label(
-                    egui::RichText::new(format!("±{:.2}", pred.sigma_ppm)).size(TYPE_CAPTION_PX),
+                    egui::RichText::new(sigma_txt)
+                        .size(TYPE_CAPTION_PX)
+                        .color(if is_unfam {
+                            egui::Color32::from_rgb(180, 83, 9)
+                        } else {
+                            ui.visuals().text_color()
+                        }),
                 );
                 ui.label(egui::RichText::new(&pred.environment_label).size(TYPE_CAPTION_PX));
                 ui.label(egui::RichText::new(&pred.multiplicity).size(TYPE_CAPTION_PX));
@@ -1026,6 +1073,38 @@ fn render_hetero_tab(
                         .join("; ")
                 };
                 ui.label(egui::RichText::new(j_text).size(TYPE_CAPTION_PX));
+                match pred.familiarity.as_ref() {
+                    Some(f) if !f.is_familiar => {
+                        let reason = f.reason.as_deref().unwrap_or("unfamiliar environment");
+                        let resp = ui.label(
+                            egui::RichText::new(format!(
+                                "Unfamiliar (×{:.1} σ)",
+                                f.sigma_multiplier
+                            ))
+                            .strong()
+                            .size(TYPE_CAPTION_PX)
+                            .color(egui::Color32::from_rgb(180, 83, 9)),
+                        );
+                        resp.on_hover_text(reason);
+                    }
+                    Some(f) if f.insufficient_data => {
+                        ui.label(
+                            egui::RichText::new("Low dev data (uncal.)")
+                                .size(TYPE_CAPTION_PX)
+                                .color(egui::Color32::from_rgb(180, 83, 9)),
+                        );
+                    }
+                    Some(_) => {
+                        ui.label(
+                            egui::RichText::new("Familiar")
+                                .size(TYPE_CAPTION_PX)
+                                .color(egui::Color32::from_rgb(15, 118, 110)),
+                        );
+                    }
+                    None => {
+                        ui.label(egui::RichText::new("-").size(TYPE_CAPTION_PX));
+                    }
+                }
                 ui.label(egui::RichText::new(&pred.reference).size(TYPE_CAPTION_PX));
                 ui.end_row();
             }
@@ -1495,4 +1574,84 @@ fn build_4_methylcyclohexanol_ensembles() -> (ConformerEnsemble, ConformerEnsemb
         make_chair("trans_axOH_axMe", 2.60, false, false),
     ]);
     (cis, trans)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nmr_core::chem_analyt::familiarity::SignalFamiliarity;
+
+    fn collect_rendered_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn hetero_table_surfaces_unfamiliar_warning_and_never_claims_calibrated() {
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Heteronuclei;
+        state.set_hetero_smiles("CF".to_string());
+        // Force an unfamiliar site flag explicitly so test works both with and without embedded-models.
+        assert!(!state.hetero_predictions.is_empty());
+        state.hetero_uncertainty_calibrated = false;
+        state.hetero_calibration_note =
+            "unfamiliar chemistry warning (uncertainty widened, not calibrated): 19F atom 1: unseen C-F environment"
+                .to_string();
+        state.hetero_predictions[0].familiarity = Some(SignalFamiliarity {
+            is_familiar: false,
+            score: 0.0,
+            support_r1: 0,
+            support_r2: 0,
+            sigma_multiplier: 3.0,
+            reason: Some("unseen C-F environment".to_string()),
+            insufficient_data: false,
+        });
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(
+            texts.contains("Unfamiliar chemistry warning"),
+            "missing unfamiliar warning banner: {texts}"
+        );
+        assert!(
+            texts.contains("Unfamiliar (×3.0 σ)"),
+            "missing Status column unfamiliar badge: {texts}"
+        );
+        assert!(
+            texts.contains("unseen C-F environment"),
+            "missing plain-English reason: {texts}"
+        );
+        assert!(
+            !texts.contains("Student-t5 calibrated") && texts.contains("not calibrated"),
+            "unfamiliar chemistry must never display calibrated label: {texts}"
+        );
+    }
 }

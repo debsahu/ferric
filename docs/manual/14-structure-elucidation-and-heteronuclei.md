@@ -4,7 +4,7 @@ FERRIC provides a clean-room, pure-Rust suite (`wasm32`-ready) for 3D conformer-
 
 > [!IMPORTANT] Validation Scope & Embedded Heteronucleus GNN Status
 > - **Heteronucleus GNNs (`19F`, `31P`, `11B`, `29Si`)** ship as four embedded int8 **`FNMRGN01` V2** 4-member ensembles (`4.10 MB` total, `CC-BY-4.0`, trained on `NMRexp`, Wang & Zhu 2025, DOI `10.5281/zenodo.17296666`).
-> - **`uncertainty_calibrated` applies strictly to single-environment GNN outputs:** training, early stopping, and Student-t5 `sigma_scale` calibration used single-environment (`Atom_number_diff_env == 1`) scaffold-split data. Out-of-distribution chemistries (e.g., `CH3F`, Selectfluor `N-F`, `DAST` `S-F`) are **not** auto-detected. Multi-environment molecules, exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `CFCl3`, `PH3`), rule fallbacks, and empty-target molecules (`CCO`) report `uncertainty_calibrated: false`.
+> - **`uncertainty_calibrated` applies strictly to single-environment, familiar GNN outputs:** training, early stopping, and Student-t5 `sigma_scale` calibration used single-environment (`Atom_number_diff_env == 1`) scaffold-split data. The per-atom unfamiliar-chemistry check (`nmr-core::chem_analyt::familiarity`, `nmr_familiarity_v1.bin`) flags unseen or low-support local bond environments (and nuclei with insufficient development data), widens `±σ`, emits plain-English warnings, and reports `uncertainty_calibrated: false` — never altering predicted `shift_ppm`. Multi-environment molecules, exact-identity inorganic ions/standards (`PF6-`, `BH4-`, `CFCl3`, `PH3`), rule fallbacks, and empty-target molecules (`CCO`) also report `uncertainty_calibrated: false`.
 > - **Optional 3D conformer plugins (`CONFORMER-PLUGIN-V1`) and legacy `NMREXP-V1` JSON bundles** ship with zero embedded weights and fail closed unless a SHA-256-verified, trained file is supplied.
 > - **`ferric elucidate --demo`** runs a **synthetic** closed-loop demonstration on an illustrative candidate set and is labeled as synthetic wherever shown; real elucidation runs pass experimental peaks via `ferric elucidate --input <elucidation.json>`.
 > - **No bundled external binaries or network calls:** All 3D physics calculators, GNN forward passes, Hungarian optimal-assignment solvers, Shannon mutual-information selectors, and heteronucleus predictors execute offline inside `nmr-core` with deterministic `f64` math (`serde_json` `float_roundtrip` enabled workspace-wide for bit-exact JSON provenance).
@@ -26,6 +26,8 @@ Every algorithm and open-data utility in this chapter is implemented strictly fr
 | **Exact bipartite assignment** | Kuhn, H. W., *Nav. Res. Logist. Q.* **1955**, 2, 83–97; Munkres, J., *J. Soc. Ind. Appl. Math.* **1957**, 5, 32–38. |
 | **Optimal 2D experiment selection** | Shannon, C. E., *Bell Syst. Tech. J.* **1948**, 27, 379–423; Lindley, D. V., *Ann. Math. Stat.* **1956**, 27, 986–1005. |
 | **Heteronuclear shift & *J* ranges** | `19F`: Dolbier, W. R., *Guide to Fluorine NMR for Organic Chemists*, Wiley, **2009**; `31P`: Kühl, O., *Phosphorus-31 NMR Spectroscopy*, Springer, **2008**; `11B`: Nöth, H. & Wrackmeyer, B., *NMR Spectroscopy of Boron Compounds*, Springer, **1978**; `29Si`: Marsmann, H., *29Si-NMR Spectroscopic Results*, Springer, **1981**. |
+| **3D conformer generation** | Crippen, G. M. & Havel, T. F., *Distance Geometry and Molecular Conformation* (Wiley, **1988**); Blaney, J. M. & Dixon, J. S., *Rev. Comput. Chem.* **1994**, 5, 299–335; Riniker, S. & Landrum, G. A., *J. Chem. Inf. Model.* **2015**, 55, 2562–2574; Rappé, A. K. et al., *J. Am. Chem. Soc.* **1992**, 114, 10024–10035; Horn, B. K. P., *J. Opt. Soc. Am. A* **1987**, 4, 629–642. |
+| **Per-atom unfamiliar-chemistry check** | Bremser, W., *Anal. Chim. Acta* **1978**, 103, 355–365; Rogers, D. & Hahn, M., *J. Chem. Inf. Model.* **2010**, 50, 742–754; Lakshminarayanan, B., Pritzel, A. & Blundell, C., *NeurIPS* **2017**, 30; Lee, K. et al., *NeurIPS* **2018**, 31. |
 | **`NMRexp` open corpus** | Wang, X. & Zhu, H., *Scientific Data* **2025**, Zenodo `10.5281/zenodo.17296666` (`CC-BY-4.0`). |
 
 ---
@@ -250,5 +252,33 @@ Phase 35 adds **3 new read-only sandboxed MCP tools** to `nmr-core::mcp`, bringi
 | `elucidate_structure_loop` | `stdio` | `ReadOnly` | Run closed-loop `validate -> simulate -> score -> suggest-2D-experiment` CASE elucidation with pentavalent nitro normalization, rejected-candidate reporting, and Shannon mutual-information 2D recommendations |
 | `predict_heteronucleus_shifts` | `stdio` | `ReadOnly` | Predict `19F`, `31P`, `11B`, or `29Si` chemical shifts, characteristic *J*-couplings, and Student-t5 calibrated `±σ` uncertainties via embedded `NMRexp` GNN v1 ensembles (with optional `solvent` and honest `literature-rule-v1` fallback; external bundle loading is CLI-only via `ferric heteronuclei`) |
 | `conformer_dp4_score` | `stdio` | `ReadOnly` | Compute Boltzmann-averaged 3D conformer shifts (ring currents with self-bonded H exclusion, McConnell anisotropy, smooth $C^1$ Grant–Cheney taper) and `DP4` / `DP4+` stereoisomer posterior probabilities |
+
+## 7. Pure-Rust 3D Conformer Generator (`nmr-core::chem_analyt::conformer_gen`)
+
+`generate_conformers` and `generate_conformers_from_smiles` generate deduplicated, stereochemistry-checked 3D conformer ensembles in pure deterministic `f64` Rust (`wasm32`-clean, zero external binaries):
+
+- **Algorithm**: Distance-geometry triangle bounds smoothing and 4D metric-matrix embedding with chiral signed-volume constraints (Crippen & Havel 1988; Blaney & Dixon 1994), torsion-informed initialization (Riniker & Landrum 2015 concepts), UFF-inspired analytic force-field L-BFGS minimization (Rappé et al. 1992), and closed-form 4×4 quaternion Kabsch heavy-atom RMSD alignment and pruning (Horn 1987).
+- **Defaults & safety bounds**: Deterministic `SplitMix64` PRNG (`seed = 0`), `n_conformers = 8`, `max_attempts = 24`, `rmsd_threshold_a = 0.35 Å`, `energy_window_kcal_mol = 5.0 kcal/mol`, `max_ff_iters = 180`, `temperature_k = 298.15 K`. Capped at `MAX_CONFORMER_GEN_ATOMS = 256` explicit atoms and `MAX_CONFORMER_GEN_COUNT = 64` retained conformers.
+- **Export & Boltzmann summary**: Formats multi-conformer `SDF` (`conformer_to_sdf_block`) and multi-frame `XYZ` (`conformer_to_xyz`) strings, reporting lowest energy (`kcal/mol`) and Kish effective sample size $N_{\text{eff}} = 1 / \sum_i w_i^2$ at `298.15 K`.
+- **Entry points across surfaces**:
+  - **GUI (`ferric-gui`)**: **Small molecule → File → Generate 3D Conformers (SDF/XYZ)** or **Inspector → 3D Conformers → Generate 3D Conformers (SDF/XYZ)** opens a conformer modal displaying conformer count, converged/pruned counts, lowest energy (`kcal/mol`), Boltzmann `N_eff`, format selector (`SDF`/`XYZ`), and one-click **Copy** / **Save** actions (native file write or browser Blob download on `wasm32`).
+  - **CLI**: `ferric conformers` (see [Chapter 6](06-mcp-and-cli-reference.md) for CLI integration notes).
+  - **Python (`ferric-nmr`)**: `generate_conformers` (see [Chapter 15](15-python-bindings.md)).
+  - **MCP (`nmr-core::mcp`)**: `generate_3d_conformers` (see [Chapter 6](06-mcp-and-cli-reference.md)).
+
+---
+
+## 8. Per-Atom Unfamiliar-Chemistry Check (`nmr-core::chem_analyt::familiarity`)
+
+Every `1H`, `13C`, `19F`, `31P`, `11B`, and `29Si` chemical-shift prediction runs a lightweight, strictly per-atom familiarity check backed by the compact `FAMV0001` table `crates/nmr-core/data/nmr_familiarity_v1.bin` (`171,280` bytes, `~167 KiB`):
+
+- **Strictly per-atom & rule-free**: Computes Kekulé- and atom-order-invariant `(r0, r1, r2)` local bond-environment hashes (Bremser 1978; Rogers & Hahn 2010) and looks up development-set support counts (plus optional ensemble epistemic disagreement thresholds, Lakshminarayanan et al. 2017). An unusual substituent on one side of a molecule never flags ordinary atoms elsewhere on the same molecule.
+- **Never alters predicted shifts**: `shift_ppm` is preserved bit-for-bit. For unfamiliar atoms, uncertainty (`sd_ppm`) is widened by `sigma_multiplier` (capped at the per-nucleus `max_sigma_ppm`) and paired with a plain-English warning naming the atom, nucleus, and reason.
+- **Honest calibration gating**: Unfamiliar atoms and nuclei flagged `insufficient_data` are **never** labeled `"calibrated"`. `assess_hetero_calibration` returns `(false, NMREXP_UNFAMILIAR_UNCERTAINTY_LABEL)`, and `assess_hetero_calibration_with_warning` emits the full per-atom warning list.
+- **Zero WASM boot bloat (lazy-loaded on `wasm32`)**: Native builds embed `nmr_familiarity_v1.bin` under the `embedded-models` feature. Browser `wasm32` builds omit it from the initial `.wasm` binary and fetch `./models/nmr_familiarity_v1.bin` on demand via `WebModelKey::Familiarity` with SHA-256 verification against `./models/manifest.json`. Until loaded, `embedded_familiarity_table()` returns `None` cleanly with zero crashes.
+- **GUI surfacing**:
+  - **Small molecule → 1D NMR panel**: Shows an amber warning banner and per-signal `Unfamiliar (×N.N σ)` badge + plain-English reason tooltip for flagged `1H` / `13C` resonances.
+  - **2D Sketcher heteronuclear readout strip**: Uses `assess_hetero_calibration_with_warning`, switching the border/header to amber and annotating flagged sites inline.
+  - **Elucidation → Heteronuclei table**: Adds a **`Status`** column distinguishing familiar sites, `Unfamiliar (×N.N σ)` sites with reasons, and low-dev-data (`insufficient_data`) nuclei.
 
 See [Chapter 6: MCP Integration, CLI & Keyboard Reference](06-mcp-and-cli-reference.md) for full `stdio` and loopback HTTP bridge configuration.

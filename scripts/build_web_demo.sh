@@ -747,6 +747,7 @@ MODEL_FILES=(
   "nmr_gnn_v2.bin"
   "nmr_hose_v2.onmr"
   "nmr_train_scaffolds_v2.bin"
+  "nmr_familiarity_v1.bin"
   "nmr_gnn_19f_v1.bin"
   "nmr_gnn_31p_v1.bin"
   "nmr_gnn_11b_v1.bin"
