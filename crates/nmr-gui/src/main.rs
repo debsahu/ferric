@@ -13875,9 +13875,7 @@ impl NmrWorkbenchApp {
             mhz,
             solv_owned.as_deref(),
         ) {
-            let is_demo_mol = !self.octet_app.has_user_molecule_work();
-            let mut tr =
-                Trace1d::from_spectrum1d("octet_live_1h", 0.0, spec1d).with_demo(is_demo_mol);
+            let mut tr = Trace1d::from_spectrum1d("octet_live_1h", 0.0, spec1d).with_demo(true);
             tr.label = "Live 1H (Predicted)".to_string();
             if let Some(pos) = self
                 .stack1d_panel
@@ -42821,8 +42819,12 @@ save_\n";
         assert!(app_smi.octet_app.has_user_molecule_work());
         app_smi.refresh_live_sketch_1d_trace_if_active();
         assert!(
-            app_smi.stack1d_panel.traces.iter().any(|t| !t.is_demo),
-            "octet_live_1h must be marked non-demo when user molecule is loaded"
+            app_smi
+                .stack1d_panel
+                .traces
+                .iter()
+                .all(|t| t.id != "octet_live_1h" || t.is_demo),
+            "octet_live_1h must remain is_demo=true so measured spectra evict it cleanly"
         );
         app_smi.workbench_mode = super::WorkbenchMode::Assign;
         app_smi.sync_session_state_from_workbench();
@@ -42866,6 +42868,53 @@ save_\n";
         .unwrap();
         assert!(out_roi.small_molecule_data_omitted);
         assert!(out_roi.warning.is_some());
+
+        // 4. H1 regression: loading a measured 1D spectrum after loading a user SMILES MUST evict
+        //    the generated `octet_live_1h` trace so the measured spectrum is the only active trace,
+        //    even after solvent/live-trace refresh.
+        let mut app_evict = super::NmrWorkbenchApp::default();
+        app_evict.load_text_in_memory(
+            "O=C(O)Cc1cccc2ccccc12 naphthalen-1-ylacetic acid\n",
+            "my.smi",
+        );
+        app_evict.refresh_live_sketch_1d_trace_if_active();
+        assert!(app_evict
+            .stack1d_panel
+            .traces
+            .iter()
+            .any(|t| t.id == "octet_live_1h" && t.is_demo));
+        // Build measured 1D spectrum (single peak at 7.20 ppm) via load_text_in_memory CSV path
+        let mut csv = String::from("ppm,intensity\n");
+        for i in 0..64 {
+            let ppm = 10.0 - (i as f64) * 0.1;
+            let val = if (ppm - 7.20).abs() < 0.06 {
+                100.0
+            } else {
+                0.1
+            };
+            csv.push_str(&format!("{ppm:.3},{val:.3}\n"));
+        }
+        app_evict.load_text_in_memory(&csv, "mine.csv");
+        app_evict.octet_app.prediction_solvent = "DMSO-d6".to_string();
+        app_evict.refresh_live_sketch_1d_trace_if_active();
+        assert_eq!(
+            app_evict.stack1d_panel.traces.len(),
+            1,
+            "H1: mine.csv must evict octet_live_1h and remain the only trace, got: {:?}",
+            app_evict
+                .stack1d_panel
+                .traces
+                .iter()
+                .map(|t| (&t.id, &t.label, t.is_demo))
+                .collect::<Vec<_>>()
+        );
+        let active_tr = &app_evict.stack1d_panel.traces[app_evict.stack1d_panel.ref_trace_idx];
+        assert!(
+            active_tr.label.contains("mine.csv"),
+            "H1: active trace must be mine.csv, got: {:?}",
+            active_tr.label
+        );
+        assert!(!active_tr.is_demo);
     }
 
     #[test]
