@@ -2190,6 +2190,7 @@ struct SharedBridgeInner {
     active_ingest_root: Option<PathBuf>,
     #[cfg(not(target_arch = "wasm32"))]
     current_export_prefix: String,
+    xeasy_export_blocked_reason: Option<String>,
     bearer_token: String,
     bearer_token_csprng: bool,
     handled_requests: u64,
@@ -2229,6 +2230,7 @@ impl SharedBridgeInner {
             active_ingest_root: None,
             #[cfg(not(target_arch = "wasm32"))]
             current_export_prefix: "result_gui".to_string(),
+            xeasy_export_blocked_reason: None,
             bearer_token,
             bearer_token_csprng,
             handled_requests: 0,
@@ -3996,6 +3998,22 @@ fn dispatch_mcp_jsonrpc_object(
                             reason,
                         ));
                     }
+                    if wb_action == WorkbenchAction::ExportXeasyCara {
+                        if let Some(ref reason) = inner.xeasy_export_blocked_reason {
+                            let msg = reason.clone();
+                            inner.undo_log.record_blocked_security(format!(
+                                "dispatch_workbench_action({canonical_action}): {msg}"
+                            ));
+                            return Some(mcp_security_denied_response(
+                                id,
+                                &canonical_action,
+                                effective_permission,
+                                "export_blocked_demo_data",
+                                -32004,
+                                msg,
+                            ));
+                        }
+                    }
                     #[cfg(target_arch = "wasm32")]
                     let _ = overwrite;
                     #[cfg(not(target_arch = "wasm32"))]
@@ -5504,6 +5522,13 @@ impl McpBridgeController {
     pub fn set_current_export_prefix(&self, prefix: &str) {
         if let Ok(mut g) = self.shared.lock() {
             g.current_export_prefix = prefix.trim().to_string();
+        }
+    }
+
+    /// Set or clear the refusal reason when `ExportXeasyCara` is blocked (e.g. synthetic demo data).
+    pub fn set_xeasy_export_blocked_reason(&self, reason: Option<String>) {
+        if let Ok(mut g) = self.shared.lock() {
+            g.xeasy_export_blocked_reason = reason;
         }
     }
 

@@ -1002,6 +1002,8 @@ pub struct NefWorkbenchSaveframe {
     pub shift_list_crc32: Option<String>,
     #[serde(default)]
     pub peaks_origin: Option<String>,
+    #[serde(default)]
+    pub shifts_origin: Option<String>,
     pub residues: Vec<NefWorkbenchResidueRow>,
     pub peaks: Vec<NefWorkbenchPeakRow>,
     pub assignments: Vec<NefWorkbenchAssignmentRow>,
@@ -2692,6 +2694,10 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
         Some(v) if v != "." && v != "?" && !v.is_empty() => Some(decode_lossless_star_token(v)?),
         _ => None,
     };
+    let shifts_origin = match sf.tags.get("_nmrassign_workbench.shifts_origin") {
+        Some(v) if v != "." && v != "?" && !v.is_empty() => Some(decode_lossless_star_token(v)?),
+        _ => None,
+    };
     let view_bounds_ppm = match (
         sf.tags
             .get("_nmrassign_workbench.view_h_left")
@@ -2964,6 +2970,7 @@ fn parse_workbench_saveframe(sf: &Saveframe) -> Result<NefWorkbenchSaveframe, St
         view_bounds_ppm,
         shift_list_crc32,
         peaks_origin,
+        shifts_origin,
         residues,
         peaks,
         assignments,
@@ -3879,6 +3886,12 @@ fn write_workbench_saveframe(out: &mut String, wb: &NefWorkbenchSaveframe) {
     if let Some(ref orig) = wb.peaks_origin {
         out.push_str(&format!(
             "   _nmrassign_workbench.peaks_origin    {}\n",
+            encode_lossless_star_token(orig)
+        ));
+    }
+    if let Some(ref orig) = wb.shifts_origin {
+        out.push_str(&format!(
+            "   _nmrassign_workbench.shifts_origin   {}\n",
             encode_lossless_star_token(orig)
         ));
     }

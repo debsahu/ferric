@@ -5700,6 +5700,7 @@ impl NmrWorkbenchApp {
         }
         st.peaks = self.peaks.clone();
         st.peaks_origin = Self::data_origin_to_opt(self.peaks_origin);
+        st.shifts_origin = Self::data_origin_to_opt(self.current_shift_origin());
         let mut hsqc_layer = SessionContourParams::new("HSQC");
         hsqc_layer.base_level = self.contour_base;
         hsqc_layer.level_factor = self.contour_factor;
@@ -5717,6 +5718,7 @@ impl NmrWorkbenchApp {
         }
         self.session.state.peaks = self.peaks.clone();
         self.session.state.peaks_origin = Self::data_origin_to_opt(self.peaks_origin);
+        self.session.state.shifts_origin = Self::data_origin_to_opt(self.current_shift_origin());
         self.session.state.qc_verdict = self.qc_report.as_ref().map(|q| q.verdict);
 
         let mut new_assign: BTreeMap<usize, ResidueAssignmentState> = BTreeMap::new();
@@ -7159,6 +7161,7 @@ impl NmrWorkbenchApp {
         self.peaks_origin = origin;
         self.peaks_are_simulated = origin == DataOrigin::Simulated;
         self.session.state.peaks_origin = Self::data_origin_to_opt(origin);
+        self.sync_mcp_xeasy_guard();
     }
 
     fn set_peaks(&mut self, peaks: Vec<Peak>, origin: DataOrigin) {
@@ -7261,10 +7264,50 @@ impl NmrWorkbenchApp {
         }
     }
 
+    fn mark_all_2d_pages_demo(&mut self) {
+        for pg in &mut self.workbook.pages_2d {
+            pg.is_demo = true;
+            pg.spec_origin = DataOrigin::Demo;
+            pg.peaks_origin = DataOrigin::Demo;
+        }
+    }
+
+    fn apply_restored_session_origins(
+        &mut self,
+        shifts_origin_opt: Option<&str>,
+        peaks_origin_opt: Option<&str>,
+    ) {
+        let shift_orig = Self::data_origin_from_opt(shifts_origin_opt);
+        let peak_orig = Self::data_origin_from_opt(peaks_origin_opt);
+        self.set_sequence_origin(shift_orig);
+        self.reference_origin = shift_orig;
+        self.pred_ref_origin = shift_orig;
+        self.set_peaks_origin(peak_orig);
+        let spec_orig = if shift_orig == DataOrigin::Demo || peak_orig == DataOrigin::Demo {
+            DataOrigin::Demo
+        } else {
+            DataOrigin::User
+        };
+        self.hsqc_origin = spec_orig;
+        self.cubes_3d_origin = spec_orig;
+        for pg in &mut self.workbook.pages_2d {
+            pg.is_demo = spec_orig == DataOrigin::Demo;
+            pg.spec_origin = spec_orig;
+            pg.peaks_origin = peak_orig;
+        }
+        self.session.state.shifts_origin = Self::data_origin_to_opt(self.current_shift_origin());
+        self.sync_mcp_xeasy_guard();
+    }
+
     fn clear_demo_shifts_if_present(&mut self) {
         let had_demo = self.reference_origin == DataOrigin::Demo
             || self.pred_ref_origin == DataOrigin::Demo
             || self.sequence_origin == DataOrigin::Demo;
+        if self.sequence_origin == DataOrigin::Demo {
+            self.sequence.clear();
+            self.seq_ids.clear();
+            self.set_sequence_origin(DataOrigin::User);
+        }
         if self.reference_origin == DataOrigin::Demo {
             self.reference = None;
             self.truth = None;
@@ -7281,15 +7324,20 @@ impl NmrWorkbenchApp {
             self.session.state.assignments.clear();
             self.session.state.locked_residues.clear();
             self.session.state.confirmed_links.clear();
+            self.session.state.shifts_origin =
+                Self::data_origin_to_opt(self.current_shift_origin());
         }
+        self.sync_mcp_xeasy_guard();
     }
 
     fn mark_user_sequence_loaded(&mut self, clear_xeasy_cache: bool) {
         self.set_sequence_origin(DataOrigin::User);
+        self.session.state.shifts_origin = Self::data_origin_to_opt(self.current_shift_origin());
         if clear_xeasy_cache {
             self.loaded_xeasy_prot = None;
             self.loaded_xeasy_peak_lists.clear();
         }
+        self.sync_mcp_xeasy_guard();
     }
 
     fn mark_demo_sequence_loaded(&mut self) {
@@ -7304,8 +7352,10 @@ impl NmrWorkbenchApp {
         if self.c13_picked_dataset.is_some() {
             self.c13_picked_origin = DataOrigin::Demo;
         }
+        self.session.state.shifts_origin = Some("demo".to_string());
         self.loaded_xeasy_prot = None;
         self.loaded_xeasy_peak_lists.clear();
+        self.sync_mcp_xeasy_guard();
     }
 
     fn load_demo_and_solve(&mut self) {
@@ -7326,7 +7376,11 @@ impl NmrWorkbenchApp {
         self.show_stack1d_panel = false;
         self.show_strips_dock = true;
         self.mark_demo_sequence_loaded();
+        self.mark_all_2d_pages_demo();
         self.run_assignment();
+        self.mark_demo_sequence_loaded();
+        self.mark_all_2d_pages_demo();
+        self.sync_session_assignments_from_solver();
     }
 
     fn save_live_2d_into_workbook(&mut self) {
@@ -9824,12 +9878,20 @@ impl NmrWorkbenchApp {
                         self.set_peaks(self.session.state.peaks.clone(), restored_peaks_origin);
                         self.sequence = self.session.state.sequence.clone();
                         self.seq_ids = self.session.state.seq_ids.clone();
-                        self.mark_user_sequence_loaded(true);
+                        self.loaded_xeasy_prot = None;
+                        self.loaded_xeasy_peak_lists.clear();
+                        let saved_shifts_origin = self.session.state.shifts_origin.clone();
+                        let saved_peaks_origin = self.session.state.peaks_origin.clone();
                         if !self.peaks.is_empty() {
                             self.regenerate_synthetic_spectra();
                         }
+                        self.apply_restored_session_origins(
+                            saved_shifts_origin.as_deref(),
+                            saved_peaks_origin.as_deref(),
+                        );
                         self.rebuild_systems_and_matrices();
                         self.sync_app_from_session();
+                        self.sync_mcp_xeasy_guard();
                         self.workspace_mode = WorkspaceMode::ProteinNmr;
                         self.status_msg = summary;
                         return;
@@ -12586,6 +12648,9 @@ impl NmrWorkbenchApp {
         }
     }
 
+    const XEASY_DEMO_BLOCK_MSG: &'static str =
+        "This example uses synthetic data; load your own shifts or peaks to export as XEASY/CARA.";
+
     fn can_export_xeasy(&self) -> bool {
         let has_user_shifts = (self.pred_ref_origin == DataOrigin::User
             && self.pred_ref.as_ref().is_some_and(|p| !p.shifts.is_empty()))
@@ -12597,6 +12662,27 @@ impl NmrWorkbenchApp {
         let has_exportable_peaks =
             self.peaks_origin == DataOrigin::User && self.truth.is_none() && !self.peaks.is_empty();
         has_user_shifts || has_exportable_peaks
+    }
+
+    fn xeasy_export_blocked_reason(&self) -> Option<&'static str> {
+        if self.can_export_xeasy() {
+            return None;
+        }
+        let is_demo_data = self.sequence_origin == DataOrigin::Demo
+            || self.reference_origin == DataOrigin::Demo
+            || self.pred_ref_origin == DataOrigin::Demo
+            || self.peaks_origin == DataOrigin::Demo;
+        if is_demo_data {
+            Some(Self::XEASY_DEMO_BLOCK_MSG)
+        } else {
+            None
+        }
+    }
+
+    fn sync_mcp_xeasy_guard(&self) {
+        self.mcp_bridge.set_xeasy_export_blocked_reason(
+            self.xeasy_export_blocked_reason().map(str::to_string),
+        );
     }
 
     fn needs_user_sequence_for_c13(&self) -> bool {
@@ -12660,8 +12746,8 @@ impl NmrWorkbenchApp {
             "simulated"
         };
         if prot_opt.is_none() && peak_lists.is_empty() {
-            self.status_msg = if is_demo_data {
-                "Demo data is loaded; load your own shifts or peaks to export as XEASY/CARA.".into()
+            self.status_msg = if is_demo_data || self.peaks_origin == DataOrigin::Demo {
+                Self::XEASY_DEMO_BLOCK_MSG.into()
             } else if skipped_sim_count > 0 {
                 format!(
                     "No user chemical shifts or measured peaks available to export as XEASY/CARA (excluded {skipped_sim_count} {excl_label} peak(s))."
@@ -13759,11 +13845,15 @@ impl NmrWorkbenchApp {
                             self.export_assigned_sparky_action(&ctx);
                         }
                     }
-                    if self.can_export_xeasy()
-                        && ui
-                            .small_button("Export XEASY/CARA (.prot/.peaks)")
-                            .clicked()
-                    {
+                    let xeasy_resp = ui
+                        .add_enabled(
+                            self.can_export_xeasy(),
+                            egui::Button::new("Export XEASY/CARA (.prot/.peaks)").small(),
+                        )
+                        .on_disabled_hover_text(self.xeasy_export_blocked_reason().unwrap_or(
+                            "Load your own chemical shifts or measured peaks to export as XEASY/CARA.",
+                        ));
+                    if xeasy_resp.clicked() {
                         let ctx = ui.ctx().clone();
                         self.export_xeasy_action(&ctx);
                     }
@@ -14035,13 +14125,15 @@ impl NmrWorkbenchApp {
                             ui.close();
                             self.export_assigned_sparky_action(&ctx);
                         }
-                        if ui
+                        let xeasy_menu_resp = ui
                             .add_enabled(
                                 self.can_export_xeasy(),
                                 egui::Button::new("Export XEASY/CARA (.prot/.peaks)"),
                             )
-                            .clicked()
-                        {
+                            .on_disabled_hover_text(self.xeasy_export_blocked_reason().unwrap_or(
+                                "Load your own chemical shifts or measured peaks to export as XEASY/CARA.",
+                            ));
+                        if xeasy_menu_resp.clicked() {
                             ui.close();
                             self.export_xeasy_action(&ctx);
                         }
@@ -14310,7 +14402,15 @@ impl NmrWorkbenchApp {
                     self.export_assigned_sparky_action(&ctx);
                 }
             }
-            if self.can_export_xeasy() && ui.button("Export XEASY/CARA (.prot/.peaks)").clicked() {
+            let xeasy_bar_resp = ui
+                .add_enabled(
+                    self.can_export_xeasy(),
+                    egui::Button::new("Export XEASY/CARA (.prot/.peaks)"),
+                )
+                .on_disabled_hover_text(self.xeasy_export_blocked_reason().unwrap_or(
+                    "Load your own chemical shifts or measured peaks to export as XEASY/CARA.",
+                ));
+            if xeasy_bar_resp.clicked() {
                 let ctx = ui.ctx().clone();
                 self.export_xeasy_action(&ctx);
             }
@@ -18047,9 +18147,15 @@ impl NmrWorkbenchApp {
                             self.export_assigned_sparky_action(&ctx);
                         }
                     }
-                    if (self.pred_ref.is_some() || self.reference.is_some())
-                        && ui.button("Export XEASY/CARA (.prot/.peaks)").clicked()
-                    {
+                    let xeasy_pop_resp = ui
+                        .add_enabled(
+                            self.can_export_xeasy(),
+                            egui::Button::new("Export XEASY/CARA (.prot/.peaks)"),
+                        )
+                        .on_disabled_hover_text(self.xeasy_export_blocked_reason().unwrap_or(
+                            "Load your own chemical shifts or measured peaks to export as XEASY/CARA.",
+                        ));
+                    if xeasy_pop_resp.clicked() {
                         let ctx = ui.ctx().clone();
                         ui.close();
                         self.export_xeasy_action(&ctx);
@@ -19118,6 +19224,7 @@ impl NmrWorkbenchApp {
         self.session.state.seq_ids = self.seq_ids.clone();
         self.session.state.peaks = self.peaks.clone();
         self.session.state.peaks_origin = Self::data_origin_to_opt(self.peaks_origin);
+        self.session.state.shifts_origin = Self::data_origin_to_opt(self.current_shift_origin());
         self.session.state.view_bounds_ppm = Some([
             self.view_h_left as f64,
             self.view_h_right as f64,
@@ -21235,10 +21342,25 @@ impl NmrWorkbenchApp {
                         "User peaks are loaded — no synthetic noise simulation was run."
                             .to_string();
                 } else {
+                    let was_demo = self.sequence_origin == DataOrigin::Demo
+                        || self.reference_origin == DataOrigin::Demo
+                        || self.pred_ref_origin == DataOrigin::Demo
+                        || self.peaks_origin == DataOrigin::Demo;
                     self.sim_seed = self.sim_seed.wrapping_add(1);
                     if let Some(r) = self.reference.clone() {
                         self.load_from_reference(r);
+                        if was_demo {
+                            self.mark_demo_sequence_loaded();
+                            self.mark_all_2d_pages_demo();
+                            self.sync_session_from_app_fresh("Ubiquitin");
+                        }
                         self.run_assignment();
+                        if was_demo {
+                            self.mark_demo_sequence_loaded();
+                            self.mark_all_2d_pages_demo();
+                            self.sync_session_assignments_from_solver();
+                        }
+                        self.sync_mcp_xeasy_guard();
                     }
                 }
             }
@@ -23118,10 +23240,15 @@ impl NmrWorkbenchApp {
             project.title.clone()
         };
 
-        if project.project_id == "protein-ubiquitin-backbone" {
+        if project.project_id == "protein-ubiquitin-backbone"
+            && (project.kind == ProjectKind::StartingPoint
+                || self.session.state.shifts_origin.as_deref() == Some("demo"))
+        {
             let ref_data = build_synthetic_ubiquitin();
             self.clear_stale_protein_and_2d_state();
             self.load_from_reference(ref_data);
+            self.mark_demo_sequence_loaded();
+            self.mark_all_2d_pages_demo();
             let _ = self.mol3d_panel.load_structure_text(
                 DEMO_UBIQUITIN_1UBQ_PDB,
                 &self.sequence,
@@ -23285,17 +23412,22 @@ impl NmrWorkbenchApp {
                 self.stack1d_panel.small_mol_3zone_mode = true;
             }
         } else {
-            self.mark_user_sequence_loaded(true);
             self.reference = None;
-            self.reference_origin = DataOrigin::User;
             self.pred_ref = None;
-            self.pred_ref_origin = DataOrigin::User;
+            self.loaded_xeasy_prot = None;
+            self.loaded_xeasy_peak_lists.clear();
             self.sequence = self.session.state.sequence.clone();
             self.seq_ids = self.session.state.seq_ids.clone();
             self.set_c13_picked(None, DataOrigin::User);
             let restored_peaks_origin =
                 Self::data_origin_from_opt(self.session.state.peaks_origin.as_deref());
             self.set_peaks(self.session.state.peaks.clone(), restored_peaks_origin);
+            let saved_shifts_origin = self.session.state.shifts_origin.clone();
+            let saved_peaks_origin = self.session.state.peaks_origin.clone();
+            self.apply_restored_session_origins(
+                saved_shifts_origin.as_deref(),
+                saved_peaks_origin.as_deref(),
+            );
             if let Some([hl, hr, nt, nb]) = self.session.state.view_bounds_ppm {
                 self.view_h_left = hl as f32;
                 self.view_h_right = hr as f32;
@@ -23315,6 +23447,11 @@ impl NmrWorkbenchApp {
                 self.show_stack1d_panel = false;
                 if !self.peaks.is_empty() {
                     self.rebuild_systems_and_matrices();
+                }
+                if !self.session.state.assignments.is_empty()
+                    || self.session.state.shifts_origin.is_some()
+                {
+                    self.sync_app_from_session();
                 }
             }
         }
@@ -23388,6 +23525,7 @@ impl NmrWorkbenchApp {
             "Opened project '{}'{copy_note}{missing_note}{no_co_note}",
             summary.title
         );
+        self.sync_mcp_xeasy_guard();
         Ok(summary)
     }
 
@@ -25851,6 +25989,10 @@ impl NmrWorkbenchApp {
                 }
             }
             WorkbenchAction::ExportXeasyCara => {
+                if let Some(reason) = self.xeasy_export_blocked_reason() {
+                    self.status_msg = reason.to_string();
+                    return;
+                }
                 match self.mcp_bridge.resolve_sandboxed_export_targets(
                     &self.export_prefix,
                     &["prot"],
@@ -26087,6 +26229,8 @@ impl NmrWorkbenchApp {
             f64::from(self.view_n_bottom),
         ];
         let p_snr = f64::from(self.picker_snr);
+
+        self.sync_mcp_xeasy_guard();
 
         #[cfg(not(target_arch = "wasm32"))]
         {
@@ -37411,7 +37555,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
         assert!(app_demo.is_demo_sequence);
         app_demo.export_xeasy_action(&ctx);
         assert!(
-            app_demo.status_msg.contains("Demo data is loaded"),
+            app_demo.status_msg == super::NmrWorkbenchApp::XEASY_DEMO_BLOCK_MSG,
             "unexpected demo-only status: {}",
             app_demo.status_msg
         );
@@ -37734,7 +37878,7 @@ HSQC\t7.890\t122.100\t.\t1
             "synthetic IDP demo shifts must NOT export as user .prot"
         );
         assert!(
-            app6.status_msg.contains("Demo data is loaded")
+            app6.status_msg == super::NmrWorkbenchApp::XEASY_DEMO_BLOCK_MSG
                 || app6.status_msg.contains("simulated"),
             "unexpected status: {}",
             app6.status_msg
@@ -39623,5 +39767,430 @@ _Atom_chem_shift.Val\n\
             "M2: expected honest refusal message, got: {}",
             app_m2.status_msg
         );
+    }
+
+    #[test]
+    fn test_ubiquitin_demo_xeasy_export_blocked_everywhere_and_gb1_allowed() {
+        use eframe::egui;
+        use nmr_core::project::{
+            load_project_bytes, ProjectKind, StorageMode, DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+        };
+        use nmr_gui::mcp_bridge::McpBridgePermission;
+        use nmr_gui::project_hub_modal::{ProjectHubUiCommand, SaveProjectRequest};
+        use nmr_gui::workflow_bar::WorkbenchAction;
+
+        let expected_msg = super::NmrWorkbenchApp::XEASY_DEMO_BLOCK_MSG;
+        assert_eq!(
+            expected_msg,
+            "This example uses synthetic data; load your own shifts or peaks to export as XEASY/CARA."
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("ferric_ubq_demo_block_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let clear_dir = |d: &std::path::Path| {
+            if let Ok(entries) = std::fs::read_dir(d) {
+                for e in entries.flatten() {
+                    let _ = std::fs::remove_file(e.path());
+                }
+            }
+        };
+        let list_ext = |d: &std::path::Path, ext: &str| -> Vec<std::path::PathBuf> {
+            std::fs::read_dir(d)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some(ext))
+                .collect()
+        };
+        let assert_blocked_all_routes = |app: &mut super::NmrWorkbenchApp,
+                                         ctx: &egui::Context,
+                                         d: &std::path::Path,
+                                         tag: &str| {
+            assert_eq!(app.sequence_origin, super::DataOrigin::Demo, "{tag}: seq");
+            assert_eq!(app.reference_origin, super::DataOrigin::Demo, "{tag}: ref");
+            assert_eq!(app.peaks_origin, super::DataOrigin::Demo, "{tag}: peaks");
+            assert_eq!(app.hsqc_origin, super::DataOrigin::Demo, "{tag}: hsqc");
+            assert_eq!(app.cubes_3d_origin, super::DataOrigin::Demo, "{tag}: cubes");
+            if app.pred_ref.is_some() {
+                assert_eq!(
+                    app.pred_ref_origin,
+                    super::DataOrigin::Demo,
+                    "{tag}: pred_ref"
+                );
+            }
+            assert!(
+                app.workbook.pages_2d.iter().all(|p| p.is_demo
+                    && p.spec_origin == super::DataOrigin::Demo
+                    && p.peaks_origin == super::DataOrigin::Demo),
+                "{tag}: all 2D pages must be Demo"
+            );
+            assert!(!app.can_export_xeasy(), "{tag}: UI gate must block");
+            assert_eq!(
+                app.xeasy_export_blocked_reason(),
+                Some(expected_msg),
+                "{tag}: blocked reason mismatch"
+            );
+
+            // Route 1: direct export_xeasy_action (check no file, no buf change, no clipboard)
+            let prev_buf = app.export_text_buf.clone();
+            let out1 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.export_xeasy_action(ui.ctx());
+            });
+            assert_eq!(app.status_msg, expected_msg, "{tag}: direct export msg");
+            assert_eq!(app.export_text_buf, prev_buf, "{tag}: buf must not change");
+            assert!(list_ext(d, "prot").is_empty(), "{tag}: 0 .prot files");
+            assert!(list_ext(d, "peaks").is_empty(), "{tag}: 0 .peaks files");
+            assert!(
+                !out1
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+                "{tag}: direct export must not copy to clipboard"
+            );
+
+            // Route 2: command palette dispatch_workbench_action
+            let out2 = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.dispatch_workbench_action(ui.ctx(), WorkbenchAction::ExportXeasyCara);
+            });
+            assert_eq!(app.status_msg, expected_msg, "{tag}: palette export msg");
+            assert_eq!(
+                app.export_text_buf, prev_buf,
+                "{tag}: palette buf unchanged"
+            );
+            assert!(list_ext(d, "prot").is_empty(), "{tag}: palette 0 .prot");
+            assert!(list_ext(d, "peaks").is_empty(), "{tag}: palette 0 .peaks");
+            assert!(
+                !out2
+                    .platform_output
+                    .commands
+                    .iter()
+                    .any(|c| matches!(c, egui::OutputCommand::CopyText(_))),
+                "{tag}: palette export must not copy to clipboard"
+            );
+
+            // Route 3: MCP JSON-RPC dispatch_workbench_action
+            app.mcp_bridge
+                .set_permission(McpBridgePermission::ReadWrite);
+            app.mcp_bridge.set_approved_roots([d]).unwrap();
+            app.mcp_bridge.set_current_export_prefix(&app.export_prefix);
+            let _ = app.mcp_bridge.drain_pending_ui_commands();
+            let req = serde_json::to_vec(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "dispatch_workbench_action",
+                    "arguments": { "action": "ExportXeasyCara" }
+                }
+            }))
+            .unwrap();
+            let resp = app.mcp_bridge.handle_jsonrpc_bytes(&req).unwrap();
+            assert_eq!(
+                resp["result"]["isError"], true,
+                "{tag}: MCP must refuse: {resp}"
+            );
+            let txt = resp["result"]["content"][0]["text"].as_str().unwrap();
+            assert!(
+                txt.contains(expected_msg),
+                "{tag}: MCP refusal must contain exact msg, got: {txt}"
+            );
+            assert!(
+                app.mcp_bridge.drain_pending_ui_commands().is_empty(),
+                "{tag}: MCP refusal must not queue command"
+            );
+            assert!(list_ext(d, "prot").is_empty(), "{tag}: MCP 0 .prot");
+            assert!(list_ext(d, "peaks").is_empty(), "{tag}: MCP 0 .peaks");
+        };
+
+        let ctx = egui::Context::default();
+        let prefix = dir.join("ubq_out").display().to_string();
+
+        // 1. Open Ubiquitin starter via OpenStarter
+        let mut app = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app.handle_project_hub_command(
+            &ctx,
+            ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
+        );
+        app.export_text_buf = "SENTINEL".to_string();
+        assert_eq!(app.session.state.shifts_origin.as_deref(), Some("demo"));
+        assert_blocked_all_routes(&mut app, &ctx, &dir, "initial_open");
+
+        // 2. Survives ReSimulateSyntheticNoise
+        app.dispatch_workbench_action(&ctx, WorkbenchAction::ReSimulateSyntheticNoise);
+        assert_blocked_all_routes(&mut app, &ctx, &dir, "after_resim");
+
+        // 3. Survives Undo & Redo
+        let prev_peaks = app.peaks.clone();
+        let prev_labels = app.peak_2d_labels.clone();
+        let prev_orig = app.peaks_origin;
+        let _ = app.undo_journal.record(
+            super::UndoOrigin::User,
+            "test peak snapshot",
+            super::AppUndoPayload::Peaks2dSnapshot {
+                peaks: prev_peaks,
+                labels: prev_labels,
+                peaks_origin: prev_orig,
+            },
+        );
+        app.undo_unified();
+        assert_blocked_all_routes(&mut app, &ctx, &dir, "after_undo");
+        app.redo_unified();
+        assert_blocked_all_routes(&mut app, &ctx, &dir, "after_redo");
+
+        // 4. Survives .nef session save & reopen
+        app.sync_session_state_from_workbench();
+        let saved_nef = app.format_session_nef_with_joint_qc();
+        assert!(
+            saved_nef.contains("_nmrassign_workbench.shifts_origin"),
+            "saved NEF must persist shifts_origin"
+        );
+        let mut app_nef = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_nef.load_text_in_memory(&saved_nef, "ubq_session.nef");
+        assert_blocked_all_routes(&mut app_nef, &ctx, &dir, "after_nef_reopen");
+
+        // 5. Survives .ferric project save & reopen
+        let ferric_path = dir.join("ubq_demo.ferric");
+        app.save_target_override = Some(ferric_path.clone());
+        let save_req = SaveProjectRequest {
+            title: "Ubq Demo Saved".to_string(),
+            description: "demo origin roundtrip".to_string(),
+            authors: vec![],
+            tags: vec![],
+            kind: ProjectKind::Project,
+            storage_mode: StorageMode::AutoHybrid {
+                max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+            },
+            lossy_bit_grooming: false,
+            keep_mantissa_bits: nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+            sanitize_for_blind_review: false,
+            suggested_filename: "ubq_demo.ferric".to_string(),
+        };
+        app.handle_project_hub_command(&ctx, ProjectHubUiCommand::SaveNow(save_req));
+        let proj = load_project_bytes(&std::fs::read(&ferric_path).unwrap()).unwrap();
+        assert_eq!(proj.session.shifts_origin.as_deref(), Some("demo"));
+        let mut app_ferric = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_ferric
+            .apply_loaded_ferric_project(&proj, Some(ferric_path.clone()), false)
+            .unwrap();
+        assert_blocked_all_routes(&mut app_ferric, &ctx, &dir, "after_ferric_reopen");
+
+        // 6. Block lifts cleanly on user .str, .prot, .peaks, .tsv, and plain .nef (ONLY user data)
+        let user_star = "\
+data_user_only\n\
+save_assigned_chem_shift_list_1\n\
+loop_\n\
+_Atom_chem_shift.ID\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 10 GLY N N 109.5\n\
+2 10 GLY H H 8.35\n\
+3 10 GLY CA C 45.1\n\
+4 10 GLY C C 173.2\n\
+5 11 ALA N N 124.2\n\
+6 11 ALA H H 8.15\n\
+7 11 ALA CA C 52.4\n\
+8 11 ALA CB C 19.1\n\
+9 11 ALA C C 177.5\n\
+10 12 SER N N 116.8\n\
+11 12 SER H H 8.41\n\
+12 12 SER CA C 58.3\n\
+13 12 SER CB C 63.7\n\
+14 12 SER C C 174.1\n\
+stop_\n\
+save_\n";
+        clear_dir(&dir);
+        let mut app_str = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_str.handle_project_hub_command(
+            &ctx,
+            ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
+        );
+        app_str.load_text_in_memory(user_star, "user.str");
+        assert!(app_str.can_export_xeasy());
+        app_str.export_xeasy_action(&ctx);
+        let prot_files = list_ext(&dir, "prot");
+        assert_eq!(prot_files.len(), 1);
+        let prot_txt = std::fs::read_to_string(&prot_files[0]).unwrap();
+        assert!(prot_txt.contains("109.5") || prot_txt.contains("124.2"));
+        assert!(
+            !prot_txt.contains("MQIFVKTLTG")
+                && prot_txt.lines().filter(|l| !l.trim().is_empty()).count() <= 20
+        );
+        assert!(
+            list_ext(&dir, "peaks").is_empty(),
+            "simulated peaks must be excluded"
+        );
+
+        // Reopen saved .ferric after loading user .str over ubiquitin starter -> must NOT overwrite with demo
+        let user_ferric = dir.join("ubq_then_user.ferric");
+        app_str.save_target_override = Some(user_ferric.clone());
+        let user_req = SaveProjectRequest {
+            title: "User Replaced Ubq".to_string(),
+            description: String::new(),
+            authors: vec![],
+            tags: vec![],
+            kind: ProjectKind::Project,
+            storage_mode: StorageMode::AutoHybrid {
+                max_embed_bytes: DEFAULT_AUTO_HYBRID_MAX_EMBED_BYTES,
+            },
+            lossy_bit_grooming: false,
+            keep_mantissa_bits: nmr_core::archive_io::DEFAULT_BIT_GROOM_KEEP_MANTISSA_BITS,
+            sanitize_for_blind_review: false,
+            suggested_filename: "ubq_then_user.ferric".to_string(),
+        };
+        app_str.handle_project_hub_command(&ctx, ProjectHubUiCommand::SaveNow(user_req));
+        let user_proj = load_project_bytes(&std::fs::read(&user_ferric).unwrap()).unwrap();
+        assert_eq!(user_proj.session.shifts_origin, None);
+        clear_dir(&dir);
+        let mut app_user_reopen = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_user_reopen
+            .apply_loaded_ferric_project(&user_proj, Some(user_ferric), false)
+            .unwrap();
+        assert_eq!(app_user_reopen.sequence_origin, super::DataOrigin::User);
+        assert!(app_user_reopen.can_export_xeasy());
+        app_user_reopen.export_xeasy_action(&ctx);
+        let reopen_prots = list_ext(&dir, "prot");
+        assert_eq!(reopen_prots.len(), 1);
+        let reopen_prot_txt = std::fs::read_to_string(&reopen_prots[0]).unwrap();
+        assert!(reopen_prot_txt.contains("109.5") || reopen_prot_txt.contains("124.2"));
+        assert!(list_ext(&dir, "peaks").is_empty());
+
+        // .prot over ubiquitin starter
+        clear_dir(&dir);
+        let mut app_prot = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_prot.handle_project_hub_command(
+            &ctx,
+            ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
+        );
+        let user_prot = "1 8.420 0.000 H 21\n2 118.700 0.000 N 21\n";
+        app_prot.load_xeasy_prot_text(user_prot, "user.prot");
+        assert!(app_prot.can_export_xeasy());
+        app_prot.export_xeasy_action(&ctx);
+        let pf = list_ext(&dir, "prot");
+        assert_eq!(pf.len(), 1);
+        let pt = std::fs::read_to_string(&pf[0]).unwrap();
+        assert!(pt.contains("8.420") && pt.contains("118.700"));
+        let data_rows: Vec<&str> = pt
+            .lines()
+            .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
+            .collect();
+        assert_eq!(
+            data_rows.len(),
+            2,
+            "expected exactly 2 user .prot rows, got: {pt}"
+        );
+        assert!(list_ext(&dir, "peaks").is_empty());
+
+        // .peaks over ubiquitin starter
+        clear_dir(&dir);
+        let mut app_pks = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_pks.handle_project_hub_command(
+            &ctx,
+            ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
+        );
+        let user_peaks = "# Number of dimensions 2\n#INAME 1 H\n#INAME 2 N\n1 8.120 119.340 1 U 1.0e5 0.0 e 0 0 0\n";
+        app_pks.load_xeasy_peaks_text(user_peaks, "user.peaks");
+        assert!(app_pks.can_export_xeasy());
+        app_pks.export_xeasy_action(&ctx);
+        assert!(list_ext(&dir, "prot").is_empty());
+        let pkf = list_ext(&dir, "peaks");
+        assert_eq!(pkf.len(), 1);
+        let pkt = std::fs::read_to_string(&pkf[0]).unwrap();
+        assert!(pkt.contains("8.120") && pkt.contains("119.340"));
+
+        // .tsv over ubiquitin starter
+        clear_dir(&dir);
+        let mut app_tsv = super::NmrWorkbenchApp {
+            export_prefix: prefix.clone(),
+            ..Default::default()
+        };
+        app_tsv.handle_project_hub_command(
+            &ctx,
+            ProjectHubUiCommand::OpenStarter("protein-ubiquitin-backbone".to_string()),
+        );
+        let user_tsv = "experiment\tH\tN\tC\tsign\nHSQC\t7.890\t122.450\t.\t1\n";
+        app_tsv.load_text_in_memory(user_tsv, "user.tsv");
+        assert!(app_tsv.can_export_xeasy());
+        app_tsv.export_xeasy_action(&ctx);
+        assert!(list_ext(&dir, "prot").is_empty());
+        let pkf_tsv = list_ext(&dir, "peaks");
+        assert_eq!(pkf_tsv.len(), 1);
+        let pkt_tsv = std::fs::read_to_string(&pkf_tsv[0]).unwrap();
+        assert!(pkt_tsv.contains("7.890") && pkt_tsv.contains("122.450"));
+
+        // 7. GB1 (BMRB 7280) measured shift export stays ALLOWED with 0 simulated .peaks
+        clear_dir(&dir);
+        let mut app_gb1 = super::NmrWorkbenchApp {
+            export_prefix: dir.join("gb1_out").display().to_string(),
+            ..Default::default()
+        };
+        app_gb1.handle_project_hub_command(
+            &ctx,
+            ProjectHubUiCommand::OpenStarter("protein-gb1-idp-hn".to_string()),
+        );
+        assert_eq!(app_gb1.reference_origin, super::DataOrigin::User);
+        assert_eq!(app_gb1.sequence_origin, super::DataOrigin::User);
+        assert_eq!(app_gb1.peaks_origin, super::DataOrigin::Simulated);
+        assert!(app_gb1.can_export_xeasy());
+        app_gb1.export_xeasy_action(&ctx);
+        assert_eq!(list_ext(&dir, "prot").len(), 1, "GB1 must export .prot");
+        assert!(
+            list_ext(&dir, "peaks").is_empty(),
+            "GB1 must exclude simulated .peaks"
+        );
+
+        // GB1 stays allowed after ReSimulateSyntheticNoise
+        clear_dir(&dir);
+        app_gb1.dispatch_workbench_action(&ctx, WorkbenchAction::ReSimulateSyntheticNoise);
+        assert_eq!(app_gb1.reference_origin, super::DataOrigin::User);
+        assert_eq!(app_gb1.peaks_origin, super::DataOrigin::Simulated);
+        app_gb1.export_xeasy_action(&ctx);
+        assert_eq!(list_ext(&dir, "prot").len(), 1);
+        assert!(list_ext(&dir, "peaks").is_empty());
+
+        // GB1 stays allowed after .nef session save & reopen
+        app_gb1.sync_session_state_from_workbench();
+        let gb1_nef = app_gb1.format_session_nef_with_joint_qc();
+        clear_dir(&dir);
+        let mut app_gb1_reopen = super::NmrWorkbenchApp {
+            export_prefix: dir.join("gb1_reopen").display().to_string(),
+            ..Default::default()
+        };
+        app_gb1_reopen.load_text_in_memory(&gb1_nef, "gb1_session.nef");
+        assert!(app_gb1_reopen.can_export_xeasy());
+        assert_eq!(app_gb1_reopen.peaks_origin, super::DataOrigin::Simulated);
+        app_gb1_reopen.export_xeasy_action(&ctx);
+        assert_eq!(list_ext(&dir, "prot").len(), 1);
+        assert!(list_ext(&dir, "peaks").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

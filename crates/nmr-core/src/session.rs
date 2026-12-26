@@ -270,6 +270,9 @@ pub struct WorkbenchSessionState {
     /// Optional provenance tag for `peaks` (`None` = measured/user, `Some("simulated")`, `Some("demo")`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub peaks_origin: Option<String>,
+    /// Optional provenance tag for sequence/shifts (`None` = user, `Some("demo")`, `Some("simulated")`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shifts_origin: Option<String>,
     /// Non-fatal load warnings (e.g. when external edits to `nef_chemical_shift_list` are detected and adopted).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub load_warnings: Vec<String>,
@@ -292,6 +295,7 @@ impl Default for WorkbenchSessionState {
             processing_recipes: BTreeMap::new(),
             qc_verdict: None,
             peaks_origin: None,
+            shifts_origin: None,
             load_warnings: Vec::new(),
         }
     }
@@ -595,6 +599,7 @@ impl WorkbenchSessionState {
             || self.processing_recipes.len() != other.processing_recipes.len()
             || self.qc_verdict != other.qc_verdict
             || self.peaks_origin != other.peaks_origin
+            || self.shifts_origin != other.shifts_origin
         {
             return false;
         }
@@ -1469,6 +1474,7 @@ pub fn write_session_nef_str(state: &WorkbenchSessionState) -> String {
         view_bounds_ppm: state.view_bounds_ppm,
         shift_list_crc32,
         peaks_origin: state.peaks_origin.clone(),
+        shifts_origin: state.shifts_origin.clone(),
         residues,
         peaks,
         assignments,
@@ -1625,6 +1631,7 @@ pub fn read_session_nef_str(text: &str) -> Result<WorkbenchSessionState, String>
             processing_recipes,
             qc_verdict,
             peaks_origin: wb.peaks_origin,
+            shifts_origin: wb.shifts_origin,
             load_warnings,
         };
         state.validate_invariants()?;
