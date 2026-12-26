@@ -45,6 +45,59 @@ def test_predict_heteronucleus_shifts():
     si29 = ferric_nmr.predict_heteronucleus_shifts("C[Si](C)(C)C", nucleus="29Si")
     assert len(si29) == 1
     assert si29[0]["nucleus"] == "29Si"
+    assert si29[0]["insufficient_data"] is True
+
+    # REQUEST_02: unfamiliar chemistry fields exposed without altering shift
+    ch3f = ferric_nmr.predict_heteronucleus_shifts("CF", nucleus="19F")
+    assert len(ch3f) == 1
+    assert ch3f[0]["unfamiliar"] is True
+    assert ch3f[0]["is_familiar"] is False
+    assert isinstance(ch3f[0]["warning"], str) and "CH3" in ch3f[0]["warning"]
+    assert ch3f[0]["familiarity"]["sigma_multiplier"] > 1.0
+    assert "unfamiliar" in ch3f[0]["uncertainty_label"].lower()
+
+    # Ordinary phenyl fluorine stays familiar
+    phf = ferric_nmr.predict_heteronucleus_shifts("Fc1ccccc1", nucleus="19F")
+    assert len(phf) == 1
+    assert phf[0]["unfamiliar"] is False
+    assert phf[0]["is_familiar"] is True
+
+    # Small-molecule prediction exposes familiarity & warning fields
+    tol = ferric_nmr.predict_small_molecule_shifts("Cc1ccccc1", solvent="CDCl3", mode="ensemble")
+    assert tol["has_unfamiliar_atoms"] is False
+    assert tol["uncertainty_calibrated"] is True
+    assert tol["h1"][0]["familiarity"] is not None
+    assert tol["h1"][0]["unfamiliar"] is False
+
+
+def test_generate_conformers():
+    res = ferric_nmr.generate_conformers(
+        "CCCC", n_conformers=4, seed=42, temperature_k=298.15, include_sdf=True, include_xyz=True
+    )
+    assert res["seed"] == 42
+    assert res["temperature_k"] == pytest.approx(298.15)
+    n = res["n_conformers"]
+    assert 1 <= n <= 4
+    assert len(res["elements"]) == 14  # C4H10
+    assert len(res["bonds"]) == 13
+    assert len(res["coords"]) == n
+    assert res["coords"][0].shape == (14, 3)
+    assert np.all(np.isfinite(res["coords"][0]))
+    weights = np.array(res["boltzmann_weights"], dtype=np.float64)
+    assert np.isclose(weights.sum(), 1.0, atol=1e-9)
+    assert 1.0 - 1e-9 <= res["n_eff"] <= n + 1e-9
+    assert isinstance(res["sdf"], str) and "M  END" in res["sdf"]
+    assert isinstance(res["xyz"], str) and "energy_kcal_mol=" in res["xyz"]
+
+    # Deterministic for same seed
+    res2 = ferric_nmr.generate_conformers("CCCC", n_conformers=4, seed=42, temperature_k=298.15)
+    assert res["energies_kcal_mol"] == res2["energies_kcal_mol"]
+    assert res["boltzmann_weights"] == res2["boltzmann_weights"]
+
+    with pytest.raises(ValueError):
+        ferric_nmr.generate_conformers("CCCC", n_conformers=0)
+    with pytest.raises(ValueError):
+        ferric_nmr.generate_conformers("CCCC", temperature_k=0.0)
 
 
 def test_predict_protein_coil_shifts():

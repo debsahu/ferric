@@ -57,8 +57,13 @@ use crate::af_concordance::{
     parse_pae_json_file, AfConcordanceConfig, AfIngestOptions,
 };
 use crate::cest::{fit_cest_global_cpu, read_cest_profiles_tsv, CestFitConfig};
+use crate::chem_analyt::conformer_gen::{
+    conformer_to_sdf_block, conformer_to_xyz, generate_conformers_from_smiles, ConformerGenConfig,
+    MAX_CONFORMER_GEN_COUNT,
+};
 use crate::chem_analyt::conformer_shifts::{
     compute_boltzmann_weights, compute_dp4_probabilities, Dp4Candidate, Dp4Config, Dp4Mode,
+    DEFAULT_TEMPERATURE_K,
 };
 use crate::chem_analyt::elucidation::{
     run_elucidation_loop, simulate_candidate_spectra, validate_candidate_smiles,
@@ -66,9 +71,9 @@ use crate::chem_analyt::elucidation::{
     ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig,
 };
 use crate::chem_analyt::heteronuclei_nmrexp::{
-    assess_hetero_calibration, predict_all_heteronucleus_shifts_with_mode,
-    predict_heteronucleus_shifts_with_mode, resolve_hetero_solvent, HeteroNucleus,
-    HeteroPredictorMode,
+    assess_hetero_calibration, assess_hetero_calibration_with_warning,
+    predict_all_heteronucleus_shifts_with_mode, predict_heteronucleus_shifts_with_mode,
+    resolve_hetero_solvent, HeteroNucleus, HeteroPredictorMode,
 };
 use crate::chem_analyt::AnalytMol;
 use crate::classify::classify_nmr_workspace;
@@ -4345,6 +4350,7 @@ impl McpServer {
                     | "elucidate_structure_loop"
                     | "predict_heteronucleus_shifts"
                     | "conformer_dp4_score"
+                    | "generate_3d_conformers"
             )
         {
             return Err(JsonRpcError {
@@ -4396,6 +4402,7 @@ impl McpServer {
             "elucidate_structure_loop" => self.tool_elucidate_structure_loop(&args_map),
             "predict_heteronucleus_shifts" => self.tool_predict_heteronucleus_shifts(&args_map),
             "conformer_dp4_score" => self.tool_conformer_dp4_score(&args_map),
+            "generate_3d_conformers" => self.tool_generate_3d_conformers(&args_map),
             "__test_panic_probe" => {
                 panic!("simulated internal tool panic for MCP catch_unwind guard verification");
             }
@@ -9696,11 +9703,41 @@ impl McpServer {
                 );
             }
         };
-        let (calibrated, uncertainty_label) = assess_hetero_calibration(
-            &mol,
-            &predictions,
-            predictor_mode == HeteroPredictorMode::Gnn,
-        );
+        let bundle_cal = predictor_mode == HeteroPredictorMode::Gnn;
+        let (calibrated, uncertainty_label) =
+            assess_hetero_calibration(&mol, &predictions, bundle_cal);
+        let unfamiliar_atoms: Vec<Value> = predictions
+            .iter()
+            .filter_map(|p| {
+                let f = p.familiarity.as_ref()?;
+                if f.is_familiar {
+                    return None;
+                }
+                Some(json!({
+                    "nucleus": p.nucleus.as_str(),
+                    "atom_indices": p.atom_indices,
+                    "shift_ppm": p.shift_ppm,
+                    "sigma_ppm": p.sigma_ppm,
+                    "score": f.score,
+                    "support_r1": f.support_r1,
+                    "support_r2": f.support_r2,
+                    "sigma_multiplier": f.sigma_multiplier,
+                    "reason": f.reason.as_deref().unwrap_or("unfamiliar environment"),
+                }))
+            })
+            .collect();
+        let has_unfamiliar_atoms = !unfamiliar_atoms.is_empty();
+        let insufficient_data = predictions
+            .iter()
+            .any(|p| p.familiarity.as_ref().is_some_and(|f| f.insufficient_data));
+        let uncertainty_warning: Option<String> =
+            if !predictions.is_empty() && (has_unfamiliar_atoms || insufficient_data) {
+                let (_, rich_warning) =
+                    assess_hetero_calibration_with_warning(&mol, &predictions, bundle_cal);
+                Some(rich_warning)
+            } else {
+                None
+            };
 
         McpCallToolResult::ok_json(&json!({
             "smiles": smiles,
@@ -9711,8 +9748,209 @@ impl McpServer {
             "nucleus": nucleus_filter.map_or_else(|| "all".to_string(), |n| n.as_str().to_string()),
             "uncertainty_label": uncertainty_label,
             "uncertainty_calibrated": calibrated,
+            "has_unfamiliar_atoms": has_unfamiliar_atoms,
+            "insufficient_data": insufficient_data,
+            "uncertainty_warning": uncertainty_warning,
+            "unfamiliar_atoms": unfamiliar_atoms,
             "prediction_count": predictions.len(),
             "predictions": predictions,
+        }))
+    }
+
+    fn tool_generate_3d_conformers(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        let Some(smiles_raw) = args.get("smiles").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'smiles'",
+            );
+        };
+        let smiles = smiles_raw.trim();
+        if smiles.is_empty() || smiles.len() > MAX_MCP_P35_SMILES_CHARS {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!(
+                    "'smiles' must be a non-empty string (<= {MAX_MCP_P35_SMILES_CHARS} chars)"
+                ),
+            );
+        }
+        let n_conformers = match args.get("n_conformers") {
+            None | Some(Value::Null) => 8usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=MAX_CONFORMER_GEN_COUNT as u64).contains(&n) => n as usize,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!(
+                            "'n_conformers' must be an integer in 1..={MAX_CONFORMER_GEN_COUNT}"
+                        ),
+                    );
+                }
+            },
+        };
+        let seed = match args.get("seed") {
+            None | Some(Value::Null) => 42u64,
+            Some(v) => match v.as_u64() {
+                Some(s) => s,
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'seed' must be a non-negative integer",
+                    );
+                }
+            },
+        };
+        let temperature_k = match args.get("temperature_k") {
+            None | Some(Value::Null) => DEFAULT_TEMPERATURE_K,
+            Some(v) => match v.as_f64() {
+                Some(t) if t.is_finite() && t > 0.0 => t,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'temperature_k' must be a finite number > 0",
+                    );
+                }
+            },
+        };
+        let rmsd_threshold_a = match args.get("rmsd_threshold_a") {
+            None | Some(Value::Null) => 0.35f64,
+            Some(v) => match v.as_f64() {
+                Some(r) if r.is_finite() && r >= 0.0 => r,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'rmsd_threshold_a' must be a finite number >= 0",
+                    );
+                }
+            },
+        };
+        let energy_window_kcal_mol = match args.get("energy_window_kcal_mol") {
+            None | Some(Value::Null) => 5.0f64,
+            Some(v) => match v.as_f64() {
+                Some(e) if e.is_finite() && e > 0.0 => e,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'energy_window_kcal_mol' must be a finite number > 0",
+                    );
+                }
+            },
+        };
+        let include_sdf = match args.get("include_sdf") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'include_sdf' must be a boolean",
+                    );
+                }
+            },
+        };
+        let include_xyz = match args.get("include_xyz") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'include_xyz' must be a boolean",
+                    );
+                }
+            },
+        };
+
+        let cfg = ConformerGenConfig {
+            n_conformers,
+            max_attempts: 24usize.max(n_conformers),
+            seed,
+            rmsd_threshold_a,
+            energy_window_kcal_mol,
+            temperature_k,
+            ..ConformerGenConfig::default()
+        };
+        let (mol, gen) = match generate_conformers_from_smiles(smiles, &cfg) {
+            Ok(pair) => pair,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "conformer_gen_error",
+                    structured_parse_error("conformer_gen_error", &e.to_string()),
+                );
+            }
+        };
+        let canonical_smiles = mol.to_smiles();
+        let energies: Vec<f64> = gen
+            .ensemble
+            .conformers
+            .iter()
+            .map(|c| c.energy_kcal_mol)
+            .collect();
+        let e_min = energies.iter().copied().fold(f64::INFINITY, f64::min);
+        let rel_energies: Vec<f64> = energies.iter().map(|&e| (e - e_min).max(0.0)).collect();
+        let weights = match compute_boltzmann_weights(&energies, temperature_k) {
+            Ok(w) => w,
+            Err(e) => {
+                return McpCallToolResult::domain_error(
+                    "conformer_gen_error",
+                    structured_parse_error("boltzmann_error", &e.to_string()),
+                );
+            }
+        };
+        let sum_sq: f64 = weights.iter().map(|w| w * w).sum();
+        let n_eff = if sum_sq > 0.0 && sum_sq.is_finite() {
+            1.0 / sum_sq
+        } else {
+            0.0
+        };
+
+        let conformers_json: Vec<Value> = gen
+            .ensemble
+            .conformers
+            .iter()
+            .zip(rel_energies.iter())
+            .zip(weights.iter())
+            .map(|((conf, &rel_e), &w)| {
+                let mut entry = json!({
+                    "id": conf.id,
+                    "energy_kcal_mol": conf.energy_kcal_mol,
+                    "rel_energy_kcal_mol": rel_e,
+                    "boltzmann_weight": w,
+                    "atoms": conf.atoms,
+                    "bonds": conf.bonds,
+                });
+                if let Some(obj) = entry.as_object_mut() {
+                    if include_sdf {
+                        obj.insert(
+                            "sdf_block".to_string(),
+                            Value::String(conformer_to_sdf_block(&conf.id, conf)),
+                        );
+                    }
+                    if include_xyz {
+                        obj.insert("xyz".to_string(), Value::String(conformer_to_xyz(conf)));
+                    }
+                }
+                entry
+            })
+            .collect();
+
+        McpCallToolResult::ok_json(&json!({
+            "smiles": smiles,
+            "canonical_smiles": canonical_smiles,
+            "seed": seed,
+            "temperature_k": temperature_k,
+            "n_conformers": conformers_json.len(),
+            "converged_count": gen.converged_count,
+            "pruned_duplicates": gen.pruned_duplicates,
+            "n_eff": n_eff,
+            "energies_kcal_mol": energies,
+            "rel_energies_kcal_mol": rel_energies,
+            "boltzmann_weights": weights,
+            "heavy_to_3d": gen.heavy_to_3d,
+            "heavy_attached_h": gen.heavy_attached_h,
+            "conformers": conformers_json,
         }))
     }
 
@@ -13648,6 +13886,59 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
             }),
             annotations: McpToolAnnotations {
                 title: "Score Stereoisomers with DP4 / DP4+".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "generate_3d_conformers".to_string(),
+            description: "Generate a deterministic, deduplicated, UFF-minimized 3D conformer ensemble from an inline SMILES string with Boltzmann weights and effective sample size N_eff (pure Rust, read-only, zero host paths).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "smiles": {
+                        "type": "string",
+                        "description": "Inline small-molecule SMILES string."
+                    },
+                    "n_conformers": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 64,
+                        "description": "Target number of deduplicated conformers (default: 8)."
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "Deterministic PRNG seed (default: 42)."
+                    },
+                    "temperature_k": {
+                        "type": "number",
+                        "description": "Temperature in Kelvin for Boltzmann weights (default: 298.15)."
+                    },
+                    "rmsd_threshold_a": {
+                        "type": "number",
+                        "description": "Heavy-atom Kabsch RMSD pruning threshold in Angstrom (default: 0.35)."
+                    },
+                    "energy_window_kcal_mol": {
+                        "type": "number",
+                        "description": "Energy window above lowest conformer in kcal/mol (default: 5.0)."
+                    },
+                    "include_sdf": {
+                        "type": "boolean",
+                        "description": "Include V2000 SDF block per conformer (default: false)."
+                    },
+                    "include_xyz": {
+                        "type": "boolean",
+                        "description": "Include XYZ block per conformer (default: false)."
+                    }
+                },
+                "required": ["smiles"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Generate 3D Conformer Ensemble".to_string(),
                 read_only_hint: true,
                 destructive_hint: false,
                 idempotent_hint: true,

@@ -19,7 +19,8 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
-    assess_hetero_calibration, load_nmrexp_bundle_lazy_from_cache_dir, nmrexp_lazy_bundle_spec,
+    assess_hetero_calibration, assess_hetero_calibration_with_warning,
+    load_nmrexp_bundle_lazy_from_cache_dir, nmrexp_lazy_bundle_spec,
     predict_all_heteronucleus_shifts_with_mode, predict_heteronucleus_shifts_rule_based,
     predict_heteronucleus_shifts_with_gnn_bundle, predict_heteronucleus_shifts_with_mode,
     resolve_hetero_solvent, HeteroNucleus, HeteroPredictorMode, HeteroShiftPrediction,
@@ -49,6 +50,19 @@ struct BundleMetadataOutput {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct UnfamiliarAtomSummary {
+    nucleus: String,
+    atom_indices: Vec<usize>,
+    shift_ppm: f64,
+    sigma_ppm: f64,
+    score: f64,
+    support_r1: u32,
+    support_r2: u32,
+    sigma_multiplier: f64,
+    reason: String,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct HeteronucleiCliOutput {
     smiles: String,
     canonical_smiles: String,
@@ -58,6 +72,12 @@ struct HeteronucleiCliOutput {
     solvent_bucket: &'static str,
     uncertainty_label: &'static str,
     uncertainty_calibrated: bool,
+    has_unfamiliar_atoms: bool,
+    insufficient_data: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    uncertainty_warning: Option<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    unfamiliar_atoms: Vec<UnfamiliarAtomSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     nmrexp_bundle: Option<BundleMetadataOutput>,
     prediction_count: usize,
@@ -173,6 +193,9 @@ fn format_heteronuclei_text(out_obj: &HeteronucleiCliOutput) -> String {
         out_obj.solvent_requested, out_obj.solvent_bucket
     );
     let _ = writeln!(out, "  Uncertainty:      {}", out_obj.uncertainty_label);
+    if let Some(ref w) = out_obj.uncertainty_warning {
+        let _ = writeln!(out, "  WARNING:          {w}");
+    }
     if let Some(ref b) = out_obj.nmrexp_bundle {
         let _ = writeln!(
             out,
@@ -182,6 +205,11 @@ fn format_heteronuclei_text(out_obj: &HeteronucleiCliOutput) -> String {
     }
     let _ = writeln!(out, "  Sites predicted:  {}", out_obj.prediction_count);
     for p in &out_obj.predictions {
+        let site_label = match p.familiarity.as_ref() {
+            Some(f) if !f.is_familiar => "unfamiliar chemistry (widened ±σ, not calibrated)",
+            Some(f) if f.insufficient_data => "insufficient calibration data (not calibrated)",
+            _ => out_obj.uncertainty_label,
+        };
         let _ = writeln!(
             out,
             "  {}  atoms={:?}  {:+.2} ± {:.1} ppm  [{}]  {}  mult={}  ref={}  source={}",
@@ -189,12 +217,19 @@ fn format_heteronuclei_text(out_obj: &HeteronucleiCliOutput) -> String {
             p.atom_indices,
             p.shift_ppm,
             p.sigma_ppm,
-            out_obj.uncertainty_label,
+            site_label,
             p.environment_label,
             p.multiplicity,
             p.reference,
             p.source
         );
+        if let Some(ref f) = p.familiarity {
+            if !f.is_familiar || f.insufficient_data {
+                if let Some(ref reason) = f.reason {
+                    let _ = writeln!(out, "      WARNING: {reason}");
+                }
+            }
+        }
         for c in &p.couplings {
             let _ = writeln!(
                 out,
@@ -439,6 +474,41 @@ pub fn run_heteronuclei_cli(args: &[String]) -> Result<(), String> {
     } else {
         assess_hetero_calibration(&mol, &predictions, bundle_calibrated)
     };
+    let unfamiliar_atoms: Vec<UnfamiliarAtomSummary> = predictions
+        .iter()
+        .filter_map(|p| {
+            let f = p.familiarity.as_ref()?;
+            if f.is_familiar {
+                return None;
+            }
+            Some(UnfamiliarAtomSummary {
+                nucleus: p.nucleus.as_str().to_string(),
+                atom_indices: p.atom_indices.clone(),
+                shift_ppm: p.shift_ppm,
+                sigma_ppm: p.sigma_ppm,
+                score: f.score,
+                support_r1: f.support_r1,
+                support_r2: f.support_r2,
+                sigma_multiplier: f.sigma_multiplier,
+                reason: f
+                    .reason
+                    .clone()
+                    .unwrap_or_else(|| "unfamiliar environment".to_string()),
+            })
+        })
+        .collect();
+    let has_unfamiliar_atoms = !unfamiliar_atoms.is_empty();
+    let insufficient_data = predictions
+        .iter()
+        .any(|p| p.familiarity.as_ref().is_some_and(|f| f.insufficient_data));
+    let uncertainty_warning =
+        if !predictions.is_empty() && (has_unfamiliar_atoms || insufficient_data) {
+            let (_, rich_warning) =
+                assess_hetero_calibration_with_warning(&mol, &predictions, bundle_calibrated);
+            Some(rich_warning)
+        } else {
+            None
+        };
 
     let output = HeteronucleiCliOutput {
         smiles: smiles_str,
@@ -449,6 +519,10 @@ pub fn run_heteronuclei_cli(args: &[String]) -> Result<(), String> {
         solvent_bucket,
         uncertainty_label,
         uncertainty_calibrated,
+        has_unfamiliar_atoms,
+        insufficient_data,
+        uncertainty_warning,
+        unfamiliar_atoms,
         nmrexp_bundle,
         prediction_count: predictions.len(),
         predictions,

@@ -8,6 +8,9 @@
 
 #[path = "../src/chem_cmd.rs"]
 mod chem_cmd;
+#[allow(dead_code)]
+#[path = "../src/heteronuclei_cmd.rs"]
+mod heteronuclei_cmd;
 
 use std::env;
 use std::fs;

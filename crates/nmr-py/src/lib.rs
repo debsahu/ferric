@@ -10,6 +10,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 
+use nmr_core::chem_analyt::conformer_gen::{
+    self, conformer_to_sdf_block, conformer_to_xyz, ConformerGenConfig,
+};
+use nmr_core::chem_analyt::conformer_shifts::compute_boltzmann_weights;
+use nmr_core::chem_analyt::familiarity::SignalFamiliarity;
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     self, HeteroNucleus, HeteroPredictorMode, HeteroShiftPrediction,
 };
@@ -33,7 +38,7 @@ use nmr_core::spectrum::{AxisPpm, Spectrum2D};
 use nmr_core::spinsystems::{self, Tolerances};
 use nmr_core::xeasy_io::{self, ProtEntry, ProtList, XeasyPeak, XeasyPeakList};
 use nmr_core::VERSION;
-use numpy::{PyArray1, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
+use numpy::{PyArray1, PyArray2, PyReadonlyArray1, PyReadonlyArray2, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyIOError, PyRuntimeError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyDict, PyList};
@@ -270,6 +275,20 @@ fn build_axis_from_coords(label: &str, coords: &[f64], obs_mhz: f64) -> PyResult
     })
 }
 
+fn familiarity_to_pydict(py: Python<'_>, fam: &SignalFamiliarity) -> PyResult<PyObject> {
+    let d = PyDict::new_bound(py);
+    d.set_item("is_familiar", fam.is_familiar)?;
+    d.set_item("unfamiliar", !fam.is_familiar)?;
+    d.set_item("score", fam.score)?;
+    d.set_item("support_r1", fam.support_r1)?;
+    d.set_item("support_r2", fam.support_r2)?;
+    d.set_item("sigma_multiplier", fam.sigma_multiplier)?;
+    d.set_item("reason", fam.reason.as_deref())?;
+    d.set_item("warning", fam.reason.as_deref())?;
+    d.set_item("insufficient_data", fam.insufficient_data)?;
+    Ok(d.into_any().unbind())
+}
+
 fn signal_to_pydict(py: Python<'_>, sig: &NmrSignal, nuc: NmrNucleus) -> PyResult<PyObject> {
     let d = PyDict::new_bound(py);
     d.set_item("atoms", &sig.atoms)?;
@@ -287,6 +306,22 @@ fn signal_to_pydict(py: Python<'_>, sig: &NmrSignal, nuc: NmrNucleus) -> PyResul
     d.set_item("quality", sig.quality(nuc).as_str())?;
     d.set_item("sphere_level", sig.sphere_level)?;
     d.set_item("solvent", &sig.solvent)?;
+    match &sig.familiarity {
+        Some(fam) => {
+            d.set_item("familiarity", familiarity_to_pydict(py, fam)?)?;
+            d.set_item("is_familiar", fam.is_familiar)?;
+            d.set_item("unfamiliar", !fam.is_familiar)?;
+            d.set_item("warning", fam.reason.as_deref())?;
+            d.set_item("insufficient_data", fam.insufficient_data)?;
+        }
+        None => {
+            d.set_item("familiarity", py.None())?;
+            d.set_item("is_familiar", py.None())?;
+            d.set_item("unfamiliar", py.None())?;
+            d.set_item("warning", py.None())?;
+            d.set_item("insufficient_data", false)?;
+        }
+    }
     let couplings = PyList::empty_bound(py);
     for c in &sig.couplings {
         let cd = PyDict::new_bound(py);
@@ -319,6 +354,33 @@ fn hetero_to_pydict(py: Python<'_>, p: &HeteroShiftPrediction) -> PyResult<PyObj
     d.set_item("h_count", p.h_count)?;
     d.set_item("multiplicity", &p.multiplicity)?;
     d.set_item("source", &p.source)?;
+    match &p.familiarity {
+        Some(fam) => {
+            d.set_item("familiarity", familiarity_to_pydict(py, fam)?)?;
+            d.set_item("is_familiar", fam.is_familiar)?;
+            d.set_item("unfamiliar", !fam.is_familiar)?;
+            d.set_item("warning", fam.reason.as_deref())?;
+            d.set_item("insufficient_data", fam.insufficient_data)?;
+            let label = if !fam.is_familiar {
+                "unfamiliar chemistry warning: widened ±σ (uncalibrated; atom environment outside training support)"
+            } else if fam.insufficient_data {
+                "insufficient calibration data (not calibrated)"
+            } else if p.source == heteronuclei_nmrexp::NMREXP_GNN_SOURCE_TAG {
+                "within training environment support"
+            } else {
+                heteronuclei_nmrexp::NMREXP_RULE_UNCERTAINTY_LABEL
+            };
+            d.set_item("uncertainty_label", label)?;
+        }
+        None => {
+            d.set_item("familiarity", py.None())?;
+            d.set_item("is_familiar", py.None())?;
+            d.set_item("unfamiliar", py.None())?;
+            d.set_item("warning", py.None())?;
+            d.set_item("insufficient_data", false)?;
+            d.set_item("uncertainty_label", "familiarity check unavailable")?;
+        }
+    }
     let couplings = PyList::empty_bound(py);
     for c in &p.couplings {
         let cd = PyDict::new_bound(py);
@@ -681,8 +743,188 @@ fn predict_small_molecule_shifts(
     out.set_item("smiles", smiles.trim())?;
     out.set_item("solvent", &h1.solvent)?;
     out.set_item("mode", pred_mode.as_str())?;
+    let has_fam_data = h1.signals.iter().any(|s| s.familiarity.is_some())
+        || c13.signals.iter().any(|s| s.familiarity.is_some());
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(ref w) = h1.uncertainty_warning {
+        warnings.push(w.clone());
+    }
+    if let Some(ref w) = c13.uncertainty_warning {
+        warnings.push(w.clone());
+    }
+    let has_unfamiliar = !warnings.is_empty();
+    let combined_warning = (!warnings.is_empty()).then(|| warnings.join(" | "));
+    let (uncertainty_calibrated, uncertainty_label) = if has_unfamiliar {
+        (
+            false,
+            "unfamiliar chemistry warning (uncertainty widened, not calibrated)",
+        )
+    } else if !has_fam_data {
+        (false, "familiarity check unavailable")
+    } else {
+        (true, "within training environment support")
+    };
+    out.set_item("h1_warning", h1.uncertainty_warning.as_deref())?;
+    out.set_item("c13_warning", c13.uncertainty_warning.as_deref())?;
+    out.set_item("warning", combined_warning.as_deref())?;
+    out.set_item("has_unfamiliar_atoms", has_unfamiliar)?;
+    out.set_item("uncertainty_calibrated", uncertainty_calibrated)?;
+    out.set_item("uncertainty_label", uncertainty_label)?;
     out.set_item("h1", prediction_list(py, &h1)?)?;
     out.set_item("c13", prediction_list(py, &c13)?)?;
+    Ok(out.into_any().unbind())
+}
+
+/// Generate a deterministic, deduplicated, UFF-minimized 3D conformer ensemble from SMILES.
+///
+/// Args:
+///     smiles: Input molecular SMILES string.
+///     n_conformers: Target number of deduplicated conformers (1..=64, default ``8``).
+///     seed: Deterministic PRNG seed (default ``42``).
+///     temperature_k: Temperature in Kelvin for Boltzmann weighting (default ``298.15``).
+///     include_sdf: Include concatenated V2000 SDF string under ``"sdf"`` (default ``True``).
+///     include_xyz: Include concatenated XYZ string under ``"xyz"`` (default ``False``).
+///
+/// Returns:
+///     Dictionary with ``smiles``, ``canonical_smiles``, ``seed``, ``temperature_k``,
+///     ``n_conformers``, ``converged_count``, ``pruned_duplicates``, ``n_eff``,
+///     ``elements``, ``bonds``, ``coords``, ``energies_kcal_mol``, ``rel_energies_kcal_mol``,
+///     ``boltzmann_weights``, ``heavy_to_3d``, ``heavy_attached_h``, ``conformers``,
+///     ``sdf``, and ``xyz``.
+#[pyfunction]
+#[pyo3(signature = (smiles, n_conformers=8, seed=42, temperature_k=298.15, include_sdf=true, include_xyz=false))]
+fn generate_conformers(
+    py: Python<'_>,
+    smiles: &str,
+    n_conformers: usize,
+    seed: u64,
+    temperature_k: f64,
+    include_sdf: bool,
+    include_xyz: bool,
+) -> PyResult<PyObject> {
+    let trimmed = smiles.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(PyValueError::new_err("SMILES string must not be empty"));
+    }
+    if n_conformers == 0 || n_conformers > conformer_gen::MAX_CONFORMER_GEN_COUNT {
+        return Err(PyValueError::new_err(format!(
+            "n_conformers must be in 1..={}, got {n_conformers}",
+            conformer_gen::MAX_CONFORMER_GEN_COUNT
+        )));
+    }
+    if !temperature_k.is_finite() || temperature_k <= 0.0 {
+        return Err(PyValueError::new_err(format!(
+            "temperature_k must be finite and > 0 K, got {temperature_k}"
+        )));
+    }
+
+    let (canonical_smiles, gen, weights, rel_energies, n_eff) = run_released(py, move || {
+        let cfg = ConformerGenConfig {
+            n_conformers,
+            max_attempts: 24usize.max(n_conformers),
+            seed,
+            temperature_k,
+            ..ConformerGenConfig::default()
+        };
+        let (mol, gen) = conformer_gen::generate_conformers_from_smiles(&trimmed, &cfg)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let energies: Vec<f64> = gen
+            .ensemble
+            .conformers
+            .iter()
+            .map(|c| c.energy_kcal_mol)
+            .collect();
+        let e_min = energies.iter().copied().fold(f64::INFINITY, f64::min);
+        let rel_energies: Vec<f64> = energies.iter().map(|&e| (e - e_min).max(0.0)).collect();
+        let weights = compute_boltzmann_weights(&energies, temperature_k)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let sum_sq: f64 = weights.iter().map(|w| w * w).sum();
+        let n_eff = if sum_sq > 0.0 && sum_sq.is_finite() {
+            1.0 / sum_sq
+        } else {
+            0.0
+        };
+        Ok((mol.to_smiles(), gen, weights, rel_energies, n_eff))
+    })?;
+
+    let first = &gen.ensemble.conformers[0];
+    let elements: Vec<&str> = first.atoms.iter().map(|a| a.element.as_str()).collect();
+    let bonds_py = PyList::empty_bound(py);
+    for b in &first.bonds {
+        let bd = PyDict::new_bound(py);
+        bd.set_item("atom_a", b.atom_a)?;
+        bd.set_item("atom_b", b.atom_b)?;
+        bd.set_item("order", b.order)?;
+        bd.set_item("aromatic", b.aromatic)?;
+        bonds_py.append(bd)?;
+    }
+
+    let energies: Vec<f64> = gen
+        .ensemble
+        .conformers
+        .iter()
+        .map(|c| c.energy_kcal_mol)
+        .collect();
+    let coords_list = PyList::empty_bound(py);
+    let confs_py = PyList::empty_bound(py);
+    let mut sdf_all = include_sdf.then(String::new);
+    let mut xyz_all = include_xyz.then(String::new);
+
+    for ((conf, &rel_e), &w) in gen
+        .ensemble
+        .conformers
+        .iter()
+        .zip(rel_energies.iter())
+        .zip(weights.iter())
+    {
+        let rows: Vec<Vec<f64>> = conf
+            .atoms
+            .iter()
+            .map(|a| a.coords_angstrom.to_vec())
+            .collect();
+        let arr = PyArray2::from_vec2_bound(py, &rows)
+            .map_err(|e| PyRuntimeError::new_err(format!("coord array error: {e}")))?;
+        coords_list.append(&arr)?;
+
+        let cd = PyDict::new_bound(py);
+        cd.set_item("id", &conf.id)?;
+        cd.set_item("energy_kcal_mol", conf.energy_kcal_mol)?;
+        cd.set_item("rel_energy_kcal_mol", rel_e)?;
+        cd.set_item("boltzmann_weight", w)?;
+        cd.set_item("coords", &arr)?;
+        let conf_sdf = include_sdf.then(|| conformer_to_sdf_block(&conf.id, conf));
+        if let (Some(all), Some(ref blk)) = (&mut sdf_all, &conf_sdf) {
+            all.push_str(blk);
+        }
+        cd.set_item("sdf", conf_sdf)?;
+        let conf_xyz = include_xyz.then(|| conformer_to_xyz(conf));
+        if let (Some(all), Some(ref blk)) = (&mut xyz_all, &conf_xyz) {
+            all.push_str(blk);
+        }
+        cd.set_item("xyz", conf_xyz)?;
+        confs_py.append(cd)?;
+    }
+
+    let out = PyDict::new_bound(py);
+    out.set_item("smiles", smiles.trim())?;
+    out.set_item("canonical_smiles", canonical_smiles)?;
+    out.set_item("seed", seed)?;
+    out.set_item("temperature_k", temperature_k)?;
+    out.set_item("n_conformers", gen.ensemble.conformers.len())?;
+    out.set_item("converged_count", gen.converged_count)?;
+    out.set_item("pruned_duplicates", gen.pruned_duplicates)?;
+    out.set_item("n_eff", n_eff)?;
+    out.set_item("elements", elements)?;
+    out.set_item("bonds", bonds_py)?;
+    out.set_item("coords", coords_list)?;
+    out.set_item("energies_kcal_mol", energies)?;
+    out.set_item("rel_energies_kcal_mol", rel_energies)?;
+    out.set_item("boltzmann_weights", weights)?;
+    out.set_item("heavy_to_3d", &gen.heavy_to_3d)?;
+    out.set_item("heavy_attached_h", &gen.heavy_attached_h)?;
+    out.set_item("conformers", confs_py)?;
+    out.set_item("sdf", sdf_all)?;
+    out.set_item("xyz", xyz_all)?;
     Ok(out.into_any().unbind())
 }
 
@@ -1022,8 +1264,7 @@ fn assign_backbone(
     for item in &peaks {
         parsed_peaks.push(pydict_to_peak(item.bind(py))?);
     }
-    let (parsed_peaks, root_used, mut root_warnings) =
-        select_single_hsqc_root_list(parsed_peaks)?;
+    let (parsed_peaks, root_used, mut root_warnings) = select_single_hsqc_root_list(parsed_peaks)?;
     let n_seeds = seeds;
     if !matches!(
         norm_solver.as_str(),
@@ -1607,6 +1848,7 @@ fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(predict_small_molecule_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(predict_heteronucleus_shifts, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_conformers, m)?)?;
     m.add_function(wrap_pyfunction!(predict_protein_coil_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(pick_peaks_2d, m)?)?;
     m.add_function(wrap_pyfunction!(assign_backbone, m)?)?;

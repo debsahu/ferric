@@ -347,11 +347,22 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
         String::from_utf8_lossy(&json_out.stderr)
     );
     let base_val: Value = serde_json::from_slice(&json_out.stdout).expect("valid json");
-    assert_eq!(base_val["uncertainty_calibrated"], true);
-    assert_eq!(
-        base_val["uncertainty_label"],
-        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)"
+    // REQUEST_02: FP(=O)(O)O is outside training support (P-F r2=0, P(=O)(O)(O)F r1=0),
+    // so it must be honestly flagged unfamiliar and NOT labeled calibrated.
+    assert_eq!(base_val["uncertainty_calibrated"], false);
+    assert_eq!(base_val["has_unfamiliar_atoms"], true);
+    assert!(
+        base_val["uncertainty_label"]
+            .as_str()
+            .unwrap_or("")
+            .contains("unfamiliar chemistry warning"),
+        "expected unfamiliar chemistry warning label, got: {}",
+        base_val["uncertainty_label"]
     );
+    assert!(base_val["uncertainty_warning"]
+        .as_str()
+        .unwrap_or("")
+        .contains("unfamiliar"));
     assert_eq!(base_val["predictor"], "gnn");
     assert_eq!(base_val["solvent_requested"], "D2O");
     assert_eq!(base_val["solvent_bucket"], "D2O");

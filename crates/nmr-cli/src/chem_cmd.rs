@@ -54,9 +54,10 @@ const CALC_PROP_KEYS: [&str; 6] = [
 
 fn chem_usage() -> &'static str {
     "Usage:\n\
-       ferric chem [info] (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>)\n\
-         [--out <file.{mol,sdf,smi,inchi,svg,pdf,png,jdx}>] [--solvent CDCl3] [--mhz 400]\n\
-         [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--details]\n\
+       ferric chem [info|nmr] (--smiles <smi> | --name <name> | --inchi <inchi> | --peptide <seq> | --input <file>)\n\
+         [--out <file.{mol,sdf,smi,inchi,svg,pdf,png,jdx,json}>] [--solvent CDCl3] [--mhz 400]\n\
+         [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--details] [--json]\n\
+       ferric chem hetero --smiles <SMILES> [--nucleus 19F|31P|11B|29Si|all] [--predictor gnn|rule] [--solvent <SOLVENT>] [--json] [-o <out>]\n\
        ferric chem --build-hose | build-hose\n\
          --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
        ferric chem --eval | eval\n\
@@ -64,7 +65,14 @@ fn chem_usage() -> &'static str {
 }
 
 pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
-    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+    if args.is_empty() {
+        print!("{}", chem_usage());
+        return Ok(());
+    }
+    if matches!(args.first().map(String::as_str), Some("hetero")) {
+        return crate::heteronuclei_cmd::run_heteronuclei_cli(&args[1..]);
+    }
+    if args.iter().any(|a| a == "-h" || a == "--help") {
         print!("{}", chem_usage());
         return Ok(());
     }
@@ -73,7 +81,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let mut build_hose = false;
     let mut eval_mode = false;
     let slice = match args.first().map(String::as_str) {
-        Some("info") => {
+        Some("info") | Some("nmr") => {
             explicit_info = true;
             &args[1..]
         }
@@ -102,6 +110,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let mut predictor_mode = NmrPredictorMode::Ensemble;
     let mut predictor_explicit = false;
     let mut details = false;
+    let mut json_mode = false;
     let mut hose_table_path: Option<PathBuf> = None;
     let mut gnn_weights_path: Option<PathBuf> = None;
     let mut scaffolds_table_path: Option<PathBuf> = None;
@@ -207,6 +216,9 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             "--details" => {
                 details = true;
             }
+            "--json" => {
+                json_mode = true;
+            }
             "--hose-table" => {
                 i += 1;
                 hose_table_path =
@@ -310,6 +322,9 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         if details {
             rejected.push("--details");
         }
+        if json_mode {
+            rejected.push("--json");
+        }
         if hose_table_path.is_some() {
             rejected.push("--hose-table");
         }
@@ -407,6 +422,9 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
         }
         if details {
             rejected.push("--details");
+        }
+        if json_mode {
+            rejected.push("--json");
         }
         if min_sphere_explicit {
             rejected.push("--min-sphere");
@@ -571,89 +589,257 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
     let (h1_fb, h1_fb_labels) = collect_fallback_signals(&h1, predictor_mode);
     let (c13_fb, c13_fb_labels) = collect_fallback_signals(&c13, predictor_mode);
 
-    println!("=== FERRIC Chemical Structure & 1D NMR Report ===");
-    if h1_fb > 0 || c13_fb > 0 {
-        println!(
-            "Predictor:        {} [fallback: additivity on {}/{} 1H, {}/{} 13C signals]",
-            predictor_mode.as_str(),
-            h1_fb,
-            h1.signals.len(),
-            c13_fb,
-            c13.signals.len()
-        );
+    let mut uncertainty_warnings: Vec<String> = Vec::new();
+    if let Some(ref w) = h1.uncertainty_warning {
+        uncertainty_warnings.push(w.clone());
+    }
+    if let Some(ref w) = c13.uncertainty_warning {
+        uncertainty_warnings.push(w.clone());
+    }
+    let has_familiarity_data = h1.signals.iter().any(|s| s.familiarity.is_some())
+        || c13.signals.iter().any(|s| s.familiarity.is_some());
+    let has_unfamiliar_atoms = !uncertainty_warnings.is_empty();
+    let (uncertainty_calibrated, uncertainty_label) = if has_unfamiliar_atoms {
+        (
+            false,
+            "unfamiliar chemistry warning (uncertainty widened, not calibrated)",
+        )
+    } else if !has_familiarity_data {
+        (false, "familiarity check unavailable")
     } else {
-        println!("Predictor:        {}", predictor_mode.as_str());
+        (true, "within training environment support")
+    };
+
+    #[derive(Serialize)]
+    struct UnfamiliarSignalSummary {
+        nucleus: &'static str,
+        group_label: String,
+        atoms: Vec<usize>,
+        shift_ppm: f64,
+        sd_ppm: f64,
+        score: f64,
+        support_r1: u32,
+        support_r2: u32,
+        sigma_multiplier: f64,
+        reason: String,
     }
-    println!("IUPAC Name:       {pin}");
-    println!("Canonical SMILES: {can_smi}");
-    println!("Structure ID:     {inchi}");
-    println!("Structure Hash:   {inchikey}");
-    println!(
-        "Formula:          {}  (MW: {:.2} g/mol, Exact Mass: {:.5} Da, RDBE: {:.1})",
-        props.formula, props.molecular_weight, props.monoisotopic_mass, props.rdbe
-    );
-    println!("Composition:      {}", props.elemental_analysis_text);
-    println!(
-        "PhysChem:         cLogP={:.2}, TPSA={:.1} A^2, HBD={}, HBA={}, RotBonds={}, Lipinski Ro5={}",
-        props.clogp,
-        props.tpsa,
-        props.h_bond_donors,
-        props.h_bond_acceptors,
-        props.rotatable_bonds,
-        if props.lipinski_ro5_pass { "PASS" } else { "FAIL" }
-    );
-    if !cip.atoms.is_empty() || !cip.bonds.is_empty() {
-        let mut tags = Vec::new();
-        for (&idx, lbl) in &cip.atoms {
-            tags.push(format!("atom {}={}", idx + 1, lbl.as_str()));
+    let mut unfamiliar_signals: Vec<UnfamiliarSignalSummary> = Vec::new();
+    for (nuc_str, pred) in [("1H", &h1), ("13C", &c13)] {
+        for sig in &pred.signals {
+            if let Some(ref f) = sig.familiarity {
+                if !f.is_familiar {
+                    unfamiliar_signals.push(UnfamiliarSignalSummary {
+                        nucleus: nuc_str,
+                        group_label: sig.group_label.clone(),
+                        atoms: sig.atoms.clone(),
+                        shift_ppm: sig.shift_ppm,
+                        sd_ppm: sig.sd_ppm,
+                        score: f.score,
+                        support_r1: f.support_r1,
+                        support_r2: f.support_r2,
+                        sigma_multiplier: f.sigma_multiplier,
+                        reason: f
+                            .reason
+                            .clone()
+                            .unwrap_or_else(|| "unfamiliar environment".to_string()),
+                    });
+                }
+            }
         }
-        for (&idx, lbl) in &cip.bonds {
-            tags.push(format!("bond {}={}", idx + 1, lbl.as_str()));
-        }
-        if !tags.is_empty() {
-            println!("CIP Stereocenters: {}", tags.join(", "));
-        }
-    }
-    println!("\n{}", h1.acs_text(mhz));
-    if h1_fb > 0 {
-        println!(
-            "  [fallback: additivity] {}/{} 1H signal(s) not covered by {}: {}",
-            h1_fb,
-            h1.signals.len(),
-            predictor_mode.as_str(),
-            h1_fb_labels.join(", ")
-        );
-    }
-    println!("{}", c13.acs_text(mhz));
-    if c13_fb > 0 {
-        println!(
-            "  [fallback: additivity] {}/{} 13C signal(s) not covered by {}: {}",
-            c13_fb,
-            c13.signals.len(),
-            predictor_mode.as_str(),
-            c13_fb_labels.join(", ")
-        );
     }
 
-    if details {
-        println!("\n--- 1H NMR Details (Source / Sphere / SD_ppm / Quality) ---");
-        if h1_fb > 0 {
-            println!(
-                "Note: {}/{} 1H signal(s) fell back to additivity ([fallback: additivity]).",
-                h1_fb,
-                h1.signals.len()
-            );
+    let emit_json = json_mode
+        || out_file
+            .as_deref()
+            .and_then(|p| p.extension())
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("json"));
+
+    if emit_json {
+        #[derive(Serialize)]
+        struct ChemPhysPropsJson<'a> {
+            formula: &'a str,
+            molecular_weight: f64,
+            monoisotopic_mass: f64,
+            rdbe: f64,
+            elemental_analysis_text: &'a str,
+            clogp: f64,
+            tpsa: f64,
+            h_bond_donors: usize,
+            h_bond_acceptors: usize,
+            rotatable_bonds: usize,
+            lipinski_ro5_pass: bool,
         }
-        println!("{}", h1.details_tsv());
-        println!("\n--- 13C NMR Details (Source / Sphere / SD_ppm / Quality) ---");
-        if c13_fb > 0 {
+        #[derive(Serialize)]
+        struct ChemInfoJson<'a> {
+            predictor: &'static str,
+            iupac_name: &'a str,
+            canonical_smiles: &'a str,
+            inchi: &'a str,
+            inchikey: &'a str,
+            solvent: &'a str,
+            mhz: f64,
+            properties: ChemPhysPropsJson<'a>,
+            uncertainty_calibrated: bool,
+            uncertainty_label: &'static str,
+            has_unfamiliar_atoms: bool,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            uncertainty_warnings: Vec<String>,
+            #[serde(skip_serializing_if = "Vec::is_empty")]
+            unfamiliar_signals: Vec<UnfamiliarSignalSummary>,
+            h1_acs: String,
+            c13_acs: String,
+            h1: &'a NmrPrediction,
+            c13: &'a NmrPrediction,
+        }
+        let payload = ChemInfoJson {
+            predictor: predictor_mode.as_str(),
+            iupac_name: &pin,
+            canonical_smiles: &can_smi,
+            inchi: &inchi,
+            inchikey: &inchikey,
+            solvent: &solvent,
+            mhz,
+            properties: ChemPhysPropsJson {
+                formula: &props.formula,
+                molecular_weight: props.molecular_weight,
+                monoisotopic_mass: props.monoisotopic_mass,
+                rdbe: props.rdbe,
+                elemental_analysis_text: &props.elemental_analysis_text,
+                clogp: props.clogp,
+                tpsa: props.tpsa,
+                h_bond_donors: props.h_bond_donors,
+                h_bond_acceptors: props.h_bond_acceptors,
+                rotatable_bonds: props.rotatable_bonds,
+                lipinski_ro5_pass: props.lipinski_ro5_pass,
+            },
+            uncertainty_calibrated,
+            uncertainty_label,
+            has_unfamiliar_atoms,
+            uncertainty_warnings,
+            unfamiliar_signals,
+            h1_acs: h1.acs_text(mhz),
+            c13_acs: c13.acs_text(mhz),
+            h1: &h1,
+            c13: &c13,
+        };
+        let rendered = serde_json::to_string_pretty(&payload)
+            .map_err(|e| format!("failed to serialize chem JSON: {e}"))?;
+        if let Some(ref out_p) = out_file {
+            if out_p
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+            {
+                fs::write(out_p, format!("{rendered}\n")).map_err(|e| format!("{e}"))?;
+                eprintln!("Exported -> {}", out_p.display());
+                return Ok(());
+            }
+        }
+        println!("{rendered}");
+        if out_file.is_none() {
+            return Ok(());
+        }
+    } else {
+        println!("=== FERRIC Chemical Structure & 1D NMR Report ===");
+        if h1_fb > 0 || c13_fb > 0 {
             println!(
-                "Note: {}/{} 13C signal(s) fell back to additivity ([fallback: additivity]).",
+                "Predictor:        {} [fallback: additivity on {}/{} 1H, {}/{} 13C signals]",
+                predictor_mode.as_str(),
+                h1_fb,
+                h1.signals.len(),
                 c13_fb,
                 c13.signals.len()
             );
+        } else {
+            println!("Predictor:        {}", predictor_mode.as_str());
         }
-        println!("{}", c13.details_tsv());
+        println!("IUPAC Name:       {pin}");
+        println!("Canonical SMILES: {can_smi}");
+        println!("Structure ID:     {inchi}");
+        println!("Structure Hash:   {inchikey}");
+        println!(
+            "Formula:          {}  (MW: {:.2} g/mol, Exact Mass: {:.5} Da, RDBE: {:.1})",
+            props.formula, props.molecular_weight, props.monoisotopic_mass, props.rdbe
+        );
+        println!("Composition:      {}", props.elemental_analysis_text);
+        println!(
+            "PhysChem:         cLogP={:.2}, TPSA={:.1} A^2, HBD={}, HBA={}, RotBonds={}, Lipinski Ro5={}",
+            props.clogp,
+            props.tpsa,
+            props.h_bond_donors,
+            props.h_bond_acceptors,
+            props.rotatable_bonds,
+            if props.lipinski_ro5_pass { "PASS" } else { "FAIL" }
+        );
+        if has_unfamiliar_atoms {
+            println!("Uncertainty:      {uncertainty_label}");
+        }
+        if !cip.atoms.is_empty() || !cip.bonds.is_empty() {
+            let mut tags = Vec::new();
+            for (&idx, lbl) in &cip.atoms {
+                tags.push(format!("atom {}={}", idx + 1, lbl.as_str()));
+            }
+            for (&idx, lbl) in &cip.bonds {
+                tags.push(format!("bond {}={}", idx + 1, lbl.as_str()));
+            }
+            if !tags.is_empty() {
+                println!("CIP Stereocenters: {}", tags.join(", "));
+            }
+        }
+        println!("\n{}", h1.acs_text(mhz));
+        if let Some(ref w) = h1.uncertainty_warning {
+            println!("  WARNING: {w}");
+        }
+        if h1_fb > 0 {
+            println!(
+                "  [fallback: additivity] {}/{} 1H signal(s) not covered by {}: {}",
+                h1_fb,
+                h1.signals.len(),
+                predictor_mode.as_str(),
+                h1_fb_labels.join(", ")
+            );
+        }
+        println!("{}", c13.acs_text(mhz));
+        if let Some(ref w) = c13.uncertainty_warning {
+            println!("  WARNING: {w}");
+        }
+        if c13_fb > 0 {
+            println!(
+                "  [fallback: additivity] {}/{} 13C signal(s) not covered by {}: {}",
+                c13_fb,
+                c13.signals.len(),
+                predictor_mode.as_str(),
+                c13_fb_labels.join(", ")
+            );
+        }
+
+        if details {
+            println!("\n--- 1H NMR Details (Source / Sphere / SD_ppm / Quality) ---");
+            if h1_fb > 0 {
+                println!(
+                    "Note: {}/{} 1H signal(s) fell back to additivity ([fallback: additivity]).",
+                    h1_fb,
+                    h1.signals.len()
+                );
+            }
+            println!("{}", h1.details_tsv());
+            if let Some(ref w) = h1.uncertainty_warning {
+                println!("WARNING: {w}");
+            }
+            println!("\n--- 13C NMR Details (Source / Sphere / SD_ppm / Quality) ---");
+            if c13_fb > 0 {
+                println!(
+                    "Note: {}/{} 13C signal(s) fell back to additivity ([fallback: additivity]).",
+                    c13_fb,
+                    c13.signals.len()
+                );
+            }
+            println!("{}", c13.details_tsv());
+            if let Some(ref w) = c13.uncertainty_warning {
+                println!("WARNING: {w}");
+            }
+        }
     }
 
     if let Some(out_p) = out_file {

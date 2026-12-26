@@ -152,7 +152,7 @@ fn test_cli_mcp_stdio_read_only_and_read_write_subprocess_roundtrip() {
     assert_eq!(lines.len(), 6);
     assert_eq!(lines[0]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION);
     let ro_tools = lines[1]["result"]["tools"].as_array().expect("tools");
-    assert_eq!(ro_tools.len(), 28);
+    assert_eq!(ro_tools.len(), 29);
     let prompts = lines[2]["result"]["prompts"].as_array().expect("prompts");
     assert_eq!(prompts.len(), 6);
     assert_eq!(lines[3]["result"]["isError"], false);
@@ -1010,6 +1010,31 @@ fn test_cli_mcp_phase35_tools_smoke() {
                     }
                 }
             }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "generate_3d_conformers",
+                    "arguments": {
+                        "smiles": "CCCC",
+                        "n_conformers": 4,
+                        "seed": 42,
+                        "temperature_k": 298.15,
+                        "include_sdf": true,
+                        "include_xyz": true
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "predict_heteronucleus_shifts",
+                    "arguments": { "smiles": "CF", "nucleus": "19F" }
+                }
+            }),
         ] {
             writeln!(stdin, "{}", serde_json::to_string(&req).expect("json")).expect("write line");
         }
@@ -1025,7 +1050,7 @@ fn test_cli_mcp_phase35_tools_smoke() {
         .lines()
         .map(|l| serde_json::from_str(l).expect("parse jsonrpc line"))
         .collect();
-    assert_eq!(lines.len(), 3);
+    assert_eq!(lines.len(), 5);
     assert_eq!(lines[0]["result"]["isError"], false);
     assert_eq!(
         lines[0]["result"]["structuredContent"]["synthetic_demo"],
@@ -1048,4 +1073,35 @@ fn test_cli_mcp_phase35_tools_smoke() {
         .map(|v| v.as_f64().unwrap())
         .sum();
     assert!((sum_p - 1.0).abs() <= 1e-12);
+
+    // generate_3d_conformers check
+    assert_eq!(lines[3]["result"]["isError"], false);
+    let conf_sc = &lines[3]["result"]["structuredContent"];
+    assert_eq!(conf_sc["seed"], 42);
+    let w_sum: f64 = conf_sc["boltzmann_weights"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .sum();
+    assert!((w_sum - 1.0).abs() <= 1e-9);
+    assert!(conf_sc["n_eff"].as_f64().unwrap() >= 1.0 - 1e-9);
+    assert!(conf_sc["conformers"][0]["sdf_block"]
+        .as_str()
+        .unwrap()
+        .contains("M  END"));
+    assert!(conf_sc["conformers"][0]["xyz"]
+        .as_str()
+        .unwrap()
+        .contains("energy_kcal_mol="));
+
+    // REQUEST_02 unfamiliar chemistry warning passthrough on CH3F
+    assert_eq!(lines[4]["result"]["isError"], false);
+    let unfam_sc = &lines[4]["result"]["structuredContent"];
+    assert_eq!(unfam_sc["uncertainty_calibrated"], false);
+    assert_eq!(unfam_sc["has_unfamiliar_atoms"], true);
+    let warn = unfam_sc["uncertainty_warning"].as_str().unwrap();
+    assert!(warn.to_ascii_lowercase().contains("unfamiliar"));
+    assert!(warn.contains("CH3"));
+    assert!(!unfam_sc["unfamiliar_atoms"].as_array().unwrap().is_empty());
 }
