@@ -4306,7 +4306,7 @@ pub fn execute_dag_manifest_real(
             ingest_dataset_path.as_deref(),
             opts,
         )?;
-        let stage_warnings: Vec<String> = rt.warnings.drain(..).collect();
+        let stage_warnings: Vec<String> = std::mem::take(&mut rt.warnings);
         for w in &stage_warnings {
             push_unique_warning(&mut warnings, w.clone());
         }
