@@ -1702,6 +1702,14 @@ impl ChemBackendAdapter for CoreChemBackendAdapter {
     }
 }
 
+struct ParsedStarEntitySeq {
+    sequence: Vec<String>,
+    seq_ids: Vec<i32>,
+    total_entities: usize,
+    polymer_count: usize,
+    chosen_id: String,
+}
+
 type Peaks2dDragSnapshot = (Vec<Peak>, BTreeMap<(i64, i64), String>, DataOrigin);
 
 #[derive(Clone, Debug)]
@@ -7302,6 +7310,10 @@ impl NmrWorkbenchApp {
 
     fn load_demo_and_solve(&mut self) {
         let ref_data = build_synthetic_ubiquitin();
+        // R6 S2: clear prior user/stale protein state before loading the built-in demo so
+        // `load_from_reference` simulates demo peaks rather than relabeling user peaks as Demo.
+        self.clear_stale_protein_and_2d_state();
+        self.regime_kind = GuiRegimeKind::Globular;
         self.load_from_reference(ref_data);
         let _ = self.mol3d_panel.load_structure_text(
             DEMO_UBIQUITIN_1UBQ_PDB,
@@ -8033,11 +8045,10 @@ impl NmrWorkbenchApp {
     }
 
     /// Parse sequence-only NMR-STAR entries containing `_Entity_comp_index` rows (`M3` / `M1`),
-    /// grouping by `Entity_ID` and selecting the first polymer entity (`len >= 2`), skipping
-    /// single-residue ligands like `ZN`. Returns `(sequence, seq_ids, total_entities, chosen_id)`.
-    fn parse_star_entity_comp_index_sequence(
-        text: &str,
-    ) -> Option<(Vec<String>, Vec<i32>, usize, String)> {
+    /// collecting ALL loops across the entire file first, grouping by `Entity_ID`, and selecting
+    /// the first polymer entity (`len >= 2`), skipping single-residue ligands like `ZN`.
+    /// Returns `(sequence, seq_ids, total_entities, polymer_count, chosen_id)`.
+    fn parse_star_entity_comp_index_sequence(text: &str) -> Option<ParsedStarEntitySeq> {
         let mut tokens: Vec<&str> = Vec::new();
         for raw_ln in text.lines() {
             let line = raw_ln.trim();
@@ -8047,6 +8058,8 @@ impl NmrWorkbenchApp {
             let stripped = line.split('#').next().unwrap_or(line).trim();
             tokens.extend(stripped.split_whitespace());
         }
+        let mut entities: Vec<(String, Vec<String>, Vec<i32>)> = Vec::new();
+        let mut loop_seq = 0usize;
         let mut i = 0usize;
         while i < tokens.len() {
             if tokens[i].eq_ignore_ascii_case("loop_") {
@@ -8075,15 +8088,16 @@ impl NmrWorkbenchApp {
                     i += 1;
                 }
                 if let (Some(ic), Some(cc)) = (id_col, comp_col) {
+                    loop_seq += 1;
+                    let default_eid = format!("{loop_seq}");
                     let ncols = tags.len();
                     if ncols > 0 {
-                        let mut entities: Vec<(String, Vec<String>, Vec<i32>)> = Vec::new();
                         while rows_start + ncols <= i {
                             let row = &tokens[rows_start..rows_start + ncols];
                             let eid = entity_col
                                 .map(|ec| row[ec].trim_matches(|c| c == '\'' || c == '"'))
                                 .filter(|s| !s.is_empty() && *s != "." && *s != "?")
-                                .unwrap_or("1")
+                                .unwrap_or(&default_eid)
                                 .to_string();
                             if let Ok(sid) = row[ic].parse::<i32>() {
                                 let aa = row[cc].trim_matches(|c| c == '\'' || c == '"');
@@ -8104,15 +8118,6 @@ impl NmrWorkbenchApp {
                             }
                             rows_start += ncols;
                         }
-                        if !entities.is_empty() {
-                            let total = entities.len();
-                            let chosen_idx = entities
-                                .iter()
-                                .position(|(_, seq, _)| seq.len() >= 2)
-                                .unwrap_or(0);
-                            let (chosen_id, seq, ids) = entities.swap_remove(chosen_idx);
-                            return Some((seq, ids, total, chosen_id));
-                        }
                     }
                 }
                 if i < tokens.len() && tokens[i].eq_ignore_ascii_case("stop_") {
@@ -8122,7 +8127,23 @@ impl NmrWorkbenchApp {
                 i += 1;
             }
         }
-        None
+        if entities.is_empty() {
+            return None;
+        }
+        let total = entities.len();
+        let polymer_count = entities.iter().filter(|(_, seq, _)| seq.len() >= 2).count();
+        let chosen_idx = entities
+            .iter()
+            .position(|(_, seq, _)| seq.len() >= 2)
+            .unwrap_or(0);
+        let (chosen_id, seq, ids) = entities.swap_remove(chosen_idx);
+        Some(ParsedStarEntitySeq {
+            sequence: seq,
+            seq_ids: ids,
+            total_entities: total,
+            polymer_count,
+            chosen_id,
+        })
     }
 
     fn load_from_reference(&mut self, ref_data: Reference) {
@@ -9899,22 +9920,26 @@ impl NmrWorkbenchApp {
                     self.workspace_mode = WorkspaceMode::ProteinNmr;
                 }
                 Err(e) => {
-                    // M3 / M1: accept sequence-only NMR-STAR with `_Entity_comp_index` rows,
-                    // picking the first polymer entity (`len >= 2`) and noting multiple entities.
-                    if let Some((seq, ids, total_entities, chosen_id)) =
-                        Self::parse_star_entity_comp_index_sequence(trimmed)
-                    {
-                        let n_res = seq.len();
-                        let ent_note = if total_entities > 1 {
+                    // M3 / M1: accept sequence-only NMR-STAR with `_Entity_comp_index` rows across
+                    // ALL loops, picking the first polymer entity (`len >= 2`) and noting multiple entities.
+                    if let Some(parsed) = Self::parse_star_entity_comp_index_sequence(trimmed) {
+                        let n_res = parsed.sequence.len();
+                        let ent_note = if parsed.polymer_count > 1 {
                             format!(
-                                "; selected polymer entity {chosen_id} (1 of {total_entities} entities)"
+                                "; selected polymer entity {} (1 of {} polymers, {} entities)",
+                                parsed.chosen_id, parsed.polymer_count, parsed.total_entities
+                            )
+                        } else if parsed.total_entities > 1 {
+                            format!(
+                                "; selected polymer entity {} (1 of {} entities)",
+                                parsed.chosen_id, parsed.total_entities
                             )
                         } else {
                             String::new()
                         };
                         self.apply_parsed_sequence(
-                            seq,
-                            ids,
+                            parsed.sequence,
+                            parsed.seq_ids,
                             format!(
                                 "Loaded {n_res} residue sequence from NMR-STAR _Entity_comp_index ({source_label}){ent_note}"
                             ),
@@ -21201,10 +21226,20 @@ impl NmrWorkbenchApp {
                 self.chord_dispatcher.open_cheat_sheet();
             }
             WorkbenchAction::ReSimulateSyntheticNoise => {
-                self.sim_seed = self.sim_seed.wrapping_add(1);
-                if let Some(r) = self.reference.clone() {
-                    self.load_from_reference(r);
-                    self.run_assignment();
+                let has_user_peaks = (self.peaks_origin == DataOrigin::User
+                    && !self.peaks.is_empty())
+                    || (self.c13_picked_origin == DataOrigin::User
+                        && self.c13_picked_dataset.is_some());
+                if has_user_peaks {
+                    self.status_msg =
+                        "User peaks are loaded — no synthetic noise simulation was run."
+                            .to_string();
+                } else {
+                    self.sim_seed = self.sim_seed.wrapping_add(1);
+                    if let Some(r) = self.reference.clone() {
+                        self.load_from_reference(r);
+                        self.run_assignment();
+                    }
                 }
             }
             WorkbenchAction::ShowAboutAndProvenance => {
@@ -39376,6 +39411,217 @@ _Atom_chem_shift.Val\n\
                 .iter()
                 .any(|p| (p.h - 7.84).abs() < 0.01 && (p.n - 116.2).abs() < 0.1),
             "M4: user peak (7.84, 116.2) missing"
+        );
+    }
+
+    #[test]
+    fn test_r6_s1_s2_m1_m2() {
+        let make_1h_six = |label: &str| {
+            let n = 1024usize;
+            let axis = nmr_core::spectrum::AxisPpm::from_bounds("1H", n, 10.0, 0.0, 500.0);
+            let peaks = [
+                (8.10, 1.0),
+                (7.50, 0.9),
+                (6.80, 0.8),
+                (4.35, 1.0),
+                (2.10, 0.95),
+                (1.35, 1.2),
+            ];
+            let mut real = vec![0.0_f64; n];
+            for (i, slot) in real.iter_mut().enumerate().take(n) {
+                let p = axis.index_to_ppm(i as f64);
+                for &(cp, amp) in &peaks {
+                    let dx = (p - cp) / 0.04;
+                    *slot += amp / (1.0 + dx * dx);
+                }
+            }
+            nmr_core::nmr1d::Spectrum1D::new(
+                label.to_string(),
+                nmr_core::nmr1d::Experiment1DKind::Proton1D,
+                axis,
+                real,
+                None,
+            )
+        };
+
+        // S1: Salts and multi-fragment canvases refine 6/6 signals, plus single-signal and
+        // whole-molecule refine without false "earlier structure" mismatch errors.
+        for smi in [
+            "CCOC(=O)c1ccccc1",
+            "CCOC(=O)c1ccccc1.O",
+            "CCOC(=O)c1ccccc1.CCO",
+            "CC[NH3+].[Cl-]",
+            "CC(=O)[O-].[Na+]",
+        ] {
+            let mut app = super::NmrWorkbenchApp::default();
+            app.load_text_in_memory(&format!("{smi} sample\n"), "sample.smi");
+            app.stack1d_panel
+                .load_user_spectra(vec![make_1h_six("six_sig")]);
+            app.stack1d_panel
+                .sync_from_octet_workbench(&app.octet_app, &[]);
+            assert_eq!(
+                app.stack1d_panel.fitted_signals.len(),
+                6,
+                "S1 ({smi}): expected 6 fitted signals"
+            );
+            let n_ref = app.stack1d_panel.refine_all_signals_with_qm();
+            assert_eq!(
+                n_ref, 6,
+                "S1 ({smi}): refine_all must refine 6/6 (status={})",
+                app.stack1d_panel.status_message
+            );
+            // Single signal refine afterwards must NOT fail with mismatch error.
+            let single_res = app.stack1d_panel.refine_signal_with_qm(0);
+            assert!(
+                single_res.is_ok(),
+                "S1 ({smi}): single-signal refine failed: {:?}",
+                single_res.err()
+            );
+            // Whole-molecule refine afterwards must NOT fail with "earlier structure".
+            if let Err(err) = app.stack1d_panel.refine_whole_molecule_with_qm() {
+                assert!(
+                    !err.to_ascii_lowercase().contains("earlier structure"),
+                    "S1 ({smi}): whole-molecule refine hit false structure mismatch: {err}"
+                );
+            }
+        }
+
+        // S2(a): Load user HSQC peaks -> Load Ubiquitin Demo -> matches clean baseline demo exactly
+        // (all peaks simulated & marked Demo, not user peaks relabeled as Demo).
+        let mut app_baseline = super::NmrWorkbenchApp::default();
+        app_baseline.load_demo_and_solve();
+        let baseline_peaks = app_baseline.peaks.len();
+        let baseline_assigned = app_baseline
+            .assign_res
+            .as_ref()
+            .map_or(0, |r| r.position.iter().filter(|&&p| p >= 0).count());
+        assert!(baseline_peaks > 100 && baseline_assigned >= 60);
+
+        let mut app_demo_h = super::NmrWorkbenchApp::default();
+        let hsqc_tsv = "experiment\tH\tN\tC\tsign\n\
+HSQC\t8.1100\t120.100\t.\t1\n\
+HSQC\t8.2200\t121.200\t.\t1\n";
+        app_demo_h.load_text_in_memory(hsqc_tsv, "user_hsqc.tsv");
+        assert_eq!(app_demo_h.peaks_origin, super::DataOrigin::User);
+        assert_eq!(app_demo_h.peaks.len(), 2);
+        app_demo_h.load_demo_and_solve();
+        assert_eq!(app_demo_h.peaks_origin, super::DataOrigin::Demo);
+        assert_eq!(
+            app_demo_h.peaks.len(),
+            baseline_peaks,
+            "S2(a): demo peak count must match fresh baseline demo"
+        );
+        let assigned_h = app_demo_h
+            .assign_res
+            .as_ref()
+            .map_or(0, |r| r.position.iter().filter(|&&p| p >= 0).count());
+        assert_eq!(
+            assigned_h, baseline_assigned,
+            "S2(a): assigned residue count must match fresh baseline demo"
+        );
+
+        // S2(b): Load user 13C peaks -> Load Ubiquitin Demo -> simulated peaks Demo, regime reset to Globular.
+        let mut app_demo_c = super::NmrWorkbenchApp::default();
+        let c13_tsv = "\
+# exp\tdim1\tdim2\tdim3\tsign\theight
+CON\t177.20\t114.50\t.\t1\t1200.0
+CON\t174.10\t109.20\t.\t1\t1150.0
+";
+        app_demo_c.load_text_in_memory(c13_tsv, "user_c13.tsv");
+        assert_eq!(app_demo_c.c13_picked_origin, super::DataOrigin::User);
+        app_demo_c.load_demo_and_solve();
+        assert_eq!(app_demo_c.regime_kind, super::GuiRegimeKind::Globular);
+        assert!(app_demo_c.c13_picked_dataset.is_none());
+        assert_eq!(app_demo_c.peaks_origin, super::DataOrigin::Demo);
+        assert_eq!(app_demo_c.peaks.len(), baseline_peaks);
+        let assigned_c = app_demo_c
+            .assign_res
+            .as_ref()
+            .map_or(0, |r| r.position.iter().filter(|&&p| p >= 0).count());
+        assert_eq!(
+            assigned_c, baseline_assigned,
+            "S2(b): assigned residue count must match fresh baseline demo"
+        );
+
+        // M1(a): Separate loops with ZN in loop 1 and MET ALA in loop 2 -> loads MET ALA.
+        let separate_zn_star = "\
+data_sep_zn\n\
+save_ent1\n\
+loop_\n\
+_Entity_comp_index.ID\n\
+_Entity_comp_index.Comp_ID\n\
+1 ZN\n\
+stop_\n\
+save_\n\
+save_ent2\n\
+loop_\n\
+_Entity_comp_index.ID\n\
+_Entity_comp_index.Comp_ID\n\
+1 MET\n\
+2 ALA\n\
+stop_\n\
+save_\n";
+        let mut app_m1a = super::NmrWorkbenchApp::default();
+        app_m1a.load_text_in_memory(separate_zn_star, "sep_zn.str");
+        assert_eq!(
+            app_m1a.sequence,
+            vec!["MET", "ALA"],
+            "M1(a): must skip ZN ligand loop and pick MET ALA polymer loop, status={}",
+            app_m1a.status_msg
+        );
+
+        // M1(b): Two polymer entities in separate loops -> notes "1 of 2 polymers".
+        let separate_two_polymers = "\
+data_sep_2poly\n\
+save_ent1\n\
+loop_\n\
+_Entity_comp_index.ID\n\
+_Entity_comp_index.Comp_ID\n\
+1 MET\n\
+2 ALA\n\
+stop_\n\
+save_\n\
+save_ent2\n\
+loop_\n\
+_Entity_comp_index.ID\n\
+_Entity_comp_index.Comp_ID\n\
+1 GLY\n\
+2 SER\n\
+stop_\n\
+save_\n";
+        let mut app_m1b = super::NmrWorkbenchApp::default();
+        app_m1b.load_text_in_memory(separate_two_polymers, "sep_2poly.str");
+        assert_eq!(app_m1b.sequence, vec!["MET", "ALA"]);
+        assert!(
+            app_m1b.status_msg.contains("1 of 2 polymers"),
+            "M1(b): expected '1 of 2 polymers' note, got: {}",
+            app_m1b.status_msg
+        );
+
+        // M2: ReSimulateSyntheticNoise with user peaks loaded refuses honestly.
+        let mut app_m2 = super::NmrWorkbenchApp::default();
+        app_m2.load_text_in_memory(hsqc_tsv, "user_hsqc.tsv");
+        let star_txt = "\
+data_ref\n\
+loop_\n\
+_Atom_chem_shift.Seq_ID\n\
+_Atom_chem_shift.Comp_ID\n\
+_Atom_chem_shift.Atom_ID\n\
+_Atom_chem_shift.Atom_type\n\
+_Atom_chem_shift.Val\n\
+1 MET N N 120.0\n\
+1 MET H H 8.20\n";
+        app_m2.load_text_in_memory(star_txt, "ref.str");
+        app_m2.dispatch_workbench_action(
+            &eframe::egui::Context::default(),
+            nmr_gui::workflow_bar::WorkbenchAction::ReSimulateSyntheticNoise,
+        );
+        assert!(
+            app_m2
+                .status_msg
+                .contains("no synthetic noise simulation was run"),
+            "M2: expected honest refusal message, got: {}",
+            app_m2.status_msg
         );
     }
 }

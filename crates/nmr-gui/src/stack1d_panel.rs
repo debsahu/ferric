@@ -6743,6 +6743,14 @@ impl Stack1dState {
     /// when a structure is active, or explicit first-order Pascal multiplet fitting when no
     /// structure is active (`B5`). Automatically updates fitted/residual overlays and dossier state.
     pub fn refine_signal_with_qm(&mut self, sig_idx: usize) -> Result<QmFitResult, String> {
+        self.refine_signal_with_qm_inner(sig_idx, true)
+    }
+
+    fn refine_signal_with_qm_inner(
+        &mut self,
+        sig_idx: usize,
+        check_structure_guard: bool,
+    ) -> Result<QmFitResult, String> {
         if self.active_trace_is_non_1h() {
             return Err(
                 "QM multiplet refinement is only available for 1H spectra; switch to a 1H trace first."
@@ -6755,7 +6763,9 @@ impl Stack1dState {
                 "Current signals belong to another 1H page ('{owner_lbl}'); switch to that page or click 2. Predict in Workbench to sync this spectrum (replaces '{owner_lbl}'s refined fits)."
             ));
         }
-        if self.fitted_signals.iter().any(|s| s.qm_refined) && !self.active_structure_matches_fit()
+        if check_structure_guard
+            && self.fitted_signals.iter().any(|s| s.qm_refined)
+            && !self.active_structure_matches_fit()
         {
             return Err(
                 "Current refined fits belong to an earlier structure — restore the original molecule or click 2. Predict in Workbench before refining."
@@ -7352,10 +7362,13 @@ impl Stack1dState {
                     .to_string();
             return 0;
         }
+        let total_sigs = self.fitted_signals.len();
         let mut ok_count = 0usize;
-        for i in 0..self.fitted_signals.len() {
-            if self.refine_signal_with_qm(i).is_ok() {
-                ok_count += 1;
+        let mut refused_count = 0usize;
+        for i in 0..total_sigs {
+            match self.refine_signal_with_qm_inner(i, false) {
+                Ok(_) => ok_count += 1,
+                Err(_) => refused_count += 1,
             }
         }
         self.check_and_resolve_coupling_reciprocity();
@@ -7413,10 +7426,15 @@ impl Stack1dState {
             .collect();
         let any_refit = !to_refit.is_empty();
         for i in to_refit {
-            let _ = self.refine_signal_with_qm(i);
+            let _ = self.refine_signal_with_qm_inner(i, false);
         }
         if any_refit {
             self.check_and_resolve_coupling_reciprocity();
+        }
+        if refused_count > 0 {
+            self.status_message = format!(
+                "Refined {ok_count}/{total_sigs} signals ({refused_count} refused/failed)."
+            );
         }
         ok_count
     }
@@ -9066,8 +9084,10 @@ impl Stack1dState {
         h
     }
 
-    /// Order-sensitive structure signature of the active molecule displayed in `octet` (`S2`).
-    pub fn current_octet_structure_sig(octet: &ChemDrawPanel) -> Option<u64> {
+    /// Canonical active molecule extracted from `octet` (using `active_molecule_subgraph()`,
+    /// falling back to `octet.scene` only when the subgraph is empty). Shared by all `fit_structure_*`
+    /// storage and verification paths so salts/multi-fragment canvases always agree (`R6 S1`).
+    pub fn current_octet_active_molecule(octet: &ChemDrawPanel) -> Option<Molecule> {
         let active = octet.active_molecule_subgraph();
         let scene = if !active.atoms.is_empty() {
             &active
@@ -9077,7 +9097,12 @@ impl Stack1dState {
             return None;
         };
         let mol = Molecule::from(scene);
-        (!mol.atoms.is_empty()).then(|| Self::hash_ordered_molecule(&mol))
+        (!mol.atoms.is_empty()).then_some(mol)
+    }
+
+    /// Order-sensitive structure signature of the active molecule displayed in `octet` (`S2`).
+    pub fn current_octet_structure_sig(octet: &ChemDrawPanel) -> Option<u64> {
+        Self::current_octet_active_molecule(octet).map(|mol| Self::hash_ordered_molecule(&mol))
     }
 
     fn active_structure_matches_fit(&self) -> bool {
@@ -9097,15 +9122,7 @@ impl Stack1dState {
 
     /// Canonical SMILES of the active molecule displayed in `octet`, if non-empty (`S1`).
     pub fn current_octet_canonical_smiles(octet: &ChemDrawPanel) -> Option<String> {
-        let active = octet.active_molecule_subgraph();
-        let scene = if !active.atoms.is_empty() {
-            &active
-        } else if !octet.scene.atoms.is_empty() {
-            &octet.scene
-        } else {
-            return None;
-        };
-        let mol = Molecule::from(scene);
+        let mol = Self::current_octet_active_molecule(octet)?;
         let smi = write_canonical_smiles(&mol);
         (!smi.trim().is_empty()).then_some(smi)
     }
@@ -9592,13 +9609,18 @@ impl Stack1dState {
             self.rebuild_global_fitted_and_residual_traces();
             self.rebuild_residual_windows();
         }
+        let active_sub = octet.active_molecule_subgraph();
+        let topo_scene = if !active_sub.atoms.is_empty() {
+            &active_sub
+        } else {
+            &octet.scene
+        };
         self.structure_h_topology = StructureHTopology::from_scene_and_1h(
-            &octet.scene,
+            topo_scene,
             &octet.cached_1h,
             &self.fitted_signals,
         );
-        self.active_structure_molecule =
-            (!octet.scene.atoms.is_empty()).then(|| Molecule::from(&octet.scene));
+        self.active_structure_molecule = Self::current_octet_active_molecule(octet);
 
         if !self.fitted_signals.is_empty() && !self.fitted_signals_match_structure(octet) {
             // M2: immediately clear stale atom highlights when the structure no longer matches.
