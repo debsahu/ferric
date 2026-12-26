@@ -454,6 +454,10 @@ pub struct JointIdpConfig {
     pub hc_threshold: f64,
     /// Deterministic RNG seed (`default = 42`).
     pub seed: u64,
+    /// Optional 1-to-1 residue numbers (`seq_ids.len() == sequence.len()`).
+    /// Non-contiguous steps (`seq_ids[k] != seq_ids[k - 1] + 1`) break sequence-neighbor
+    /// shift corrections, pre-Proline shifts, and `CON` dipeptide slots across gaps.
+    pub seq_ids: Option<Vec<i32>>,
 }
 
 impl Default for JointIdpConfig {
@@ -497,6 +501,7 @@ impl Default for JointIdpConfig {
             anchor_min_pair_score: 1.20,
             hc_threshold: 0.80,
             seed: 42,
+            seq_ids: None,
         }
     }
 }
@@ -526,6 +531,7 @@ impl JointIdpConfig {
             t_end: self.t_end,
             hc_threshold: self.hc_threshold,
             seed: self.seed,
+            seq_ids: self.seq_ids.clone(),
             ..IdpSolverConfig::default()
         }
     }
@@ -771,9 +777,14 @@ pub fn predict_joint_ncidp_shifts(
 
     // Harmonize all 4 canonical pre-Proline shifts (`P2-14`: `C' -1.90`, `CA -1.80`, `N +1.65`,
     // `CB -0.35 ppm`) explicitly against `predict_ncidp_shifts`'s baseline (`-1.95 C'`, `-1.95 CA`,
-    // `+1.65 N`, `-0.35 CB`) for non-Gly/non-Pro residues preceding `PRO`.
+    // `+1.65 N`, `-0.35 CB`) for non-Gly/non-Pro residues preceding a bonded `PRO`.
+    let seq_ids = cfg.seq_ids.as_deref().filter(|ids| ids.len() == seq.len());
     for k in 0..seq.len().saturating_sub(1) {
-        if seq[k + 1] == "PRO" && seq[k] != "GLY" && seq[k] != "PRO" {
+        if crate::idp_solver::is_seq_bonded(seq_ids, k, k + 1)
+            && seq[k + 1] == "PRO"
+            && seq[k] != "GLY"
+            && seq[k] != "PRO"
+        {
             let (dn_t, dc_t, dca_t, dcb_t) = pre_pro_shift_corrections(&seq[k]);
             preds[k].n_ppm += dn_t - 1.65;
             preds[k].c_ppm += dc_t - (-1.95);
@@ -3345,6 +3356,7 @@ pub fn joint_idp_unary_matrix(
         return u;
     }
 
+    let seq_ids = cfg.seq_ids.as_deref().filter(|ids| ids.len() == k_len);
     let preds = predict_joint_ncidp_shifts(&seq, cfg);
     let dn = offsets.d_n;
     let dc = offsets.d_c;
@@ -3402,6 +3414,9 @@ pub fn joint_idp_unary_matrix(
             });
 
         for k in 1..k_len {
+            if !crate::idp_solver::is_seq_bonded(seq_ids, k - 1, k) {
+                continue;
+            }
             let cur_aa = seq[k].as_str();
             let is_pro = cur_aa == "PRO";
 

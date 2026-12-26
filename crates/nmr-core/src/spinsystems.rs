@@ -747,6 +747,42 @@ fn root_has_intra_ca_support(peaks: &[Peak], root: &Peak, tol: &Tolerances) -> b
     })
 }
 
+#[inline]
+pub(crate) fn is_root_hsqc_exp(exp: &str) -> bool {
+    let norm = exp
+        .trim()
+        .to_ascii_uppercase()
+        .replace(['-', '_', ' ', '(', ')', '[', ']', ','], "");
+    matches!(
+        norm.as_str(),
+        "HSQC"
+            | "15NHSQC"
+            | "1H15NHSQC"
+            | "15N1HHSQC"
+            | "NHHSQC"
+            | "TROSY"
+            | "15NTROSY"
+            | "1H15NTROSY"
+            | "15N1HTROSY"
+            | "TROSYHSQC"
+            | "HSQCTROSY"
+    )
+}
+
+#[inline]
+fn root_hsqc_priority(exp: &str) -> Option<u8> {
+    let norm = exp
+        .trim()
+        .to_ascii_uppercase()
+        .replace(['-', '_', ' ', '(', ')', '[', ']', ','], "");
+    match norm.as_str() {
+        "HSQC" => Some(0),
+        "15NHSQC" | "1H15NHSQC" | "15N1HHSQC" | "NHHSQC" => Some(1),
+        "TROSY" | "15NTROSY" | "1H15NTROSY" | "15N1HTROSY" | "TROSYHSQC" | "HSQCTROSY" => Some(2),
+        _ => None,
+    }
+}
+
 /// Merge paired sidechain `Asn`/`Gln` `NH2` doublets (`15N` in `107.5–115.5 ppm`, both `1H` in
 /// `6.4–7.9 ppm`, `|dN| <= 0.15 ppm`, `|dH|` around `~0.7 ppm` `[0.35, 1.10] ppm`) when both
 /// prongs lack intra-residue `CA(i)` support (`RD-5`). When `HNCO` peaks are present on either
@@ -759,7 +795,7 @@ pub fn merge_nh2_root_pairs(
     let hsqc_indices: Vec<usize> = peaks
         .iter()
         .enumerate()
-        .filter_map(|(idx, p)| (p.exp == "HSQC").then_some(idx))
+        .filter_map(|(idx, p)| is_root_hsqc_exp(&p.exp).then_some(idx))
         .collect();
     if hsqc_indices.len() < 2 {
         return (peaks.to_vec(), 0, Vec::new());
@@ -943,12 +979,57 @@ pub fn preprocess_peaks_with_options(
     tol: &Tolerances,
     options: SpinSystemBuildOptions,
 ) -> Result<PreprocessedPeaks, String> {
-    let raw_hsqc_count = raw_peaks.iter().filter(|p| p.exp == "HSQC").count();
+    // Select a single canonical raw root experiment list so neither cross-family aliases
+    // (`HSQC` + `15N-HSQC` / `TROSY`) nor intra-family duplicates (`15N-HSQC` + `[15N,1H]-HSQC`,
+    // `TROSY` + `15N-TROSY`, `HSQC-TROSY` + `TROSY`, `hsqc` + `HSQC`) double the spin systems.
+    // Prefer plain `HSQC`, then `15N-HSQC` aliases, then `TROSY`; within the winning family,
+    // pick one exact trimmed raw label (preferring exact `"HSQC"` if present, else lexicographically first).
+    let best_root_prio = raw_peaks
+        .iter()
+        .filter_map(|p| root_hsqc_priority(&p.exp))
+        .min();
+    let chosen_raw_label: Option<&str> = best_root_prio.and_then(|prio| {
+        let mut labels: Vec<&str> = raw_peaks
+            .iter()
+            .filter(|p| root_hsqc_priority(&p.exp) == Some(prio))
+            .map(|p| p.exp.trim())
+            .collect();
+        if labels.contains(&"HSQC") {
+            return Some("HSQC");
+        }
+        labels.sort_unstable();
+        labels.first().copied()
+    });
+    let normalized_raw: Vec<Peak> = match chosen_raw_label {
+        Some(chosen_label) => raw_peaks
+            .iter()
+            .filter_map(|p| {
+                if root_hsqc_priority(&p.exp).is_some() {
+                    if p.exp.trim() == chosen_label {
+                        if p.exp != "HSQC" {
+                            let mut cloned = p.clone();
+                            cloned.exp = "HSQC".to_string();
+                            Some(cloned)
+                        } else {
+                            Some(p.clone())
+                        }
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(p.clone())
+                }
+            })
+            .collect(),
+        None => Vec::new(),
+    };
+    let raw_hsqc_count = normalized_raw.iter().filter(|p| p.exp == "HSQC").count();
     if raw_hsqc_count == 0 {
         return Err("an HSQC peak list is required to define spin system roots".to_string());
     }
 
-    let (pol_peaks, polarity) = normalize_hncacb_and_cbcaconh_polarity(raw_peaks, options.polarity);
+    let (pol_peaks, polarity) =
+        normalize_hncacb_and_cbcaconh_polarity(&normalized_raw, options.polarity);
     let do_merge_nh2 = options.merge_nh2 || options.root_mode == RootSelectionMode::Hnco;
 
     let mut working_peaks = pol_peaks;
@@ -1572,34 +1653,33 @@ fn resolve_root(
         .collect();
     if !hbha_peaks.is_empty() {
         let all_hbha_vals: Vec<f64> = hbha_peaks.iter().map(|&(_, v)| v).collect();
-        let mut hncaha_matches: Vec<Option<usize>> = Vec::with_capacity(hbha_peaks.len());
-        let mut matched_count = 0usize;
-        for &(_, v) in &hbha_peaks {
-            let mut best_idx: Option<usize> = None;
-            let mut best_d = f64::INFINITY;
-            for (idx, e) in hncaha_entries.iter().enumerate() {
+        // Greedy one-to-one closest-pair matching prevents a single HBHA(CO)NH peak from
+        // clobbering a nearby intra-residue HA(i) peak in HN(CA)HA within `tol.match_ha`.
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (h_i, &(_, v)) in hbha_peaks.iter().enumerate() {
+            for (c_i, e) in hncaha_entries.iter().enumerate() {
                 let d = (e.val - v).abs();
-                if d <= tol.match_ha && d < best_d {
-                    best_d = d;
-                    best_idx = Some(idx);
+                if d <= tol.match_ha {
+                    pairs.push((d, h_i, c_i));
                 }
             }
-            if best_idx.is_some() {
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut hncaha_matches: Vec<Option<usize>> = vec![None; hbha_peaks.len()];
+        let mut claimed_hncaha = vec![false; hncaha_entries.len()];
+        let mut matched_count = 0usize;
+        for (_, h_i, c_i) in pairs {
+            if hncaha_matches[h_i].is_none() && !claimed_hncaha[c_i] {
+                hncaha_matches[h_i] = Some(c_i);
+                claimed_hncaha[c_i] = true;
                 matched_count += 1;
             }
-            hncaha_matches.push(best_idx);
         }
-        for (&(p, v), m_idx) in hbha_peaks.iter().zip(hncaha_matches) {
+        for (&(p, v), m_idx) in hbha_peaks.iter().zip(&hncaha_matches) {
             let hd = hn_dist(p);
             let enh = eff_norm(p, ExpSignKey::Hbhaconh, hd);
-            let atom = if let Some(idx) = m_idx {
+            let atom = if let Some(idx) = *m_idx {
                 hncaha_entries[idx].offset = Some(-1);
-                // Also mark near-coincident HN(CA)HA peaks within match_ha as i-1
-                for e in &mut hncaha_entries {
-                    if (e.val - v).abs() <= tol.match_ha {
-                        e.offset = Some(-1);
-                    }
-                }
                 "HA"
             } else {
                 classify_unmatched_hbhaconh_atom(v, &all_hbha_vals, matched_count)
@@ -1615,6 +1695,34 @@ fn resolve_root(
                 eff_norm_height: enh,
                 both_offsets: false,
             });
+        }
+        // Preserve an unclaimed HN(CA)HA peak lying within `tol.match_ha` of a matched
+        // HBHA(CO)NH HA(i-1) peak as intra-residue HA(i) ONLY when no unclaimed HN(CA)HA
+        // peak lies outside `tol.match_ha` (avoids promoting a split/double-picked HA(i-1)
+        // peak to HA(i) when a separated HA(i) peak is already present).
+        let any_unclaimed_outside_tol = hncaha_entries.iter().enumerate().any(|(c_i, e)| {
+            !claimed_hncaha[c_i]
+                && e.offset.is_none()
+                && !hbha_peaks
+                    .iter()
+                    .zip(&hncaha_matches)
+                    .any(|(&(_, v), m_idx)| m_idx.is_some() && (e.val - v).abs() <= tol.match_ha)
+        });
+        if !any_unclaimed_outside_tol {
+            for (c_i, e) in hncaha_entries.iter_mut().enumerate() {
+                if !claimed_hncaha[c_i] && e.offset.is_none() {
+                    let near_matched_ha =
+                        hbha_peaks
+                            .iter()
+                            .zip(&hncaha_matches)
+                            .any(|(&(_, v), m_idx)| {
+                                m_idx.is_some() && (e.val - v).abs() <= tol.match_ha
+                            });
+                    if near_matched_ha {
+                        e.offset = Some(0);
+                    }
+                }
+            }
         }
     }
     entries.extend(hncaha_entries);

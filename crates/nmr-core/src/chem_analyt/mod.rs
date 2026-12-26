@@ -407,6 +407,128 @@ pub fn standard_valences(el: &str, charge: i8) -> &'static [u8] {
     }
 }
 
+fn is_metal_or_boron_symbol(el: &str) -> bool {
+    matches!(
+        atomic_number(el),
+        3 | 4 | 5 | 11..=13 | 19..=31 | 37..=50 | 55..=83 | 87..=112
+    )
+}
+
+fn is_metal_carbonyl_oxygen_analyt(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    o_idx: usize,
+) -> bool {
+    if adj[o_idx].len() != 1 {
+        return false;
+    }
+    let (c_idx, bi) = adj[o_idx][0];
+    if mol.bonds[bi].order != 3 || mol.atoms[c_idx].element != "C" {
+        return false;
+    }
+    adj[c_idx]
+        .iter()
+        .any(|&(m_idx, _)| is_metal_or_boron_symbol(&mol.atoms[m_idx].element))
+}
+
+/// Normalize pentavalent neutral nitrogen groups (`R-N(=O)=O` -> `R-[N+](=O)[O-]`,
+/// `R3N=O` -> `R3[N+][O-]`, azides `R-N=N#N` -> `R-N=[N+]=[N-]`, and diazo `C=N#N` -> `C=[N+]=[N-]`).
+pub(crate) fn normalize_pentavalent_nitro_analyt(mol: &mut AnalytMol) {
+    let adj = mol.adjacency();
+    let mut updates: Vec<(usize, usize, usize, u8)> = Vec::new();
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        if atom.element != "N" || atom.formal_charge != 0 || mol.implicit_h_count(idx) != 0 {
+            continue;
+        }
+        if mol.bond_order_sum(idx) != 5 {
+            continue;
+        }
+        let mut double_ox: Vec<(usize, usize)> = Vec::new();
+        let mut triple_term_n: Vec<(usize, usize)> = Vec::new();
+        for &(nb, bi) in &adj[idx] {
+            let bond = &mol.bonds[bi];
+            let nb_atom = &mol.atoms[nb];
+            if !bond.aromatic
+                && bond.order == 2
+                && nb_atom.element == "O"
+                && nb_atom.formal_charge == 0
+                && adj[nb].len() == 1
+                && mol.implicit_h_count(nb) == 0
+            {
+                double_ox.push((nb, bi));
+            } else if !bond.aromatic
+                && bond.order == 3
+                && nb_atom.element == "N"
+                && nb_atom.formal_charge == 0
+                && adj[nb].len() == 1
+                && mol.implicit_h_count(nb) == 0
+            {
+                triple_term_n.push((nb, bi));
+            }
+        }
+        if !double_ox.is_empty() {
+            double_ox.sort_by_key(|&(o_idx, _)| (mol.atoms[o_idx].isotope, o_idx));
+            let (o_neg_idx, o_neg_bi) = double_ox[0];
+            updates.push((idx, o_neg_idx, o_neg_bi, 1));
+        } else if !triple_term_n.is_empty() {
+            triple_term_n.sort_by_key(|&(n_idx, _)| (mol.atoms[n_idx].isotope, n_idx));
+            let (n_neg_idx, n_neg_bi) = triple_term_n[0];
+            updates.push((idx, n_neg_idx, n_neg_bi, 2));
+        }
+    }
+    for (n_idx, neg_idx, neg_bi, new_order) in updates {
+        mol.atoms[n_idx].formal_charge = 1;
+        mol.atoms[n_idx].implicit_h = Some(0);
+        mol.atoms[neg_idx].formal_charge = -1;
+        mol.atoms[neg_idx].implicit_h = Some(0);
+        mol.bonds[neg_bi].order = new_order;
+        mol.bonds[neg_bi].aromatic = false;
+    }
+}
+
+/// Fail closed on neutral closed-shell organic hypervalence (`C > 4`, `N > 3`, `O > 2`),
+/// while permitting charged species (e.g. `[NH4+]`, `[O-]`), normalized pentavalent N
+/// (nitro, N-oxide, azide, diazo), hypervalent `P`/`S`/`I`/`Xe`, boron/metal donor
+/// complexes, and metal carbonyl ligands (`M-C#O`).
+pub(crate) fn validate_standard_neutral_valence_analyt(mol: &AnalytMol) -> Result<(), String> {
+    let adj = mol.adjacency();
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        if atom.formal_charge != 0 {
+            continue;
+        }
+        let max_neutral = match atom.element.as_str() {
+            "C" => 4u16,
+            "N" => 3u16,
+            "O" => 2u16,
+            _ => continue,
+        };
+        if atom.element == "O" && is_metal_carbonyl_oxygen_analyt(mol, &adj, idx) {
+            continue;
+        }
+        let has_donor_bond = adj[idx]
+            .iter()
+            .any(|&(nb, _)| is_metal_or_boron_symbol(&mol.atoms[nb].element));
+        let bos: u16 = adj[idx]
+            .iter()
+            .filter(|&&(nb, _)| !is_metal_or_boron_symbol(&mol.atoms[nb].element))
+            .map(|&(_, bi)| u16::from(mol.bonds[bi].order))
+            .sum();
+        let ih = if has_donor_bond && u16::from(mol.bond_order_sum(idx)) > max_neutral {
+            0
+        } else {
+            u16::from(mol.implicit_h_count(idx))
+        };
+        let total = bos.saturating_add(ih);
+        if bos > max_neutral || total > max_neutral {
+            return Err(format!(
+                "standard-valence violation on neutral {} (atom {idx}): bond order sum {bos}, total valence {total} > {max_neutral}",
+                atom.element
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn is_protium_atom(atom: &AnalytAtom) -> bool {
     atom.element == "H" && atom.isotope.is_none_or(|iso| iso == 1)
 }
@@ -1014,6 +1136,15 @@ impl AnalytMol {
     }
 
     pub fn from_smiles(smiles: &str) -> Result<Self, String> {
+        let mut mol = Self::from_smiles_raw(smiles)?;
+        normalize_pentavalent_nitro_analyt(&mut mol);
+        validate_standard_neutral_valence_analyt(&mol)?;
+        Ok(mol)
+    }
+
+    /// Internal SMILES parser that defers standard-valence checking to callers that
+    /// emit structured per-atom valence diagnostics (e.g., `elucidation::validate_candidate_smiles`).
+    pub(crate) fn from_smiles_raw(smiles: &str) -> Result<Self, String> {
         let trimmed = smiles.trim();
         if trimmed.is_empty() {
             return Err("empty SMILES string".to_string());

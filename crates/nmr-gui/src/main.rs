@@ -8159,6 +8159,8 @@ impl NmrWorkbenchApp {
             replicas: self.replicas.max(8),
             steps_per_system: self.steps_per_sys.max(400),
             seed: self.sim_seed,
+            seq_ids: (self.seq_ids.len() == self.sequence.len() && !self.seq_ids.is_empty())
+                .then(|| self.seq_ids.clone()),
             ..IdpSolverConfig::default()
         };
         #[cfg(target_arch = "wasm32")]
@@ -8341,7 +8343,9 @@ impl NmrWorkbenchApp {
             proton_mhz: self.idp_joint_panel.spectrometer_mhz,
             user_locks,
         };
-        let cfg = self.idp_joint_panel.build_joint_config(self.sim_seed);
+        let mut cfg = self.idp_joint_panel.build_joint_config(self.sim_seed);
+        cfg.seq_ids = (self.seq_ids.len() == self.sequence.len() && !self.seq_ids.is_empty())
+            .then(|| self.seq_ids.clone());
         let seq = self.sequence.clone();
 
         #[cfg(not(target_arch = "wasm32"))]

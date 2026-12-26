@@ -2093,7 +2093,11 @@ pub fn simulate_idp_13c_cubes(ref_data: &Reference, cfg: &IdpCubeSimConfig) -> S
     let mut ground_truth_con = Vec::new();
     let i0_2d = 100.0f64;
 
+    let seq_ids_opt = (ref_data.seq_ids.len() == seq_len).then_some(ref_data.seq_ids.as_slice());
     for i in 1..seq_len {
+        if !crate::idp_solver::is_seq_bonded(seq_ids_opt, i - 1, i) {
+            continue;
+        }
         let c_prev = shifts.get(&(i - 1, "C".to_string())).copied();
         let n_curr = shifts.get(&(i, "N".to_string())).copied();
         let (Some(cp_raw), Some(nc_raw)) = (c_prev, n_curr) else {
@@ -2529,7 +2533,11 @@ pub fn simulate_h1_exchange_vs_c13_con(
     let mut broadened_amides = 0usize;
     let mut per_residue_kex = vec![0.0f64; seq_len];
 
+    let seq_ids_opt = (ref_data.seq_ids.len() == seq_len).then_some(ref_data.seq_ids.as_slice());
     for (i, kex_slot) in per_residue_kex.iter_mut().enumerate().take(seq_len).skip(1) {
+        if !crate::idp_solver::is_seq_bonded(seq_ids_opt, i - 1, i) {
+            continue;
+        }
         let is_pro = ref_data.sequence[i].eq_ignore_ascii_case("PRO");
         let has_con = ref_data.shifts.contains_key(&(i - 1, "C".to_string()))
             && ref_data.shifts.contains_key(&(i, "N".to_string()));

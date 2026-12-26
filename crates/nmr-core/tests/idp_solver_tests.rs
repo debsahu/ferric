@@ -2658,3 +2658,95 @@ fn test_3seed_multi_protein_volumetric_con_and_3d_e2e_calibration() {
         pooled_rel.ece
     );
 }
+
+#[test]
+fn b5_sparse_seq_ids_break_idp_neighbor_shifts_and_con_slots_across_gaps() {
+    use nmr_core::idp_solver::idp_unary_matrix;
+    use nmr_core::joint_idp_solver::{predict_joint_ncidp_shifts, JointIdpConfig};
+    use nmr_core::potenci::{predict_potenci_coil_shifts_with_seq_ids, PotenciConditions};
+    use nmr_core::solver::FORBID;
+
+    let seq: Vec<String> = ["ALA", "PRO", "PRO", "LEU", "TRP", "SER"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let seq_ids = vec![10, 11, 20, 21, 35, 36];
+
+    // Swap residue 20 (PRO -> GLY) and residue 11 (PRO -> GLY) to prove zero cross-gap coupling
+    // (avoiding C-terminal/N-terminal pH titration differences on truncated slices).
+    let mut seq_swap_20 = seq.clone();
+    seq_swap_20[2] = "GLY".to_string();
+    let mut seq_swap_11 = seq.clone();
+    seq_swap_11[1] = "GLY".to_string();
+
+    let cfg_gapped = IdpSolverConfig {
+        seq_ids: Some(seq_ids.clone()),
+        ..IdpSolverConfig::default()
+    };
+    let preds_gapped = predict_ncidp_shifts(&seq, &cfg_gapped);
+    let preds_swap_20 = predict_ncidp_shifts(&seq_swap_20, &cfg_gapped);
+    let preds_swap_11 = predict_ncidp_shifts(&seq_swap_11, &cfg_gapped);
+
+    // Residue 11 (index 1, PRO) must NOT depend on residue 20 (index 2) across the gap.
+    assert!(
+        (preds_gapped[1].c_ppm - preds_swap_20[1].c_ppm).abs() < 1e-12,
+        "PRO11 C' leaked across gap: {} vs {}",
+        preds_gapped[1].c_ppm,
+        preds_swap_20[1].c_ppm
+    );
+    // Residue 20 (index 2, PRO) must NOT depend on residue 11 (index 1) across the gap.
+    assert!(
+        (preds_gapped[2].n_ppm - preds_swap_11[2].n_ppm).abs() < 1e-12,
+        "PRO20 N leaked across gap: {} vs {}",
+        preds_gapped[2].n_ppm,
+        preds_swap_11[2].n_ppm
+    );
+
+    // Sanity check: when contiguous, PRO20 DOES strongly shift PRO11 C'.
+    let preds_contig = predict_ncidp_shifts(&seq, &IdpSolverConfig::default());
+    assert!(
+        (preds_gapped[1].c_ppm - preds_contig[1].c_ppm).abs() > 1.0,
+        "expected >1 ppm gap difference for PRO11 C': gapped={} vs contig={}",
+        preds_gapped[1].c_ppm,
+        preds_contig[1].c_ppm
+    );
+
+    // CON dipeptide slot joining C'(11) -> N(20) (slot k=2) and C'(21) -> N(35) (slot k=4)
+    // must be FORBID in idp_unary_matrix.
+    let sys = ConDipeptideSystem::new(0, preds_gapped[1].c_ppm, preds_gapped[2].n_ppm, 100.0);
+    let u = idp_unary_matrix(&[sys], &seq, &cfg_gapped, &IdpShiftOffsets::default());
+    assert!(
+        u.get(0, 2) <= FORBID * 0.5,
+        "cross-gap CON slot k=2 (11->20) must be FORBID, got {}",
+        u.get(0, 2)
+    );
+    assert!(
+        u.get(0, 4) <= FORBID * 0.5,
+        "cross-gap CON slot k=4 (21->35) must be FORBID, got {}",
+        u.get(0, 4)
+    );
+    // Bonded intra-fragment slots k=1 (10->11), k=3 (20->21), k=5 (35->36) remain active.
+    assert!(u.get(0, 1) > FORBID * 0.5);
+    assert!(u.get(0, 3) > FORBID * 0.5);
+    assert!(u.get(0, 5) > FORBID * 0.5);
+
+    // Joint IDP predictor must also isolate PRO11 across the gap.
+    let j_cfg = JointIdpConfig {
+        seq_ids: Some(seq_ids.clone()),
+        ..JointIdpConfig::default()
+    };
+    let j_gapped = predict_joint_ncidp_shifts(&seq, &j_cfg);
+    let j_swap_20 = predict_joint_ncidp_shifts(&seq_swap_20, &j_cfg);
+    assert!((j_gapped[1].c_ppm - j_swap_20[1].c_ppm).abs() < 1e-12);
+
+    // POTENCI coil predictor must break i±1/i±2 neighbor corrections at gaps.
+    let pot_cond = PotenciConditions::default();
+    let pot_gapped = predict_potenci_coil_shifts_with_seq_ids("APPLWS", Some(&seq_ids), &pot_cond)
+        .expect("potenci gapped");
+    let pot_swap_20 = predict_potenci_coil_shifts_with_seq_ids("APGLWS", Some(&seq_ids), &pot_cond)
+        .expect("potenci swap20");
+    assert!(
+        (pot_gapped[1].c_prime.unwrap() - pot_swap_20[1].c_prime.unwrap()).abs() < 1e-12,
+        "POTENCI C'(11) leaked across gap"
+    );
+}

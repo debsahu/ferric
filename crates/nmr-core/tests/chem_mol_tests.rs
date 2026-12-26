@@ -2426,3 +2426,126 @@ fn r2_parse_inchi_main_group_and_noble_gases() {
         );
     }
 }
+
+#[test]
+fn standard_neutral_valence_sanity_check_smiles_and_iupac() {
+    use nmr_core::chem_analyt::iupac_naming::iupac_name_to_mol;
+    use nmr_core::chem_analyt::AnalytMol;
+
+    // Neutral closed-shell hypervalence (C>4, N>3, O>2) must fail closed in SMILES & IUPAC.
+    for bad_smi in ["CC(C)(C)(C)C", "CN(C)(C)C", "CO(C)C", "O=O=O"] {
+        assert!(
+            parse_smiles(bad_smi).is_err(),
+            "parse_smiles must reject neutral hypervalent {bad_smi}"
+        );
+        assert!(
+            AnalytMol::from_smiles(bad_smi).is_err(),
+            "AnalytMol::from_smiles must reject neutral hypervalent {bad_smi}"
+        );
+    }
+    assert!(
+        iupac_name_to_mol("3-methyl-1H-imidazole").is_err(),
+        "iupac_name_to_mol must reject neutral tetravalent N in 3-methyl-1H-imidazole"
+    );
+
+    // Pentavalent nitro forms normalize to charge-separated [N+](=O)[O-] and remain valid.
+    for nitro in [
+        "CN(=O)=O",
+        "c1ccc(cc1)N(=O)=O",
+        "Cc1c(N(=O)=O)cc(N(=O)=O)cc1N(=O)=O",
+    ] {
+        let m = parse_smiles(nitro)
+            .unwrap_or_else(|e| panic!("parse_smiles must accept nitro {nitro}: {e}"));
+        let n_pos = m
+            .atoms
+            .iter()
+            .filter(|a| a.z == 7 && a.formal_charge == 1)
+            .count();
+        let o_neg = m
+            .atoms
+            .iter()
+            .filter(|a| a.z == 8 && a.formal_charge == -1)
+            .count();
+        assert!(
+            n_pos >= 1 && n_pos == o_neg,
+            "nitro {nitro} must normalize to [N+](=O)[O-]: n_pos={n_pos}, o_neg={o_neg}"
+        );
+        let am = AnalytMol::from_smiles(nitro)
+            .unwrap_or_else(|e| panic!("AnalytMol::from_smiles must accept nitro {nitro}: {e}"));
+        let an_pos = am
+            .atoms
+            .iter()
+            .filter(|a| a.element == "N" && a.formal_charge == 1)
+            .count();
+        let ao_neg = am
+            .atoms
+            .iter()
+            .filter(|a| a.element == "O" && a.formal_charge == -1)
+            .count();
+        assert!(an_pos >= 1 && an_pos == ao_neg);
+    }
+
+    // Charged species and hypervalent P/S/I/Xe + transition metals remain accepted.
+    for ok_smi in [
+        "[NH4+]",
+        "[O-]",
+        "[CH3+]",
+        "O=P(O)(O)O",
+        "CS(=O)(=O)C",
+        "I(F)(F)F",
+        "F[Xe](F)(F)F",
+        "[Fe+2]",
+    ] {
+        assert!(
+            parse_smiles(ok_smi).is_ok(),
+            "parse_smiles must accept valid species {ok_smi}"
+        );
+        assert!(
+            AnalytMol::from_smiles(ok_smi).is_ok(),
+            "AnalytMol::from_smiles must accept valid species {ok_smi}"
+        );
+    }
+
+    // B2: Aromatic carbons with exocyclic double bonds to C or P must parse identically.
+    for b2_smi in [
+        "COC(=O)C1=c2[nH]c3ccccc3c2=C(c2ccc(F)cc2)C1",
+        "CC1=c2ccccc2=NC1/C(=C(/c1ccccc1F)c1[nH]c2ccccc2c1-c1ccccc1)c1ccccc1",
+        "CCOP1(=O)c2c(ccc3c2CCN3C)C(c2ccccc2C)=c2ccc3c(c21)CC[N+]=3C",
+    ] {
+        assert!(
+            parse_smiles(b2_smi).is_ok(),
+            "B2: parse_smiles must accept {b2_smi}: {:?}",
+            parse_smiles(b2_smi).err()
+        );
+        assert!(
+            AnalytMol::from_smiles(b2_smi).is_ok(),
+            "B2: AnalytMol::from_smiles must accept {b2_smi}: {:?}",
+            AnalytMol::from_smiles(b2_smi).err()
+        );
+    }
+
+    // B3: Neutral azides, diazo compounds, N-oxides normalize cleanly; boron/metal donor
+    // complexes and metal carbonyls are permitted.
+    for b3_smi in [
+        "CN=N#N",
+        "c1ccccc1N=N#N",
+        "C=N#N",
+        "CC(=O)C=N#N",
+        "CN(C)(C)=O",
+        "CN(C)(C)[Pd]Cl",
+        "[Fe](C#O)(C#O)(C#O)(C#O)C#O",
+        "N(C)(C)(C)B",
+        "O(C)(C)B(F)(F)F",
+    ] {
+        assert!(
+            parse_smiles(b3_smi).is_ok(),
+            "B3: parse_smiles must accept {b3_smi}: {:?}",
+            parse_smiles(b3_smi).err()
+        );
+        assert!(
+            AnalytMol::from_smiles(b3_smi).is_ok(),
+            "B3: AnalytMol::from_smiles must accept {b3_smi}: {:?}",
+            AnalytMol::from_smiles(b3_smi).err()
+        );
+    }
+}

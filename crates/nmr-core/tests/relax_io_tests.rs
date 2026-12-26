@@ -2060,3 +2060,9 @@ fn p2_4_varian_trace_count_cap_rejects_total_traces_above_limit() {
     assert!(err.contains("limit"), "unexpected error: {err}");
     assert!(dt < 2.0, "rejection took {dt:.2}s");
 }
+
+#[test]
+fn vdlist_accepts_plain_integer_seconds() {
+    let parsed = parse_bruker_vdlist("0\n1\n2\n5\n10\n").expect("plain-integer seconds vdlist");
+    assert_eq!(parsed, vec![0.0, 1.0, 2.0, 5.0, 10.0]);
+}

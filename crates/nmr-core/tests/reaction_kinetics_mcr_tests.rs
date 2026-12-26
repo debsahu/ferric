@@ -1470,3 +1470,65 @@ fn i3_stationary_control_selects_no_reaction_over_consecutive() {
     assert!(single_fit.parameters[0].ci95_lo.is_finite());
     assert!(single_fit.parameters[0].ci95_hi.is_finite());
 }
+
+#[test]
+fn unassigned_role_omitted_species_emits_warning_and_lof_inflates_wald_cis() {
+    let times: Vec<f64> = (0..20).map(|i| i as f64 * 50.0).collect();
+    let a_vals: Vec<f64> = times.iter().map(|&t| (-0.002 * t).exp()).collect();
+    let p_vals: Vec<f64> = a_vals.iter().map(|&a| 1.0 - a).collect();
+    let s4_vals = vec![0.5; times.len()];
+    let table = make_table(
+        &times,
+        vec![
+            ("A", SpeciesRole::Reactant, a_vals),
+            ("P", SpeciesRole::Product, p_vals),
+            ("S4", SpeciesRole::Unknown, s4_vals),
+        ],
+    );
+
+    let fit = fit_kinetic_model(
+        &table,
+        KineticModelKind::FirstOrder,
+        &KineticFitConfig::default(),
+    )
+    .expect("fit with omitted unknown species");
+    assert!(
+        fit.warnings
+            .iter()
+            .any(|w| w.contains("S4") && w.contains("omitted")),
+        "expected explicit omission warning for S4, got {:?}",
+        fit.warnings
+    );
+
+    let null_fit = fit_kinetic_model(
+        &table,
+        KineticModelKind::NoReaction,
+        &KineticFitConfig::default(),
+    )
+    .expect("null fit with omitted unknown species");
+    assert!(
+        null_fit
+            .warnings
+            .iter()
+            .any(|w| w.contains("S4") && w.contains("omitted")),
+        "expected explicit omission warning for S4 in NoReaction, got {:?}",
+        null_fit.warnings
+    );
+
+    // Structured lack of fit (fitting ZeroOrder to strongly curved FirstOrder decay)
+    // must trigger lag-1 autocorrelation SE/CI inflation warning.
+    let lof_fit = fit_kinetic_model(
+        &table,
+        KineticModelKind::ZeroOrder,
+        &KineticFitConfig::default(),
+    )
+    .expect("zero-order fit to exponential data");
+    assert!(
+        lof_fit
+            .warnings
+            .iter()
+            .any(|w| w.contains("Bartlett lag-1 autocorrelation factor")),
+        "expected Bartlett SE inflation warning on lack of fit, got {:?}",
+        lof_fit.warnings
+    );
+}

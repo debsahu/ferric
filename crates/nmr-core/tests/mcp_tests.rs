@@ -4602,3 +4602,129 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         );
     }
 }
+
+#[test]
+fn ensemble_bme_demo_wording_and_reaction_demo_ci_coverage() {
+    let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+    let call = |srv: &mut McpServer, name: &str, args: Value| -> Value {
+        let raw = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": { "name": name, "arguments": args }
+        })
+        .to_string();
+        let resp = srv.handle_json_request(&raw).expect("response");
+        serde_json::from_str(&resp).expect("valid json")
+    };
+    let tools_raw = server
+        .handle_json_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/list",
+                "params": {}
+            })
+            .to_string(),
+        )
+        .expect("tools/list response");
+    let tools: Value = serde_json::from_str(&tools_raw).expect("valid tools/list json");
+    let bme = tools["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "ensemble_bme_reweight")
+        .expect("ensemble_bme_reweight tool");
+    assert!(
+        bme["description"].as_str().unwrap().contains("noise-free"),
+        "tool description must state noise-free: {}",
+        bme["description"]
+    );
+    assert!(
+        bme["inputSchema"]["properties"]["demo"]["description"]
+            .as_str()
+            .unwrap()
+            .contains("noise-free"),
+        "demo arg description must state noise-free"
+    );
+
+    // S1: Flagship 5-component demo (`k1=2.5e-3`, `k2=1.2e-3`) uses the single canonical
+    // `roi_trapezoid` extraction path (no oracle deconvolution), names it explicitly, and
+    // reports honest lack-of-fit Bartlett CI warnings when residual autocorrelation is present.
+    let fit = call(
+        &mut server,
+        "reaction_fit_kinetics",
+        json!({ "demo": true, "model": "abip", "ref_conc": 1.0 }),
+    );
+    assert_ne!(fit["result"]["isError"], true, "{fit}");
+    let sc = &fit["result"]["structuredContent"];
+    assert_eq!(sc["extraction_method"], "roi_trapezoid");
+    let params = sc["best_fit"]["parameters"].as_array().unwrap();
+    for (pname, truth) in [("k1", 2.5e-3_f64), ("k2", 1.2e-3_f64)] {
+        let p = params.iter().find(|p| p["name"] == pname).unwrap();
+        let val = p["value"].as_f64().unwrap();
+        let rel_err = (val - truth).abs() / truth;
+        assert!(
+            rel_err < 0.01,
+            "{pname}={val} deviates >1% from truth={truth} ({:.3}%)",
+            100.0 * rel_err
+        );
+    }
+    let fit_warnings = sc["best_fit"]["warnings"].as_array().unwrap();
+    assert!(
+        fit_warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("under-cover")),
+        "expected honest lack-of-fit CI caveat warning: {fit_warnings:?}"
+    );
+
+    // S3: Empty directory named `symlink_test` must return `reaction_ingest_error` (not `symlink_escape`).
+    let tmp_ws = std::env::temp_dir().join(format!("ferric_mcp_s3_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+    std::fs::create_dir_all(tmp_ws.join("symlink_test")).unwrap();
+    let mut fs_server = McpServer::new(McpSecurityPolicy::read_only([&tmp_ws]).unwrap());
+    let empty_sym_res = call(
+        &mut fs_server,
+        "reaction_detect_drift",
+        json!({ "path": "symlink_test" }),
+    );
+    let _ = std::fs::remove_dir_all(&tmp_ws);
+    assert_eq!(empty_sym_res["result"]["isError"], true, "{empty_sym_res}");
+    assert_eq!(
+        empty_sym_res["result"]["structuredContent"]["error"]["kind"], "reaction_ingest_error",
+        "{empty_sym_res}"
+    );
+
+    // MCR-ALS demo without explicit rank must match Malinowski IND suggested rank (and emit no mismatch warning).
+    let mcr = call(&mut server, "reaction_mcr_als", json!({ "demo": true }));
+    assert_ne!(mcr["result"]["isError"], true, "{mcr}");
+    let mcr_res = &mcr["result"]["structuredContent"]["result"];
+    let rank = mcr_res["rank"].as_u64().unwrap() as usize;
+    let ind_vals: Vec<f64> = mcr_res["ind_values"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_f64().unwrap())
+        .collect();
+    let min_ind_rank = ind_vals
+        .iter()
+        .enumerate()
+        .min_by(|a, b| a.1.total_cmp(b.1))
+        .map(|(idx, _)| idx + 1)
+        .unwrap();
+    assert_eq!(
+        rank, min_ind_rank,
+        "MCR-ALS rank={rank} != IND min rank={min_ind_rank}"
+    );
+    assert_eq!(
+        rank,
+        nmr_core::reaction_monitor::McrAlsConfig::default().rank
+    );
+    let warnings = mcr_res["warnings"].as_array().unwrap();
+    assert!(
+        !warnings
+            .iter()
+            .any(|w| w.as_str().unwrap_or("").contains("Malinowski IND")),
+        "unexpected rank mismatch warning: {warnings:?}"
+    );
+}

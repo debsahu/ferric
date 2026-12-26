@@ -526,8 +526,167 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
         }
     }
 
+    normalize_pentavalent_nitro_mol(&mut mol);
+    validate_standard_neutral_valence_mol(&mol)?;
+
     clean_2d(&mut mol);
     Ok(mol)
+}
+
+/// Returns `true` for boron and metallic elements whose neutral donor bonds from `N`/`O`/`C`
+/// (e.g., `N(C)(C)(C)B`, `O(C)(C)B(F)(F)F`, `CN(C)(C)[Pd]Cl`, `[Fe](C#O)5`) are dative/coordinate.
+fn is_metal_or_boron_z(z: u8) -> bool {
+    matches!(
+        z,
+        3 | 4
+            | 5
+            | 11..=13
+            | 19..=31
+            | 37..=50
+            | 55..=83
+            | 87..=112
+    )
+}
+
+/// Returns `true` if `o_idx` is a neutral terminal carbonyl oxygen in a metal-carbonyl ligand
+/// (`M-C#O`, written without formal `[C-]#[O+]` charges).
+fn is_metal_carbonyl_oxygen(mol: &Molecule, o_idx: usize) -> bool {
+    let nbs = mol.covalent_neighbors(o_idx);
+    if nbs.len() != 1 {
+        return false;
+    }
+    let (c_idx, bi) = nbs[0];
+    if mol.bonds[bi].kind != BondKind::Triple || mol.atoms[c_idx].z != 6 {
+        return false;
+    }
+    mol.covalent_neighbors(c_idx)
+        .iter()
+        .any(|&(m_idx, _)| is_metal_or_boron_z(mol.atoms[m_idx].z))
+}
+
+/// Normalize pentavalent neutral nitrogen groups (`R-N(=O)=O` -> `R-[N+](=O)[O-]`,
+/// `R3N=O` -> `R3[N+][O-]`, azides `R-N=N#N` -> `R-N=[N+]=[N-]`, and diazo `C=N#N` -> `C=[N+]=[N-]`)
+/// before standard-valence checking.
+fn normalize_pentavalent_nitro_mol(mol: &mut Molecule) {
+    let n = mol.atoms.len();
+    let mut updates: Vec<(usize, usize, usize, BondKind)> = Vec::new();
+    for idx in 0..n {
+        let atom = &mol.atoms[idx];
+        if atom.z != 7 || atom.formal_charge != 0 || mol.implicit_hydrogens(idx) != 0 {
+            continue;
+        }
+        let nbs = mol.covalent_neighbors(idx);
+        let bo_sum: u16 = nbs
+            .iter()
+            .map(|&(_, bi)| u16::from(mol.bonds[bi].kind.valence_order()))
+            .sum();
+        if bo_sum != 5 {
+            continue;
+        }
+        // Nitro (`R-N(=O)=O`) or N-oxide (`R3N=O`): convert a terminal `=O` to `-[O-]`.
+        let mut double_ox: Vec<(usize, usize)> = Vec::new();
+        let mut triple_term_n: Vec<(usize, usize)> = Vec::new();
+        for &(nb, bi) in &nbs {
+            let b = &mol.bonds[bi];
+            let nb_atom = &mol.atoms[nb];
+            if b.kind == BondKind::Double
+                && nb_atom.z == 8
+                && nb_atom.formal_charge == 0
+                && mol.covalent_neighbors(nb).len() == 1
+                && mol.implicit_hydrogens(nb) == 0
+            {
+                double_ox.push((nb, bi));
+            } else if b.kind == BondKind::Triple
+                && nb_atom.z == 7
+                && nb_atom.formal_charge == 0
+                && mol.covalent_neighbors(nb).len() == 1
+                && mol.implicit_hydrogens(nb) == 0
+            {
+                triple_term_n.push((nb, bi));
+            }
+        }
+        if !double_ox.is_empty() {
+            double_ox.sort_by_key(|&(o_idx, _)| (mol.atoms[o_idx].isotope, o_idx));
+            let (o_neg_idx, o_neg_bi) = double_ox[0];
+            updates.push((idx, o_neg_idx, o_neg_bi, BondKind::Single));
+        } else if !triple_term_n.is_empty() {
+            // Azide (`R-N=N#N`) and diazo (`C=N#N`) -> `=[N+]=[N-]`.
+            triple_term_n.sort_by_key(|&(n_idx, _)| (mol.atoms[n_idx].isotope, n_idx));
+            let (n_neg_idx, n_neg_bi) = triple_term_n[0];
+            updates.push((idx, n_neg_idx, n_neg_bi, BondKind::Double));
+        }
+    }
+    for (n_idx, neg_idx, neg_bi, new_kind) in updates {
+        mol.atoms[n_idx].formal_charge = 1;
+        mol.atoms[n_idx].explicit_hydrogens = Some(0);
+        mol.atoms[neg_idx].formal_charge = -1;
+        mol.atoms[neg_idx].explicit_hydrogens = Some(0);
+        mol.bonds[neg_bi].kind = new_kind;
+    }
+}
+
+/// Fail closed on neutral closed-shell organic hypervalence (`C > 4`, `N > 3`, `O > 2`),
+/// while permitting charged species (e.g. `[NH4+]`, `[O-]`), normalized pentavalent N
+/// (nitro, N-oxide, azide, diazo), hypervalent `P`/`S`/`I`/`Xe`, boron/metal donor
+/// complexes, and metal carbonyl ligands (`M-C#O`).
+fn validate_standard_neutral_valence_mol(mol: &Molecule) -> Result<(), ChemError> {
+    for (idx, atom) in mol.atoms.iter().enumerate() {
+        if atom.formal_charge != 0 || atom.superatom_label.is_some() {
+            continue;
+        }
+        let max_neutral = match atom.z {
+            6 => 4u16,
+            7 => 3u16,
+            8 => 2u16,
+            _ => continue,
+        };
+        if atom.z == 8 && is_metal_carbonyl_oxygen(mol, idx) {
+            continue;
+        }
+        let mut bo_sum = 0u16;
+        let mut arom_deg = 0u16;
+        for b in &mol.bonds {
+            let Some(nb) = b.other(idx) else {
+                continue;
+            };
+            if matches!(
+                b.kind,
+                BondKind::Dative | BondKind::Hydrogen | BondKind::Ionic
+            ) {
+                continue;
+            }
+            // Exempt dative/coordinate bonds from neutral N/O/C donors to metals or boron.
+            if is_metal_or_boron_z(mol.atoms[nb].z) {
+                continue;
+            }
+            if b.kind == BondKind::Aromatic {
+                arom_deg += 1;
+                bo_sum += 1;
+            } else {
+                bo_sum += u16::from(b.kind.valence_order());
+            }
+        }
+        let ih = u16::from(mol.implicit_hydrogens(idx));
+        let total = bo_sum + ih;
+        // For neutral aromatic carbon without any exocyclic double bond (to C, P, N, O, S, etc.),
+        // the Kekulé pi bond adds 1 to the bonding valence.
+        let has_exo_double = mol
+            .covalent_neighbors(idx)
+            .iter()
+            .any(|&(_, bi)| mol.bonds[bi].kind == BondKind::Double);
+        let eff_total = if atom.z == 6 && atom.aromatic && arom_deg >= 2 && !has_exo_double {
+            total + 1
+        } else {
+            total
+        };
+        if bo_sum > max_neutral || eff_total > max_neutral {
+            return Err(ChemError::new(format!(
+                "Standard-valence violation on neutral {} (atom {idx}): bond order sum {bo_sum}, total valence {eff_total} > {max_neutral}",
+                atom.symbol
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn parse_organic_atom(slice: &[u8], first: u8) -> Result<(Atom, usize), ChemError> {

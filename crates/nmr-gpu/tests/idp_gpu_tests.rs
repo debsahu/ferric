@@ -617,3 +617,34 @@ fn test_idp_gpu_matrix_size_cap_and_multiplicity_parity_under_3x_noise() {
     assert!(max_du < 1e-4, "max |U_cpu - U_gpu| = {max_du} >= 1e-4");
     assert!(max_dp < 1e-4, "max |P_cpu - P_gpu| = {max_dp} >= 1e-4");
 }
+
+#[test]
+fn r3_b1_gpu_idp_respects_sparse_seq_id_gaps_via_cpu_fallback() {
+    let Ok(engine) = GpuEngine::new_headless() else {
+        return;
+    };
+    let seq: Vec<String> = ["ALA", "PRO", "PRO", "LEU", "TRP", "SER"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let cfg = IdpSolverConfig {
+        seq_ids: Some(vec![10, 11, 20, 21, 35, 36]),
+        ..IdpSolverConfig::default()
+    };
+    let preds = nmr_core::idp_solver::predict_ncidp_shifts(&seq, &cfg);
+    let sys =
+        nmr_core::idp_solver::ConDipeptideSystem::new(0, preds[1].c_ppm, preds[2].n_ppm, 100.0);
+    let off = IdpShiftOffsets::default();
+    let (u_gpu, _p_gpu) = score_idp_matrices_gpu(&engine, &[sys], &seq, &cfg, &off)
+        .expect("gapped GPU matrix scoring must fall back cleanly");
+    assert!(
+        u_gpu.get(0, 2) <= nmr_core::solver::FORBID * 0.5,
+        "GPU path must FORBID cross-gap slot k=2 (11->20), got {}",
+        u_gpu.get(0, 2)
+    );
+    assert!(
+        u_gpu.get(0, 4) <= nmr_core::solver::FORBID * 0.5,
+        "GPU path must FORBID cross-gap slot k=4 (21->35), got {}",
+        u_gpu.get(0, 4)
+    );
+}

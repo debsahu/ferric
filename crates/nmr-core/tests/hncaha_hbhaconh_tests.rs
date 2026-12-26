@@ -656,3 +656,138 @@ fn test_seven_carbon_experiments_unchanged_without_ha_hb() {
         "standard 7-experiment ubiquitin regression check failed: {correct}/{assigned}"
     );
 }
+
+#[test]
+fn hbhaconh_close_ha_collision_preserves_ha_i_and_ha_im1() {
+    use nmr_core::spinsystems::build_spin_systems;
+
+    let peaks = vec![
+        Peak::hsqc(8.20, 120.0),
+        // HN(CA)HA contains both HA(i-1) = 4.32 and HA(i) = 4.35 (separated by 0.03 ppm < match_ha=0.05)
+        Peak::triple("HNCAHA", 8.20, 120.0, 4.32, 1),
+        Peak::triple("HNCAHA", 8.20, 120.0, 4.35, 1),
+        // HBHA(CO)NH contains HA(i-1) = 4.32 and HB(i-1) = 1.95
+        Peak::triple("HBHACONH", 8.20, 120.0, 4.32, 1),
+        Peak::triple("HBHACONH", 8.20, 120.0, 1.95, 1),
+    ];
+    let tol = Tolerances::default();
+    let systems = build_spin_systems(&peaks, &tol, 4, false).expect("build spin systems");
+    assert_eq!(systems.len(), 1);
+    let ss = &systems[0];
+    let ha_i = ss
+        .cands
+        .get(&("HA".to_string(), 0))
+        .expect("HA(i) must be preserved alongside HA(i-1)");
+    let ha_im1 = ss
+        .cands
+        .get(&("HA".to_string(), -1))
+        .expect("HA(i-1) must be present");
+    assert!(
+        ha_im1.iter().any(|&(v, _)| (v - 4.32).abs() < 0.01),
+        "expected HA(i-1) ~ 4.32, got {ha_im1:?}"
+    );
+    assert!(
+        ha_i.iter().any(|&(v, _)| (v - 4.35).abs() < 0.01),
+        "expected HA(i) ~ 4.35 preserved on close collision, got {ha_i:?}"
+    );
+}
+
+#[test]
+fn build_spin_systems_normalizes_15n_hsqc_and_trosy_roots() {
+    use nmr_core::spinsystems::build_spin_systems;
+
+    let make = |root_exp: &str| {
+        let mut out = Vec::new();
+        for (h, n, ca, ca_m1) in [
+            (8.15, 118.4, 54.2, 52.1),
+            (8.45, 121.2, 56.0, 54.2),
+            (7.92, 115.6, 61.3, 56.0),
+        ] {
+            let mut root = Peak::hsqc(h, n);
+            root.exp = root_exp.to_string();
+            out.push(root);
+            out.push(Peak::triple("HNCA", h, n, ca, 1));
+            out.push(Peak::triple("HNCOCA", h, n, ca_m1, 1));
+        }
+        out
+    };
+    let tol = Tolerances::default();
+    let base = build_spin_systems(&make("HSQC"), &tol, 3, false).expect("HSQC base");
+    assert_eq!(base.len(), 3);
+
+    // Standalone aliases all normalize identically to 3 spin systems.
+    for alias in ["15N-HSQC", "TROSY", "[15N,1H]-HSQC", "1H,15N-HSQC"] {
+        let got = build_spin_systems(&make(alias), &tol, 3, false).expect(alias);
+        assert_eq!(got.len(), 3, "alias {alias} must yield 3 spin systems");
+        assert_eq!(got[0].cands, base[0].cands, "alias {alias} cands mismatch");
+    }
+
+    // B4: When plain HSQC is already present, identical 15N-HSQC or shifted TROSY must NOT double roots.
+    let mut with_dup = make("HSQC");
+    for (h, n) in [(8.15, 118.4), (8.45, 121.2), (7.92, 115.6)] {
+        let mut r = Peak::hsqc(h, n);
+        r.exp = "15N-HSQC".to_string();
+        with_dup.push(r);
+    }
+    let got_dup = build_spin_systems(&with_dup, &tol, 3, false).expect("HSQC + 15N-HSQC");
+    assert_eq!(got_dup.len(), 3, "HSQC + identical 15N-HSQC must yield 3");
+
+    let mut with_trosy = make("HSQC");
+    for (h, n) in [(8.15, 118.4), (8.45, 121.2), (7.92, 115.6)] {
+        let mut r = Peak::hsqc(h + 0.056, n + 0.56);
+        r.exp = "TROSY".to_string();
+        with_trosy.push(r);
+    }
+    let got_trosy = build_spin_systems(&with_trosy, &tol, 3, false).expect("HSQC + shifted TROSY");
+    assert_eq!(got_trosy.len(), 3, "HSQC + shifted TROSY must yield 3");
+
+    // S1: Intra-family duplicates must also select one canonical raw label (yield 3, never 6).
+    for (primary, secondary, h_off, n_off) in [
+        ("15N-HSQC", "[15N,1H]-HSQC", 0.0, 0.0),
+        ("TROSY", "15N-TROSY", 0.0, 0.0),
+        ("HSQC-TROSY", "TROSY", 0.056, 0.56),
+        ("hsqc", "HSQC", 0.0, 0.0),
+    ] {
+        let mut peaks = make(primary);
+        for (h, n) in [(8.15, 118.4), (8.45, 121.2), (7.92, 115.6)] {
+            let mut r = Peak::hsqc(h + h_off, n + n_off);
+            r.exp = secondary.to_string();
+            peaks.push(r);
+        }
+        let got = build_spin_systems(&peaks, &tol, 3, false).expect(primary);
+        assert_eq!(
+            got.len(),
+            3,
+            "intra-family pair {primary} + {secondary} must yield 3, got {}",
+            got.len()
+        );
+    }
+}
+
+#[test]
+fn s2_double_picked_ha_im1_does_not_steal_separated_ha_i() {
+    use nmr_core::spinsystems::build_spin_systems;
+
+    // HN(CA)HA has double-picked HA(i-1) at 4.320 & 4.325 plus separated HA(i) at 4.70,
+    // with HBHA(CO)NH at 4.32. HA(i) MUST remain 4.70 (must not promote 4.325 as HA(i)).
+    let peaks = vec![
+        Peak::hsqc(8.20, 120.0),
+        Peak::triple("HNCAHA", 8.20, 120.0, 4.320, 1),
+        Peak::triple("HNCAHA", 8.20, 120.0, 4.325, 1),
+        Peak::triple("HNCAHA", 8.20, 120.0, 4.700, 1),
+        Peak::triple("HBHACONH", 8.20, 120.0, 4.320, 1),
+    ];
+    let systems = build_spin_systems(&peaks, &Tolerances::default(), 4, false).expect("build");
+    let ha_i = systems[0]
+        .cands
+        .get(&("HA".to_string(), 0))
+        .expect("HA(i) must be present");
+    assert!(
+        ha_i.iter().any(|&(v, _)| (v - 4.700).abs() < 0.01),
+        "expected HA(i) ~ 4.700, got {ha_i:?}"
+    );
+    assert!(
+        !ha_i.iter().any(|&(v, _)| (v - 4.325).abs() < 0.01),
+        "double-picked HA(i-1) 4.325 must NOT be promoted to HA(i): {ha_i:?}"
+    );
+}

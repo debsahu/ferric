@@ -3394,13 +3394,41 @@ impl JournalNmrReport {
     }
 }
 
+/// Returns `true` when `sig` represents a residual `CDCl3` solvent singlet (`~7.26 ppm`)
+/// that should be omitted from publication `1H` multiplet reports (explicitly labeled
+/// `CDCl3`/`CHCl3`, or within `±0.02 ppm` of `7.26 ppm` with zero-rounded `<0.5H` proton count).
+pub fn is_residual_cdcl3_signal(
+    nucleus: ReportNucleus,
+    solvent: &str,
+    sig: &ReportedSignal,
+) -> bool {
+    if nucleus != ReportNucleus::H1 {
+        return false;
+    }
+    let solv = solvent.trim().to_ascii_uppercase();
+    if solv != "CDCL3" && solv != "CHLOROFORM-D" {
+        return false;
+    }
+    let near_726 = (sig.shift_ppm - 7.26).abs() <= 0.02;
+    let labeled_solvent = sig.assignment.as_deref().is_some_and(|a| {
+        let up = a.trim().to_ascii_uppercase();
+        matches!(up.as_str(), "CDCL3" | "CHCl3" | "CHCL3" | "RESIDUAL CDCL3")
+    });
+    labeled_solvent || (near_726 && sig.proton_count == Some(0))
+}
+
 /// Format a [`JournalNmrReport`] in `ACS`, `JOC`, `RSC`, or `Nature` style using Unicode, ASCII, or LaTeX.
 pub fn format_journal_nmr_report(
     report: &JournalNmrReport,
     style: PublicationStyle,
     encoding: TextEncoding,
 ) -> String {
-    let mut signals = report.signals.clone();
+    let mut signals: Vec<ReportedSignal> = report
+        .signals
+        .iter()
+        .filter(|sig| !is_residual_cdcl3_signal(report.nucleus, &report.solvent, sig))
+        .cloned()
+        .collect();
     signals.sort_by(|a, b| {
         b.shift_ppm
             .partial_cmp(&a.shift_ppm)

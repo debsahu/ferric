@@ -280,3 +280,65 @@ fn test_full_set_benchmark_floor_and_priors() {
     assert!(!recomputed.has("GLY", "CB"));
     assert!(!recomputed.has("PRO", "H"));
 }
+
+#[test]
+fn gapped_nmrstar_round_trip_preserves_sparse_seq_ids() {
+    use nmr_core::nmrstar::read_star_str;
+
+    let star = "\
+data_gapped_test
+
+save_entity_1
+   _Entity.Sf_category entity
+   _Entity.ID 1
+   loop_
+      _Entity_poly_seq.Entity_ID
+      _Entity_poly_seq.Num
+      _Entity_poly_seq.Mon_ID
+      1 10 ALA
+      1 11 GLY
+      1 20 VAL
+      1 21 LEU
+      1 35 SER
+   stop_
+save_
+
+save_assigned_chem_shift_list_1
+   _Assigned_chem_shift_list.Sf_category assigned_chemical_shifts
+   loop_
+      _Atom_chem_shift.ID
+      _Atom_chem_shift.Entity_ID
+      _Atom_chem_shift.Seq_ID
+      _Atom_chem_shift.Comp_ID
+      _Atom_chem_shift.Atom_ID
+      _Atom_chem_shift.Atom_type
+      _Atom_chem_shift.Val
+      _Atom_chem_shift.Ambiguity_code
+      _Atom_chem_shift.Details
+      1 1 10 ALA H H 8.120 1 .
+      2 1 11 GLY CA C 45.200 1 .
+      3 1 20 VAL H H 8.450 1 .
+      4 1 21 LEU CB C 41.800 1 .
+      5 1 35 SER CA C 58.300 1 .
+   stop_
+save_
+";
+    let parsed = read_star_str(star, None).expect("parse gapped STAR");
+    assert_eq!(parsed.seq_ids, vec![10, 11, 20, 21, 35]);
+    assert_eq!(parsed.sequence, vec!["ALA", "GLY", "VAL", "LEU", "SER"]);
+    assert!(!parsed.sequence.iter().any(|r| r == "UNK"));
+    assert!((parsed.shifts[&(0, "H".to_string())] - 8.120).abs() < 1e-6);
+    assert!((parsed.shifts[&(1, "CA".to_string())] - 45.200).abs() < 1e-6);
+    assert!((parsed.shifts[&(2, "H".to_string())] - 8.450).abs() < 1e-6);
+    assert!((parsed.shifts[&(3, "CB".to_string())] - 41.800).abs() < 1e-6);
+    assert!((parsed.shifts[&(4, "CA".to_string())] - 58.300).abs() < 1e-6);
+
+    let out_path =
+        std::env::temp_dir().join(format!("ferric_gapped_star_{}.str", std::process::id()));
+    write_star(&out_path, &parsed, None).expect("write gapped STAR");
+    let rt = read_star(&out_path, None).expect("re-read gapped STAR");
+    let _ = std::fs::remove_file(&out_path);
+    assert_eq!(rt.seq_ids, parsed.seq_ids);
+    assert_eq!(rt.sequence, parsed.sequence);
+    assert_eq!(rt.shifts, parsed.shifts);
+}

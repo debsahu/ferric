@@ -3278,6 +3278,13 @@ fn format_substituent_prefix(subs: &[(usize, String)]) -> String {
 }
 
 pub fn iupac_name_to_mol(name: &str) -> Result<AnalytMol, String> {
+    let mut mol = iupac_name_to_mol_inner(name)?;
+    crate::chem_analyt::normalize_pentavalent_nitro_analyt(&mut mol);
+    crate::chem_analyt::validate_standard_neutral_valence_analyt(&mol)?;
+    Ok(mol)
+}
+
+fn iupac_name_to_mol_inner(name: &str) -> Result<AnalytMol, String> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
         return Err("empty IUPAC name".to_string());

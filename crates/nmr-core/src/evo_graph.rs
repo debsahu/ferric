@@ -1469,31 +1469,31 @@ fn resolve_stoichiometric_root(
         .collect();
     if !hbha_peaks.is_empty() {
         let all_hbha_vals: Vec<f64> = hbha_peaks.iter().map(|&(_, v)| v).collect();
-        let mut hncaha_matches: Vec<Option<usize>> = Vec::with_capacity(hbha_peaks.len());
-        let mut matched_count = 0usize;
-        for &(_, v) in &hbha_peaks {
-            let mut best_idx: Option<usize> = None;
-            let mut best_d = f64::INFINITY;
-            for (idx, e) in hncaha_entries.iter().enumerate() {
+        // Greedy one-to-one closest-pair matching prevents a single HBHA(CO)NH peak from
+        // clobbering a nearby intra-residue HA(i) peak in HN(CA)HA within `tol.match_ha`.
+        let mut pairs: Vec<(f64, usize, usize)> = Vec::new();
+        for (h_i, &(_, v)) in hbha_peaks.iter().enumerate() {
+            for (c_i, e) in hncaha_entries.iter().enumerate() {
                 let d = (e.val - v).abs();
-                if d <= tol.match_ha && d < best_d {
-                    best_d = d;
-                    best_idx = Some(idx);
+                if d <= tol.match_ha {
+                    pairs.push((d, h_i, c_i));
                 }
             }
-            if best_idx.is_some() {
+        }
+        pairs.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+        let mut hncaha_matches: Vec<Option<usize>> = vec![None; hbha_peaks.len()];
+        let mut claimed_hncaha = vec![false; hncaha_entries.len()];
+        let mut matched_count = 0usize;
+        for (_, h_i, c_i) in pairs {
+            if hncaha_matches[h_i].is_none() && !claimed_hncaha[c_i] {
+                hncaha_matches[h_i] = Some(c_i);
+                claimed_hncaha[c_i] = true;
                 matched_count += 1;
             }
-            hncaha_matches.push(best_idx);
         }
-        for (&(p, v), m_idx) in hbha_peaks.iter().zip(hncaha_matches) {
-            let atom = if let Some(idx) = m_idx {
+        for (&(p, v), m_idx) in hbha_peaks.iter().zip(&hncaha_matches) {
+            let atom = if let Some(idx) = *m_idx {
                 hncaha_entries[idx].offset = Some(-1);
-                for e in &mut hncaha_entries {
-                    if (e.val - v).abs() <= tol.match_ha {
-                        e.offset = Some(-1);
-                    }
-                }
                 "HA"
             } else {
                 classify_unmatched_hbhaconh_atom(v, &all_hbha_vals, matched_count)
@@ -1507,6 +1507,34 @@ fn resolve_stoichiometric_root(
                 norm_height: norm_h(p),
                 both_offsets: false,
             });
+        }
+        // Preserve an unclaimed HN(CA)HA peak lying within `tol.match_ha` of a matched
+        // HBHA(CO)NH HA(i-1) peak as intra-residue HA(i) ONLY when no unclaimed HN(CA)HA
+        // peak lies outside `tol.match_ha` (avoids promoting a split/double-picked HA(i-1)
+        // peak to HA(i) when a separated HA(i) peak is already present).
+        let any_unclaimed_outside_tol = hncaha_entries.iter().enumerate().any(|(c_i, e)| {
+            !claimed_hncaha[c_i]
+                && e.offset.is_none()
+                && !hbha_peaks
+                    .iter()
+                    .zip(&hncaha_matches)
+                    .any(|(&(_, v), m_idx)| m_idx.is_some() && (e.val - v).abs() <= tol.match_ha)
+        });
+        if !any_unclaimed_outside_tol {
+            for (c_i, e) in hncaha_entries.iter_mut().enumerate() {
+                if !claimed_hncaha[c_i] && e.offset.is_none() {
+                    let near_matched_ha =
+                        hbha_peaks
+                            .iter()
+                            .zip(&hncaha_matches)
+                            .any(|(&(_, v), m_idx)| {
+                                m_idx.is_some() && (e.val - v).abs() <= tol.match_ha
+                            });
+                    if near_matched_ha {
+                        e.offset = Some(0);
+                    }
+                }
+            }
         }
     }
     entries.extend(hncaha_entries);
