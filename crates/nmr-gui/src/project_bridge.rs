@@ -2413,10 +2413,27 @@ pub fn create_share_link_from_workbench_with_view(
         || !session.peaks.is_empty()
         || !session.assignments.is_empty()
         || !session.reference_shifts.is_empty();
+    const DEMO_SHOWCASE_ROI_LABELS: &[&str] = &[
+        "Ar-H6 (1H)",
+        "Ar-H4 (1H)",
+        "Ar-H5 (1H)",
+        "Ar-H3 (1H)",
+        "OCH2 (2H)",
+        "COCH3 (3H)",
+        "CH3 (3H)",
+    ];
+    let has_user_molecule = octet.has_user_molecule_work();
     let has_user_1d_traces = stack1d.traces.iter().any(|t| !t.is_demo);
     let has_user_1d_annotations = stack1d.traces.is_empty()
         && (!stack1d.picked_peaks.is_empty() || !stack1d.roi_regions.is_empty());
-    let has_small_mol_work = has_user_1d_traces || has_user_1d_annotations;
+    let has_user_roi_on_demo = !stack1d.traces.is_empty()
+        && !has_user_1d_traces
+        && stack1d
+            .roi_regions
+            .iter()
+            .any(|r| !DEMO_SHOWCASE_ROI_LABELS.contains(&r.label.as_str()));
+    let has_small_mol_work =
+        has_user_molecule || has_user_1d_traces || has_user_1d_annotations || has_user_roi_on_demo;
     let has_any_small_mol_for_share = has_small_mol_work
         || !stack1d.traces.is_empty()
         || !stack1d.picked_peaks.is_empty()

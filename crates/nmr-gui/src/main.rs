@@ -13875,7 +13875,9 @@ impl NmrWorkbenchApp {
             mhz,
             solv_owned.as_deref(),
         ) {
-            let mut tr = Trace1d::from_spectrum1d("octet_live_1h", 0.0, spec1d).with_demo(true);
+            let is_demo_mol = !self.octet_app.has_user_molecule_work();
+            let mut tr =
+                Trace1d::from_spectrum1d("octet_live_1h", 0.0, spec1d).with_demo(is_demo_mol);
             tr.label = "Live 1H (Predicted)".to_string();
             if let Some(pos) = self
                 .stack1d_panel
@@ -23331,35 +23333,34 @@ impl NmrWorkbenchApp {
             );
 
             // Reserve space on the right for the shortcuts hint (and desktop-only MCP status pill)
-            // so status_msg NEVER collides (`UI-B5`, `#1326`). When a web-model notice is active,
-            // hide the shortcut hint and reserve only for the compact right-side pills so Retry /
-            // Dismiss never overlap `"Cmd/Ctrl+K Palette"` at 900–1100 px.
+            // so status_msg NEVER collides (`UI-B5`, `#1326`). When a web-model notice is actually
+            // rendered inline, hide the shortcut hint and use the compact right reserve so Retry /
+            // Dismiss never overlap `"Cmd/Ctrl+K Palette"`. When the notice does NOT fit inline,
+            // ALWAYS keep the full right reserve so normal status text never overlaps the hint.
             let notice_ctx = self.web_model_notice_context();
             let notice_visible = has_visible_web_model_notice(&self.web_models, &notice_ctx);
             let needed_notice_w = required_inline_notice_width(&self.web_models, &notice_ctx);
             #[cfg(not(target_arch = "wasm32"))]
-            let base_right_reserve = if notice_visible {
-                if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
-                    260.0_f32
-                } else {
-                    148.0_f32
-                }
-            } else {
-                380.0_f32
-            };
+            let full_right_reserve = 380.0_f32;
             #[cfg(target_arch = "wasm32")]
-            let base_right_reserve = if notice_visible {
-                if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
-                    112.0_f32
-                } else {
-                    0.0_f32
-                }
-            } else if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+            let full_right_reserve = if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
                 336.0_f32
             } else {
                 228.0_f32
             };
-            let avail_for_notice = (ui.available_width() - base_right_reserve).max(0.0);
+            #[cfg(not(target_arch = "wasm32"))]
+            let compact_right_reserve = if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+                260.0_f32
+            } else {
+                148.0_f32
+            };
+            #[cfg(target_arch = "wasm32")]
+            let compact_right_reserve = if !self.supports_gpu_contours || !self.supports_gpu_mol3d {
+                112.0_f32
+            } else {
+                0.0_f32
+            };
+            let avail_for_notice = (ui.available_width() - compact_right_reserve).max(0.0);
             if notice_visible && avail_for_notice >= needed_notice_w {
                 ui.separator();
                 if render_web_model_status_bar_inline(ui, &self.web_models, &notice_ctx) {
@@ -23372,7 +23373,11 @@ impl NmrWorkbenchApp {
                 }
             }
             let hide_shortcut_hint = self.web_model_notice_rendered_inline;
-            let right_reserve = base_right_reserve;
+            let right_reserve = if hide_shortcut_hint {
+                compact_right_reserve
+            } else {
+                full_right_reserve
+            };
             let suppress_dup_status =
                 self.web_model_notice_rendered_inline && is_web_model_failure_status(&self.status_msg);
             let status_max_w = (ui.available_width() - right_reserve).max(0.0);
@@ -42765,5 +42770,215 @@ save_\n";
         let nctx = app.web_model_notice_context();
         assert!(!nctx.is_small_molecule_view);
         assert!(nctx.active_hetero_nuclei.is_empty());
+    }
+
+    #[test]
+    fn test_share_link_assign_warns_for_loaded_user_smiles_and_user_roi() {
+        use nmr_gui::project_bridge::create_share_link_from_workbench_with_view;
+
+        let star_only = "data_u\nsave_cs\n_Assigned_chem_shift_list.Sf_category assigned_chemical_shifts\nloop_\n_Atom_chem_shift.Seq_ID\n_Atom_chem_shift.Comp_ID\n_Atom_chem_shift.Atom_ID\n_Atom_chem_shift.Val\n1 GLY H 8.11\n1 GLY N 120.5\nstop_\nsave_\n";
+
+        // 1. Fresh app with protein data + untouched built-in demo molecule / demo trace -> NO false warning.
+        let mut app_demo = super::NmrWorkbenchApp::default();
+        app_demo.load_text_in_memory(
+            "experiment\tH\tN\tC\tsign\nHSQC\t8.110\t120.500\t.\t1\n",
+            "u.tsv",
+        );
+        app_demo.load_text_in_memory(star_only, "u.str");
+        app_demo.octet_app.load_ethyl_2_acetoxybenzoate_demo();
+        assert!(!app_demo.octet_app.has_user_molecule_work());
+        app_demo.stack1d_panel.small_mol_3zone_mode = true;
+        app_demo.refresh_live_sketch_1d_trace_if_active();
+        assert!(app_demo.stack1d_panel.traces.iter().all(|t| t.is_demo));
+        app_demo.sync_session_state_from_workbench();
+        let out_demo = create_share_link_from_workbench_with_view(
+            "https://ferric.nmr/",
+            &app_demo.session.state,
+            &app_demo.stack1d_panel,
+            &app_demo.octet_app,
+            "Demo Tab Only",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            !out_demo.small_molecule_data_omitted,
+            "untouched demo molecule & demo trace must not warn"
+        );
+        assert!(out_demo.warning.is_none());
+
+        // 2. Loading a user SMILES file (naphthalen-1-ylacetic acid) MUST warn when sharing from Assign!
+        let mut app_smi = super::NmrWorkbenchApp::default();
+        app_smi.load_text_in_memory(
+            "experiment\tH\tN\tC\tsign\nHSQC\t8.110\t120.500\t.\t1\n",
+            "u.tsv",
+        );
+        app_smi.load_text_in_memory(star_only, "u.str");
+        app_smi.load_text_in_memory(
+            "O=C(O)Cc1cccc2ccccc12 naphthalen-1-ylacetic acid\n",
+            "my.smi",
+        );
+        assert!(app_smi.octet_app.has_user_molecule_work());
+        app_smi.refresh_live_sketch_1d_trace_if_active();
+        assert!(
+            app_smi.stack1d_panel.traces.iter().any(|t| !t.is_demo),
+            "octet_live_1h must be marked non-demo when user molecule is loaded"
+        );
+        app_smi.workbench_mode = super::WorkbenchMode::Assign;
+        app_smi.sync_session_state_from_workbench();
+        let out_smi = create_share_link_from_workbench_with_view(
+            "https://ferric.nmr/",
+            &app_smi.session.state,
+            &app_smi.stack1d_panel,
+            &app_smi.octet_app,
+            "User SMILES",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(
+            out_smi.small_molecule_data_omitted,
+            "M1: Assign share link must flag small_molecule_data_omitted when user SMILES is loaded"
+        );
+        assert!(out_smi
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("1D spectrum / small-molecule work was omitted")));
+
+        // 3. User-added custom ROI on a demo trace also counts as user small-molecule work.
+        app_demo
+            .stack1d_panel
+            .roi_regions
+            .push(nmr_gui::stack1d_panel::RoiRegion1d::new(
+                "My custom peak",
+                4.10,
+                4.30,
+            ));
+        let out_roi = create_share_link_from_workbench_with_view(
+            "https://ferric.nmr/",
+            &app_demo.session.state,
+            &app_demo.stack1d_panel,
+            &app_demo.octet_app,
+            "User ROI",
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(out_roi.small_molecule_data_omitted);
+        assert!(out_roi.warning.is_some());
+    }
+
+    #[test]
+    fn test_status_bar_no_overlap_assign_and_sm_widths() {
+        use eframe::egui;
+        use nmr_gui::web_models::{WebModelKey, WebModelLoadState};
+
+        fn find_rect(shapes: &[egui::epaint::ClippedShape], needle: &str) -> Option<egui::Rect> {
+            fn walk(s: &egui::Shape, needle: &str) -> Option<egui::Rect> {
+                match s {
+                    egui::Shape::Text(ts) if ts.galley.text().contains(needle) => {
+                        Some(ts.galley.rect.translate(ts.pos.to_vec2()))
+                    }
+                    egui::Shape::Vec(v) => v.iter().find_map(|x| walk(x, needle)),
+                    _ => None,
+                }
+            }
+            shapes.iter().find_map(|cs| walk(&cs.shape, needle))
+        }
+
+        let ctx = egui::Context::default();
+        let long_status = "[WASM Evo-Graph] Assigned 75/76 residues (61 high-conf >=0.8)";
+        let cases: &[(super::WorkbenchMode, &[f32], &str)] = &[
+            (
+                super::WorkbenchMode::Assign,
+                &[800.0, 900.0, 1000.0],
+                "failure",
+            ),
+            (
+                super::WorkbenchMode::Assign,
+                &[800.0, 900.0, 1000.0],
+                "two_dismissed",
+            ),
+            (
+                super::WorkbenchMode::SmallMolecule,
+                &[800.0, 900.0, 1100.0],
+                "failure",
+            ),
+            (
+                super::WorkbenchMode::SmallMolecule,
+                &[800.0, 900.0, 1100.0],
+                "two_dismissed",
+            ),
+        ];
+
+        for &(mode, widths, kind) in cases {
+            for &width in widths {
+                let mut app = super::NmrWorkbenchApp {
+                    workbench_mode: mode,
+                    status_msg: long_status.to_string(),
+                    ..Default::default()
+                };
+                app.elucidation_panel.hetero_smiles = "FC(F)(F)P(O)(O)=O".to_string();
+                match kind {
+                    "failure" => {
+                        app.web_models.inject_test_state_for_layout(
+                            WebModelKey::SmallMoleculeSuite,
+                            WebModelLoadState::Failed(super::short_failure_summary(
+                                WebModelKey::SmallMoleculeSuite,
+                                "HTTP 404",
+                            )),
+                        );
+                    }
+                    "two_dismissed" => {
+                        app.web_models.inject_test_state_for_layout(
+                            WebModelKey::HeteroF19,
+                            WebModelLoadState::Dismissed,
+                        );
+                        app.web_models.inject_test_state_for_layout(
+                            WebModelKey::HeteroP31,
+                            WebModelLoadState::Dismissed,
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                let vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(width, 700.0));
+                let mut out = egui::FullOutput::default();
+                for _ in 0..2 {
+                    out = ctx.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(vp),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            egui::Panel::bottom("test_m2_sb").show(ui, |ui| {
+                                app.draw_bottom_status_bar(ui, 0);
+                            });
+                        },
+                    );
+                    out.textures_delta.clear();
+                }
+                let status_r = find_rect(&out.shapes, "[WASM Evo-Graph]");
+                let hint_r = find_rect(&out.shapes, "Cmd/Ctrl+K Palette");
+                let dismiss_r = find_rect(&out.shapes, "Dismiss");
+                if let (Some(sr), Some(hr)) = (status_r, hint_r) {
+                    assert!(
+                        !sr.intersects(hr) || sr.intersect(hr).width() <= 0.5,
+                        "M2 ({mode:?}, {width}px, {kind}): status ({sr:?}) overlapped hint ({hr:?})"
+                    );
+                }
+                if let (Some(dr), Some(hr)) = (dismiss_r, hint_r) {
+                    assert!(
+                        !dr.intersects(hr) || dr.intersect(hr).width() <= 0.5,
+                        "M2 ({mode:?}, {width}px, {kind}): Dismiss ({dr:?}) overlapped hint ({hr:?})"
+                    );
+                }
+                if let (Some(dr), Some(sr)) = (dismiss_r, status_r) {
+                    assert!(
+                        !dr.intersects(sr) || dr.intersect(sr).width() <= 0.5,
+                        "M2 ({mode:?}, {width}px, {kind}): Dismiss ({dr:?}) overlapped status ({sr:?})"
+                    );
+                }
+            }
+        }
     }
 }
