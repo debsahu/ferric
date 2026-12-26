@@ -129,6 +129,7 @@ pub struct ShareLinkOutput {
     pub exceeds_warn_threshold: bool,
     pub warning: Option<String>,
     pub protein_data_omitted: bool,
+    pub small_molecule_data_omitted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2393,8 +2394,8 @@ pub fn create_share_link_from_workbench(
 }
 
 /// Build a `#p=v1:` share link, keeping protein `session` data when `prefer_protein` is `true`
-/// and explicitly flagging [`ShareLinkOutput::protein_data_omitted`] whenever protein data is
-/// omitted from a small-molecule link.
+/// and explicitly flagging [`ShareLinkOutput::protein_data_omitted`] or
+/// [`ShareLinkOutput::small_molecule_data_omitted`] whenever the other domain's data is omitted.
 pub fn create_share_link_from_workbench_with_view(
     base_url: &str,
     session: &WorkbenchSessionState,
@@ -2412,13 +2413,37 @@ pub fn create_share_link_from_workbench_with_view(
         || !session.peaks.is_empty()
         || !session.assignments.is_empty()
         || !session.reference_shifts.is_empty();
-    let has_small_mol_work = !stack1d.traces.is_empty()
+    const DEMO_SHOWCASE_ROI_LABELS: &[&str] = &[
+        "Ar-H6 (1H)",
+        "Ar-H4 (1H)",
+        "Ar-H5 (1H)",
+        "Ar-H3 (1H)",
+        "OCH2 (2H)",
+        "COCH3 (3H)",
+        "CH3 (3H)",
+    ];
+    let has_user_molecule = octet.has_user_molecule_work();
+    let has_user_1d_traces = stack1d.traces.iter().any(|t| !t.is_demo);
+    let has_user_1d_annotations = stack1d.traces.is_empty()
+        && (!stack1d.picked_peaks.is_empty() || !stack1d.roi_regions.is_empty());
+    let has_user_roi_on_demo = !stack1d.traces.is_empty()
+        && !has_user_1d_traces
+        && stack1d
+            .roi_regions
+            .iter()
+            .any(|r| !DEMO_SHOWCASE_ROI_LABELS.contains(&r.label.as_str()));
+    let has_small_mol_work =
+        has_user_molecule || has_user_1d_traces || has_user_1d_annotations || has_user_roi_on_demo;
+    let has_any_small_mol_for_share = has_small_mol_work
+        || !stack1d.traces.is_empty()
         || !stack1d.picked_peaks.is_empty()
         || !stack1d.roi_regions.is_empty()
         || stack1d.small_mol_3zone_mode;
-    let keep_protein = has_protein_data && (prefer_protein || !has_small_mol_work);
-    let is_small_mol_share = !keep_protein && (has_small_mol_work || !octet.scene.is_empty());
+    let keep_protein = has_protein_data && (prefer_protein || !has_any_small_mol_for_share);
+    let is_small_mol_share =
+        !keep_protein && (has_any_small_mol_for_share || !octet.scene.is_empty());
     let protein_data_omitted = has_protein_data && is_small_mol_share;
+    let small_molecule_data_omitted = keep_protein && has_small_mol_work;
     let share_session = if is_small_mol_share {
         // Strip unrelated protein peak/assignment tables so default small-molecule demo links stay < 8 KiB.
         WorkbenchSessionState {
@@ -2433,7 +2458,7 @@ pub fn create_share_link_from_workbench_with_view(
     project.kind = ProjectKind::StartingPoint;
     project.storage_mode = StorageMode::Compact;
 
-    if keep_protein && has_small_mol_work {
+    if keep_protein && has_any_small_mol_for_share {
         // When sharing from Assign view with protein data + 1D traces, omit heavy small-mol
         // payloads so the protein session fits within the URL fragment budget.
         let empty_stack = Stack1dState::default();
@@ -2471,6 +2496,12 @@ pub fn create_share_link_from_workbench_with_view(
             Some(existing) => format!("{existing} {note}"),
             None => note.to_string(),
         })
+    } else if small_molecule_data_omitted {
+        let note = "1D spectrum / small-molecule work was omitted from this protein share link; switch to Small Molecule view to share small-molecule data.";
+        Some(match formatted.warning {
+            Some(existing) => format!("{existing} {note}"),
+            None => note.to_string(),
+        })
     } else {
         formatted.warning
     };
@@ -2481,6 +2512,7 @@ pub fn create_share_link_from_workbench_with_view(
         exceeds_warn_threshold: encoded.exceeds_warn_threshold,
         warning,
         protein_data_omitted,
+        small_molecule_data_omitted,
     })
 }
 

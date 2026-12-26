@@ -647,6 +647,38 @@ impl ChemDrawPanel {
         &self.scene
     }
 
+    /// Returns `true` when the canvas holds a non-empty molecule that was loaded, drawn, or edited
+    /// by the user (i.e. differs from both built-in untouched showcase scenes: the initial aspirin
+    /// hydrolysis demo and the ethyl 2-acetoxybenzoate small-molecule showcase demo).
+    pub fn has_user_molecule_work(&self) -> bool {
+        if self.scene.is_empty() {
+            return false;
+        }
+        if self.scene_dirty || !self.undo_stack.is_empty() {
+            return true;
+        }
+        let same_topology = |a: &RenderScene, b: &RenderScene| -> bool {
+            if a.atoms.len() != b.atoms.len() || a.bonds.len() != b.bonds.len() {
+                return false;
+            }
+            a.atoms.iter().zip(b.atoms.iter()).all(|(x, y)| {
+                x.label == y.label
+                    && x.charge == y.charge
+                    && x.radical == y.radical
+                    && x.isotope == y.isotope
+                    && x.explicit_h == y.explicit_h
+            }) && a.bonds.iter().zip(b.bonds.iter()).all(|(x, y)| {
+                x.a == y.a && x.b == y.b && x.order == y.order && x.stereo == y.stereo
+            })
+        };
+        let aspirin_demo = build_aspirin_hydrolysis_scene(&self.library);
+        if same_topology(&self.scene, &aspirin_demo) {
+            return false;
+        }
+        let ethyl_demo = build_ethyl_2_acetoxybenzoate_scene(&self.library);
+        !same_topology(&self.scene, &ethyl_demo)
+    }
+
     pub fn prediction_solvent_opt(&self) -> Option<&str> {
         let trimmed = self.prediction_solvent.trim();
         if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
