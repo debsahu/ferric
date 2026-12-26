@@ -117,6 +117,14 @@ pub struct ConformerGnn3dMetadata {
     pub val_mae_c13_ppm: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub val_mae_h1_ppm: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prediction_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_alpha_c13: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blend_alpha_h1: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub zero_3d_inputs: Option<bool>,
 }
 
 impl ConformerGnn3dMetadata {
@@ -1032,6 +1040,36 @@ pub fn predict_features_3d_residuals(
         });
     }
 
+    let masked_buf;
+    let feat: &Conformer3dGraphFeatures = if bundle.metadata.zero_3d_inputs == Some(true) {
+        let mut f = feat.clone();
+        for row in f.x_node.chunks_exact_mut(NODE3D_TOTAL_DIM) {
+            row[NODE_FEAT_DIM_V2_HBOND..NODE3D_TOTAL_DIM].fill(0.0);
+        }
+        let mut new_ei = Vec::with_capacity(f.num_edges);
+        let mut new_ea = Vec::with_capacity(f.edge_attr.len());
+        for (idx, &edge) in f.edge_index.iter().enumerate() {
+            let start = idx * SPATIAL_EDGE_DIM;
+            let row = &f.edge_attr[start..start + SPATIAL_EDGE_DIM];
+            if row[EDGE_FEAT_DIM_V2] < 0.5 {
+                new_ei.push(edge);
+                new_ea.extend_from_slice(&row[..EDGE_FEAT_DIM_V2]);
+                new_ea.extend(std::iter::repeat_n(
+                    0.0f32,
+                    SPATIAL_EDGE_DIM - EDGE_FEAT_DIM_V2,
+                ));
+            }
+        }
+        f.num_edges = new_ei.len();
+        f.edge_index = new_ei;
+        f.edge_attr = new_ea;
+        f.x_h_geom.fill(0.0);
+        masked_buf = f;
+        &masked_buf
+    } else {
+        feat
+    };
+
     let mut c13_members = Vec::with_capacity(bundle.members.len());
     let mut h1_members = Vec::with_capacity(bundle.members.len());
     for member in &bundle.members {
@@ -1889,6 +1927,10 @@ mod tests {
                 train_notes: Some("synthetic".to_string()),
                 val_mae_c13_ppm: None,
                 val_mae_h1_ppm: None,
+                prediction_mode: None,
+                blend_alpha_c13: None,
+                blend_alpha_h1: None,
+                zero_3d_inputs: None,
             },
             members,
         }

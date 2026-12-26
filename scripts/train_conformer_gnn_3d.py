@@ -110,6 +110,22 @@ class ConformerGnn3dMember(nn.Module):
         self.c_fc2 = nn.Linear(hidden_dim, 2)
         self.h_fc1 = nn.Linear(hidden_dim + h_geom_dim + solv_dim, hidden_dim)
         self.h_fc2 = nn.Linear(hidden_dim, 2)
+        # Start residual mean prediction near 0.0 ppm so epoch 0 preserves 2D baseline.
+        with torch.no_grad():
+            self.c_fc2.weight[0].mul_(0.01)
+            self.c_fc2.bias[0].zero_()
+            self.h_fc2.weight[0].mul_(0.01)
+            self.h_fc2.bias[0].zero_()
+
+    def init_for_direct_shifts(self) -> None:
+        """Initialize output heads for absolute chemical-shift prediction (no 0.01x shrinkage)."""
+        with torch.no_grad():
+            nn.init.xavier_uniform_(self.c_fc2.weight)
+            self.c_fc2.bias[0].fill_(95.0)
+            self.c_fc2.bias[1].fill_(2.0)
+            nn.init.xavier_uniform_(self.h_fc2.weight)
+            self.h_fc2.bias[0].fill_(4.5)
+            self.h_fc2.bias[1].fill_(-0.5)
 
     def forward(
         self,
@@ -854,11 +870,592 @@ def run_self_test(parity_dir: str | None) -> None:
     print(f"[self-test] wrote parity bundle={bundle_path} cases={cases_path}")
 
 
+def train_ensemble_slabs(args: argparse.Namespace) -> None:
+    """Fast mmap binary-slab trainer with exact Boltzmann-weighted molecule-level
+    pooling and permutation-invariant diastereotopic CH2 pair supervision."""
+    import time
+
+    device = select_device(args.device)
+    slab_dir = Path(args.slab_dir)
+    target_mode = str(getattr(args, "target_mode", "residual"))
+    is_direct = target_mode == "direct"
+    zero_3d = bool(getattr(args, "zero_3d_inputs", False))
+    print(
+        f"[fnmr3d01-slab] device={device} mode={target_mode} zero_3d={zero_3d} slab_dir={slab_dir} "
+        f"k={args.k_members} L={args.n_layers} H={args.hidden_dim}"
+    )
+
+    x_node_mm = np.memmap(slab_dir / "x_node.bin", dtype="<f4", mode="r").reshape(-1, NODE_DIM)
+    ei_mm = np.memmap(slab_dir / "edge_index.bin", dtype="<i4", mode="r").reshape(-1, 2)
+    ea_mm = np.memmap(slab_dir / "edge_attr.bin", dtype="<f4", mode="r").reshape(-1, EDGE_DIM)
+    xh_mm = np.memmap(slab_dir / "x_h_geom.bin", dtype="<f4", mode="r").reshape(-1, H_GEOM_DIM)
+    hp_mm = np.memmap(slab_dir / "h_parent.bin", dtype="<i4", mode="r")
+    solv_mm = np.memmap(slab_dir / "solvent.bin", dtype="<f4", mode="r").reshape(-1, SOLV_DIM)
+
+    records: list[dict[str, Any]] = []
+    with (slab_dir / "meta.jsonl").open("r", encoding="utf-8") as fh:
+        for line in fh:
+            if line.strip():
+                records.append(json.loads(line))
+    if args.assert_disjoint_ik14:
+        forb = {
+            ln.strip().upper()[:14]
+            for ln in Path(args.assert_disjoint_ik14).read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        }
+        all_ik = {str(r.get("inchikey14") or "").strip().upper()[:14] for r in records}
+        overlap = all_ik & forb
+        if overlap:
+            raise RuntimeError(
+                f"FIREWALL BREACH: {len(overlap)} overlapping InChIKey-14(s) vs {args.assert_disjoint_ik14}: {sorted(overlap)[:10]}"
+            )
+        print(f"[firewall OK] 0/{len(all_ik)} training/val InChIKey-14s overlap {len(forb)} forbidden keys", flush=True)
+
+    train_recs, val_recs = split_scaffold_disjoint(records, val_frac=args.val_frac)
+    tr_ik = {str(r.get("inchikey14") or "").strip().upper()[:14] for r in train_recs if r.get("inchikey14")}
+    va_ik = {str(r.get("inchikey14") or "").strip().upper()[:14] for r in val_recs if r.get("inchikey14")}
+    # Enforce zero IK14 leakage across train/val (scaffold split keeps identical connectivities together)
+    shared_ik = tr_ik & va_ik
+    if shared_ik:
+        val_recs = [r for r in val_recs if str(r.get("inchikey14") or "").strip().upper()[:14] not in shared_ik]
+        va_ik = {str(r.get("inchikey14") or "").strip().upper()[:14] for r in val_recs if r.get("inchikey14")}
+    assert len(tr_ik & va_ik) == 0, "train/val IK14 leak!"
+    if args.split_keys_dir:
+        skd = Path(args.split_keys_dir)
+        skd.mkdir(parents=True, exist_ok=True)
+        (skd / "p37_3d_train_ik14.txt").write_text("\n".join(sorted(tr_ik)) + "\n", encoding="utf-8")
+        (skd / "p37_3d_val_ik14.txt").write_text("\n".join(sorted(va_ik)) + "\n", encoding="utf-8")
+    print(
+        f"[fnmr3d01-slab] mols total={len(records)} train={len(train_recs)} ({len(tr_ik)} ik14) "
+        f"val={len(val_recs)} ({len(va_ik)} ik14) "
+        f"nodes={x_node_mm.shape[0]} edges={ei_mm.shape[0]} H={xh_mm.shape[0]}",
+        flush=True,
+    )
+
+    def collate_slab(batch: list[dict[str, Any]]) -> dict[str, torch.Tensor]:
+        xs, eis, eas, sols, xhs, hps, n2m, h2m = [], [], [], [], [], [], [], []
+        yc_list, mc_list, yh_list, mh_list = [], [], [], []
+        # Boltzmann scatter indices from conformer-level atoms -> molecule-level atoms
+        c_mol_idx_list, c_w_list = [], []
+        h_mol_idx_list, h_w_list = [], []
+        pair_a_list, pair_b_list, pair_lo_list, pair_hi_list = [], [], [], []
+        # Track molecule offsets keyed by (inchikey14, solvent, n_heavy) for diastereomer pair loss
+        stereo_groups: dict[tuple[str, str, int], list[tuple[str, int, int, int, int]]] = {}
+
+        conf_node_off = 0
+        conf_idx = 0
+        mol_c_off = 0
+        mol_h_off = 0
+        for rec in batch:
+            nh = int(rec["n_heavy"])
+            th = int(rec["total_h"])
+            ik14 = str(rec.get("inchikey14") or "")
+            ik27 = str(rec.get("inchikey27") or "")
+            solv_s = str(rec.get("solvent") or "")
+            if is_direct and ik14 and ik27:
+                stereo_groups.setdefault((ik14, solv_s, nh), []).append(
+                    (ik27, mol_c_off, nh, mol_h_off, th)
+                )
+            confs = rec["confs"]
+            w_sum = sum(float(c["w"]) for c in confs)
+            inv_ws = (1.0 / w_sum) if w_sum > 0.0 else (1.0 / max(len(confs), 1))
+
+            for c in confs:
+                w = float(c["w"]) * inv_ws
+                no = int(c["node_off"])
+                eo = int(c["edge_off"])
+                ne = int(c["n_edges"])
+                ho = int(c["h_off"])
+                so = int(c["solv_off"])
+                xn_c = np.array(x_node_mm[no : no + nh], dtype=np.float32, copy=True)
+                if zero_3d:
+                    xn_c[:, 108:124] = 0.0
+                xs.append(xn_c)
+                if ne > 0:
+                    ei_c = np.asarray(ei_mm[eo : eo + ne], dtype=np.int64)
+                    ea_c = np.array(ea_mm[eo : eo + ne], dtype=np.float32, copy=True)
+                    if zero_3d:
+                        cov_mask = ea_c[:, 18] < 0.5
+                        ei_c = ei_c[cov_mask]
+                        ea_c = ea_c[cov_mask].copy()
+                        ea_c[:, 18:36] = 0.0
+                    if ei_c.shape[0] > 0:
+                        eis.append(ei_c + conf_node_off)
+                        eas.append(ea_c)
+                sols.append(np.asarray(solv_mm[so], dtype=np.float32))
+                n2m.append(np.full((nh,), conf_idx, dtype=np.int64))
+                c_mol_idx_list.append(np.arange(mol_c_off, mol_c_off + nh, dtype=np.int64))
+                c_w_list.append(np.full((nh,), w, dtype=np.float32))
+
+                if th > 0:
+                    hps.append(np.asarray(hp_mm[ho : ho + th], dtype=np.int64) + conf_node_off)
+                    xh_c = np.array(xh_mm[ho : ho + th], dtype=np.float32, copy=True)
+                    if zero_3d:
+                        xh_c[:, :] = 0.0
+                    xhs.append(xh_c)
+                    h2m.append(np.full((th,), conf_idx, dtype=np.int64))
+                    h_mol_idx_list.append(np.arange(mol_h_off, mol_h_off + th, dtype=np.int64))
+                    h_w_list.append(np.full((th,), w, dtype=np.float32))
+
+                conf_node_off += nh
+                conf_idx += 1
+
+            c_t = rec["c13_targets"]
+            yc_list.append(np.array([0.0 if v is None else float(v) for v in c_t], dtype=np.float32))
+            mc_list.append(np.array([v is not None for v in c_t], dtype=bool))
+
+            if th > 0:
+                h_t = rec["h1_targets"]
+                yh_list.append(np.array([0.0 if v is None else float(v) for v in h_t], dtype=np.float32))
+                mh_list.append(np.array([v is not None for v in h_t], dtype=bool))
+                for p in rec.get("diastereotopic_pairs") or []:
+                    pair_a_list.append(mol_h_off + int(p[0]))
+                    pair_b_list.append(mol_h_off + int(p[1]))
+                    pair_lo_list.append(float(p[2]))
+                    pair_hi_list.append(float(p[3]))
+
+            mol_c_off += nh
+            mol_h_off += th
+
+        return {
+            "x_node": torch.from_numpy(np.concatenate(xs, axis=0)).to(device),
+            "edge_index": (
+                torch.from_numpy(np.concatenate(eis, axis=0)).to(device)
+                if eis
+                else torch.zeros((0, 2), dtype=torch.int64, device=device)
+            ),
+            "edge_attr": (
+                torch.from_numpy(np.concatenate(eas, axis=0)).to(device)
+                if eas
+                else torch.zeros((0, EDGE_DIM), dtype=torch.float32, device=device)
+            ),
+            "solvent": torch.from_numpy(np.stack(sols, axis=0)).to(device),
+            "node_to_mol": torch.from_numpy(np.concatenate(n2m, axis=0)).to(device),
+            "x_h_geom": (
+                torch.from_numpy(np.concatenate(xhs, axis=0)).to(device)
+                if xhs
+                else torch.zeros((0, H_GEOM_DIM), dtype=torch.float32, device=device)
+            ),
+            "h_parent_heavy": (
+                torch.from_numpy(np.concatenate(hps, axis=0)).to(device)
+                if hps
+                else torch.zeros((0,), dtype=torch.int64, device=device)
+            ),
+            "h_to_mol": (
+                torch.from_numpy(np.concatenate(h2m, axis=0)).to(device)
+                if h2m
+                else torch.zeros((0,), dtype=torch.int64, device=device)
+            ),
+            "c_mol_idx": torch.from_numpy(np.concatenate(c_mol_idx_list, axis=0)).to(device),
+            "c_w": torch.from_numpy(np.concatenate(c_w_list, axis=0)).to(device),
+            "n_mol_c": torch.tensor(mol_c_off, dtype=torch.int64, device=device),
+            "h_mol_idx": (
+                torch.from_numpy(np.concatenate(h_mol_idx_list, axis=0)).to(device)
+                if h_mol_idx_list
+                else torch.zeros((0,), dtype=torch.int64, device=device)
+            ),
+            "h_w": (
+                torch.from_numpy(np.concatenate(h_w_list, axis=0)).to(device)
+                if h_w_list
+                else torch.zeros((0,), dtype=torch.float32, device=device)
+            ),
+            "n_mol_h": torch.tensor(mol_h_off, dtype=torch.int64, device=device),
+            "yc": torch.from_numpy(np.concatenate(yc_list, axis=0)).to(device),
+            "mc": torch.from_numpy(np.concatenate(mc_list, axis=0)).to(device),
+            "yh": (
+                torch.from_numpy(np.concatenate(yh_list, axis=0)).to(device)
+                if yh_list
+                else torch.zeros((0,), dtype=torch.float32, device=device)
+            ),
+            "mh": (
+                torch.from_numpy(np.concatenate(mh_list, axis=0)).to(device)
+                if mh_list
+                else torch.zeros((0,), dtype=torch.bool, device=device)
+            ),
+            "pair_a": torch.tensor(pair_a_list, dtype=torch.int64, device=device),
+            "pair_b": torch.tensor(pair_b_list, dtype=torch.int64, device=device),
+            "pair_lo": torch.tensor(pair_lo_list, dtype=torch.float32, device=device),
+            "pair_hi": torch.tensor(pair_hi_list, dtype=torch.float32, device=device),
+            "stereo_pairs_meta": [
+                (g[i], g[j])
+                for g in stereo_groups.values()
+                if len(g) >= 2
+                for i in range(len(g))
+                for j in range(i + 1, len(g))
+                if g[i][0] != g[j][0]
+            ],
+        }
+
+    def boltz_pool(
+        mu: torch.Tensor, sd: torch.Tensor, mol_idx: torch.Tensor, w: torch.Tensor, n_out: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        m_out = torch.zeros((n_out,), dtype=torch.float32, device=mu.device)
+        m_out.index_add_(0, mol_idx, w * mu)
+        m2_out = torch.zeros((n_out,), dtype=torch.float32, device=mu.device)
+        m2_out.index_add_(0, mol_idx, w * (sd * sd + mu * mu))
+        var = torch.clamp(m2_out - m_out * m_out, min=SIGMA3D_FLOOR * SIGMA3D_FLOOR)
+        return m_out, torch.sqrt(var)
+
+    # Build grouped batches in direct mode so (ik14, solvent) diastereomer pairs co-locate!
+    train_groups_idx: list[list[int]] = []
+    if is_direct:
+        by_ik: dict[str, list[int]] = {}
+        for idx, rec in enumerate(train_recs):
+            k = str(rec.get("inchikey14") or f"__solo_{idx}")
+            by_ik.setdefault(k, []).append(idx)
+        train_groups_idx = list(by_ik.values())
+        n_dia_groups = sum(1 for g in train_groups_idx if len(g) >= 2)
+        print(f"[fnmr3d01-slab] train groups={len(train_groups_idx)} (multi-record diastereomer groups={n_dia_groups})", flush=True)
+
+    members: list[ConformerGnn3dMember] = []
+    history: list[dict[str, Any]] = []
+    for k in range(args.k_members):
+        t_m0 = time.perf_counter()
+        seed = args.seed + k * 1009
+        torch.manual_seed(seed)
+        rng = np.random.default_rng(seed)
+        model = ConformerGnn3dMember(n_layers=args.n_layers, hidden_dim=args.hidden_dim).to(device)
+        if is_direct:
+            model.init_for_direct_shifts()
+        opt = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+        sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=max(args.epochs, 1))
+
+        best_val = float("inf")
+        best_state = {name: p.detach().cpu().clone() for name, p in model.state_dict().items()}
+        bad_epochs = 0
+        mem_hist = []
+
+        for epoch in range(args.epochs):
+            model.train()
+            if is_direct:
+                g_order = rng.permutation(len(train_groups_idx))
+                flat_order: list[int] = []
+                for gi in g_order:
+                    flat_order.extend(train_groups_idx[int(gi)])
+                order = np.asarray(flat_order, dtype=np.int64)
+            else:
+                order = rng.permutation(len(train_recs))
+            tr_sum = 0.0
+            tr_steps = 0
+            for start in range(0, len(order), args.batch_size):
+                idxs = order[start : start + args.batch_size]
+                batch = collate_slab([train_recs[int(i)] for i in idxs])
+                opt.zero_grad()
+                c_mu, c_sd, h_mu, h_sd = model(
+                    batch["x_node"],
+                    batch["edge_index"],
+                    batch["edge_attr"],
+                    batch["solvent"],
+                    batch["x_h_geom"],
+                    batch["h_parent_heavy"],
+                    batch["node_to_mol"],
+                    batch["h_to_mol"],
+                )
+                cm, cs = boltz_pool(c_mu, c_sd, batch["c_mol_idx"], batch["c_w"], int(batch["n_mol_c"]))
+                loss = torch.zeros((), device=device)
+                if batch["mc"].any():
+                    mc = batch["mc"]
+                    loss = loss + student_t_nll(cm[mc], cs[mc], batch["yc"][mc])
+                    loss = loss + 0.05 * F.smooth_l1_loss(cm[mc], batch["yc"][mc], beta=1.5 if is_direct else 1.0)
+                hm = None
+                if batch["n_mol_h"].item() > 0:
+                    hm, hs = boltz_pool(h_mu, h_sd, batch["h_mol_idx"], batch["h_w"], int(batch["n_mol_h"]))
+                    if batch["mh"].any():
+                        mh = batch["mh"]
+                        loss = loss + student_t_nll(hm[mh], hs[mh], batch["yh"][mh])
+                        loss = loss + (0.25 if is_direct else 0.05) * F.smooth_l1_loss(
+                            hm[mh], batch["yh"][mh], beta=0.20 if is_direct else 0.25
+                        )
+                    if batch["pair_a"].numel() > 0:
+                        ha = hm[batch["pair_a"]]
+                        hb = hm[batch["pair_b"]]
+                        rlo = batch["pair_lo"]
+                        rhi = batch["pair_hi"]
+                        l_direct = F.smooth_l1_loss(ha, rlo, reduction="none", beta=0.15) + F.smooth_l1_loss(hb, rhi, reduction="none", beta=0.15)
+                        l_swap = F.smooth_l1_loss(ha, rhi, reduction="none", beta=0.15) + F.smooth_l1_loss(hb, rlo, reduction="none", beta=0.15)
+                        loss = loss + 0.5 * torch.minimum(l_direct, l_swap).mean()
+                # Diastereomer pair contrastive shift-difference loss (note: atom indices only
+                # align when both records have identical SMILES traversal order; compare
+                # sorted multiset shift distributions via pairwise L1-sorted difference so
+                # atom reordering can never corrupt the gradient!).
+                if is_direct and batch["stereo_pairs_meta"]:
+                    c_pair_terms = []
+                    h_pair_terms = []
+                    for (a, b) in batch["stereo_pairs_meta"]:
+                        _, ca_o, nh, ha_o, tha = a
+                        _, cb_o, _, hb_o, thb = b
+                        mc_a = batch["mc"][ca_o : ca_o + nh]
+                        mc_b = batch["mc"][cb_o : cb_o + nh]
+                        if mc_a.sum() >= 3 and mc_a.sum() == mc_b.sum():
+                            pa_s, _ = torch.sort(cm[ca_o : ca_o + nh][mc_a])
+                            pb_s, _ = torch.sort(cm[cb_o : cb_o + nh][mc_b])
+                            ya_s, _ = torch.sort(batch["yc"][ca_o : ca_o + nh][mc_a])
+                            yb_s, _ = torch.sort(batch["yc"][cb_o : cb_o + nh][mc_b])
+                            c_pair_terms.append(F.smooth_l1_loss(pa_s - pb_s, ya_s - yb_s, beta=0.5))
+                        if hm is not None and tha > 0 and thb > 0:
+                            mh_a = batch["mh"][ha_o : ha_o + tha]
+                            mh_b = batch["mh"][hb_o : hb_o + thb]
+                            if mh_a.sum() >= 2 and mh_a.sum() == mh_b.sum():
+                                ha_s, _ = torch.sort(hm[ha_o : ha_o + tha][mh_a])
+                                hb_s, _ = torch.sort(hm[hb_o : hb_o + thb][mh_b])
+                                yha_s, _ = torch.sort(batch["yh"][ha_o : ha_o + tha][mh_a])
+                                yhb_s, _ = torch.sort(batch["yh"][hb_o : hb_o + thb][mh_b])
+                                h_pair_terms.append(F.smooth_l1_loss(ha_s - hb_s, yha_s - yhb_s, beta=0.10))
+                    if c_pair_terms:
+                        loss = loss + 0.5 * torch.stack(c_pair_terms).mean()
+                    if h_pair_terms:
+                        loss = loss + 0.5 * torch.stack(h_pair_terms).mean()
+                if loss.requires_grad:
+                    loss.backward()
+                    torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
+                    opt.step()
+                    tr_sum += float(loss.detach().cpu())
+                    tr_steps += 1
+            sched.step()
+
+            model.eval()
+            val_sum = 0.0
+            val_steps = 0
+            with torch.no_grad():
+                for start in range(0, len(val_recs), args.batch_size * 2):
+                    batch = collate_slab(val_recs[start : start + args.batch_size * 2])
+                    c_mu, c_sd, h_mu, h_sd = model(
+                        batch["x_node"],
+                        batch["edge_index"],
+                        batch["edge_attr"],
+                        batch["solvent"],
+                        batch["x_h_geom"],
+                        batch["h_parent_heavy"],
+                        batch["node_to_mol"],
+                        batch["h_to_mol"],
+                    )
+                    cm, cs = boltz_pool(c_mu, c_sd, batch["c_mol_idx"], batch["c_w"], int(batch["n_mol_c"]))
+                    lv = 0.0
+                    if batch["mc"].any():
+                        mc = batch["mc"]
+                        lv += float(student_t_nll(cm[mc], cs[mc], batch["yc"][mc]).cpu())
+                    if batch["n_mol_h"].item() > 0 and batch["mh"].any():
+                        hm, hs = boltz_pool(h_mu, h_sd, batch["h_mol_idx"], batch["h_w"], int(batch["n_mol_h"]))
+                        mh = batch["mh"]
+                        lv += float(student_t_nll(hm[mh], hs[mh], batch["yh"][mh]).cpu())
+                    val_sum += lv
+                    val_steps += 1
+            val_avg = val_sum / max(val_steps, 1)
+            tr_avg = tr_sum / max(tr_steps, 1)
+            mem_hist.append({"epoch": epoch + 1, "train": tr_avg, "val": val_avg})
+            if val_avg < best_val:
+                best_val = val_avg
+                best_state = {name: p.detach().cpu().clone() for name, p in model.state_dict().items()}
+                bad_epochs = 0
+            else:
+                bad_epochs += 1
+            if (epoch + 1) % 3 == 0 or epoch == 0 or epoch + 1 == args.epochs:
+                print(
+                    f"[member {k}] ep {epoch+1:2d}/{args.epochs} "
+                    f"train={tr_avg:.4f} val={val_avg:.4f} best={best_val:.4f} "
+                    f"({time.perf_counter()-t_m0:.1f}s)",
+                    flush=True,
+                )
+            if bad_epochs >= max(args.patience, 1):
+                print(f"[member {k}] early stop at ep {epoch+1}", flush=True)
+                break
+
+        model.load_state_dict(best_state)
+        model.to("cpu")
+        model.eval()
+        members.append(model)
+        history.append({"member": k, "best_val": best_val, "epochs": mem_hist})
+
+    # Save full PyTorch fp32 ensemble checkpoint BEFORE in-place int8 quantization.
+    if args.checkpoint_out:
+        ckpt_path = Path(args.checkpoint_out)
+        ckpt_path.parent.mkdir(parents=True, exist_ok=True)
+        torch.save(
+            {
+                "architecture": "SE3-SpatialGINE-v1",
+                "k_members": args.k_members,
+                "n_layers": args.n_layers,
+                "hidden_dim": args.hidden_dim,
+                "seed": args.seed,
+                "args": vars(args),
+                "state_dicts": [m.state_dict() for m in members],
+                "history": history,
+            },
+            ckpt_path,
+        )
+        print(f"[fnmr3d01-slab] saved fp32 checkpoint {ckpt_path}", flush=True)
+
+    # Exact deployed int8 quantization before calibration
+    for mem in members:
+        dequantize_member_inplace(mem)
+
+    # Batched CPU calibration on scaffold-disjoint val set
+    c_errs, c_sds, h_errs, h_sds = [], [], [], []
+    base_c_abs, base_h_abs = [], []
+    c_y_all, c_p3_all, c_p2_all = [], [], []
+    h_y_all, h_p3_all, h_p2_all = [], [], []
+    with torch.no_grad():
+        for start in range(0, len(val_recs), 128):
+            chunk = val_recs[start : start + 128]
+            saved_dev = device
+            device = torch.device("cpu")
+            batch = collate_slab(chunk)
+            device = saved_dev
+            n_mc = int(batch["n_mol_c"])
+            n_mh = int(batch["n_mol_h"])
+            c_ms, c_ss, h_ms, h_ss = [], [], [], []
+            for mem in members:
+                cm, cs, hm, hs = mem(
+                    batch["x_node"],
+                    batch["edge_index"],
+                    batch["edge_attr"],
+                    batch["solvent"],
+                    batch["x_h_geom"],
+                    batch["h_parent_heavy"],
+                    batch["node_to_mol"],
+                    batch["h_to_mol"],
+                )
+                cm_p, cs_p = boltz_pool(cm, cs, batch["c_mol_idx"], batch["c_w"], n_mc)
+                c_ms.append(cm_p.numpy().astype(np.float64))
+                c_ss.append(cs_p.numpy().astype(np.float64))
+                if n_mh > 0:
+                    hm_p, hs_p = boltz_pool(hm, hs, batch["h_mol_idx"], batch["h_w"], n_mh)
+                    h_ms.append(hm_p.numpy().astype(np.float64))
+                    h_ss.append(hs_p.numpy().astype(np.float64))
+
+            cm_arr = np.stack(c_ms, axis=0)
+            cs_arr = np.stack(c_ss, axis=0)
+            cm_e = cm_arr.mean(axis=0)
+            cs_e = np.sqrt(np.maximum(np.mean(cs_arr**2 + (cm_arr - cm_e[None, :]) ** 2, axis=0), 0.0))
+            mc = batch["mc"].numpy()
+            yc = batch["yc"].numpy().astype(np.float64)
+            c_errs.append(yc[mc] - cm_e[mc])
+            c_sds.append(cs_e[mc])
+            base_c_abs.append(np.abs(yc[mc]))
+            if is_direct:
+                c_b2 = np.concatenate([
+                    np.array([np.nan if v is None else float(v) for v in rec["c13_base_2d"]], dtype=np.float64)
+                    for rec in chunk
+                ])
+                ok_cb = mc & np.isfinite(c_b2)
+                c_y_all.append(yc[ok_cb])
+                c_p3_all.append(cm_e[ok_cb])
+                c_p2_all.append(c_b2[ok_cb])
+
+            if n_mh > 0 and batch["mh"].any():
+                hm_arr = np.stack(h_ms, axis=0)
+                hs_arr = np.stack(h_ss, axis=0)
+                hm_e = hm_arr.mean(axis=0)
+                hs_e = np.sqrt(np.maximum(np.mean(hs_arr**2 + (hm_arr - hm_e[None, :]) ** 2, axis=0), 0.0))
+                mh = batch["mh"].numpy()
+                yh = batch["yh"].numpy().astype(np.float64)
+                h_errs.append(yh[mh] - hm_e[mh])
+                h_sds.append(hs_e[mh])
+                base_h_abs.append(np.abs(yh[mh]))
+                if is_direct:
+                    h_b2 = np.concatenate([
+                        np.array([np.nan if v is None else float(v) for v in rec["h1_base_2d"]], dtype=np.float64)
+                        for rec in chunk if int(rec["total_h"]) > 0
+                    ])
+                    ok_hb = mh & np.isfinite(h_b2)
+                    h_y_all.append(yh[ok_hb])
+                    h_p3_all.append(hm_e[ok_hb])
+                    h_p2_all.append(h_b2[ok_hb])
+
+    c_err_arr = np.concatenate(c_errs) if c_errs else np.zeros((0,))
+    c_sd_arr = np.concatenate(c_sds) if c_sds else np.zeros((0,))
+    h_err_arr = np.concatenate(h_errs) if h_errs else np.zeros((0,))
+    h_sd_arr = np.concatenate(h_sds) if h_sds else np.zeros((0,))
+    sigma_scale_c13 = calibrate_sigma_scale(c_err_arr, c_sd_arr)
+    sigma_scale_h1 = calibrate_sigma_scale(h_err_arr, h_sd_arr)
+    val_mae_c13 = float(np.mean(np.abs(c_err_arr))) if c_err_arr.size else None
+    val_mae_h1 = float(np.mean(np.abs(h_err_arr))) if h_err_arr.size else None
+    base_mae_c13 = float(np.mean(np.concatenate(base_c_abs))) if base_c_abs else None
+    base_mae_h1 = float(np.mean(np.concatenate(base_h_abs))) if base_h_abs else None
+
+    blend_alpha_c13 = 1.0
+    blend_alpha_h1 = 1.0
+    blend_mae_c13 = val_mae_c13
+    blend_mae_h1 = val_mae_h1
+    if is_direct and c_y_all:
+        cy, cp3, cp2 = np.concatenate(c_y_all), np.concatenate(c_p3_all), np.concatenate(c_p2_all)
+        best_a, best_m = 0.0, float(np.mean(np.abs(cp2 - cy)))
+        for a in np.linspace(0.0, 1.0, 41):
+            m = float(np.mean(np.abs((1.0 - a) * cp2 + a * cp3 - cy)))
+            if m < best_m:
+                best_m, best_a = m, float(a)
+        blend_alpha_c13, blend_mae_c13 = best_a, best_m
+        base_mae_c13 = float(np.mean(np.abs(cp2 - cy)))
+    if is_direct and h_y_all:
+        hy, hp3, hp2 = np.concatenate(h_y_all), np.concatenate(h_p3_all), np.concatenate(h_p2_all)
+        best_a, best_m = 0.0, float(np.mean(np.abs(hp2 - hy)))
+        for a in np.linspace(0.0, 1.0, 41):
+            m = float(np.mean(np.abs((1.0 - a) * hp2 + a * hp3 - hy)))
+            if m < best_m:
+                best_m, best_a = m, float(a)
+        blend_alpha_h1, blend_mae_h1 = best_a, best_m
+        base_mae_h1 = float(np.mean(np.abs(hp2 - hy)))
+
+    metadata = {
+        "model_id": args.model_id,
+        "architecture": "SE3-SpatialGINE-v1",
+        "license": args.license,
+        "provenance": args.provenance,
+        "sigma_scale_c13": sigma_scale_c13,
+        "sigma_scale_h1": sigma_scale_h1,
+        "prediction_mode": target_mode,
+        "zero_3d_inputs": zero_3d,
+        "blend_alpha_c13": float(blend_alpha_c13),
+        "blend_alpha_h1": float(blend_alpha_h1),
+        "train_notes": f"slabs,mode={target_mode},zero_3d={zero_3d},k={args.k_members},L={args.n_layers},H={args.hidden_dim},seed={args.seed},train={len(train_recs)},val={len(val_recs)}",
+        "val_mae_c13_ppm": val_mae_c13,
+        "val_mae_h1_ppm": val_mae_h1,
+    }
+    blob = encode_fnmr3d01_bundle(members, metadata, weights_trained=True)
+    out_path = Path(args.out)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(blob)
+    report = {
+        "bundle_path": str(out_path),
+        "bundle_bytes": len(blob),
+        "prediction_mode": target_mode,
+        "zero_3d_inputs": zero_3d,
+        "k_members": args.k_members,
+        "n_layers": args.n_layers,
+        "hidden_dim": args.hidden_dim,
+        "val_base_2d_mae_c13_ppm": base_mae_c13,
+        "val_3d_standalone_mae_c13_ppm": val_mae_c13,
+        "val_blend_alpha_c13": blend_alpha_c13,
+        "val_blend_mae_c13_ppm": blend_mae_c13,
+        "val_base_2d_mae_h1_ppm": base_mae_h1,
+        "val_3d_standalone_mae_h1_ppm": val_mae_h1,
+        "val_blend_alpha_h1": blend_alpha_h1,
+        "val_blend_mae_h1_ppm": blend_mae_h1,
+        "sigma_scale_c13": sigma_scale_c13,
+        "sigma_scale_h1": sigma_scale_h1,
+        "history": history,
+    }
+    out_path.with_suffix(".train_report.json").write_text(json.dumps(report, indent=2), encoding="utf-8")
+    print(
+        f"[fnmr3d01-slab] DONE {out_path} ({len(blob)} bytes) mode={target_mode} | "
+        f"val 13C: 2D={base_mae_c13:.4f} 3D={val_mae_c13:.4f} blend(a={blend_alpha_c13:.2f})={blend_mae_c13:.4f} | "
+        f"val 1H: 2D={base_mae_h1:.4f} 3D={val_mae_h1:.4f} blend(a={blend_alpha_h1:.2f})={blend_mae_h1:.4f} | "
+        f"sigma_scale=({sigma_scale_c13:.3f}, {sigma_scale_h1:.3f})",
+        flush=True,
+    )
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description="Train/export FERRIC FNMR3D01 3D spatial NMR GNN")
     ap.add_argument("--self-test", action="store_true", help="Run format/SE(3)/parity self-test")
     ap.add_argument("--parity-dir", type=str, default=None, help="Output directory for parity fixture")
     ap.add_argument("--features-json", type=str, default=None, help="Training features JSON path")
+    ap.add_argument("--slab-dir", type=str, default=None, help="Binary slab dir from export_3d_gnn_features")
+    ap.add_argument("--target-mode", choices=["residual", "direct"], default="residual", help="Residual over 2D or standalone direct shifts")
+    ap.add_argument("--zero-3d-inputs", action="store_true", help="Ablation: zero 3D node/H geometry features and drop non-bonded spatial edges")
+    ap.add_argument("--checkpoint-out", type=str, default=None, help="Save fp32 PyTorch ensemble checkpoint (.pt)")
+    ap.add_argument("--split-keys-dir", type=str, default=None, help="Write p37_3d_train/val_ik14.txt here")
+    ap.add_argument("--assert-disjoint-ik14", type=str, default=None, help="Fail closed if any IK14 overlaps this file")
     ap.add_argument("--out", type=str, default=None, help="Output FNMR3D01 binary bundle path")
     ap.add_argument("--model-id", type=str, default="ferric-3dgnn-v1")
     ap.add_argument("--license", type=str, default="MIT")
@@ -879,8 +1476,13 @@ def main() -> None:
     if args.self_test:
         run_self_test(args.parity_dir)
         return
+    if args.slab_dir:
+        if not args.out:
+            ap.error("--out is required with --slab-dir")
+        train_ensemble_slabs(args)
+        return
     if not args.features_json or not args.out:
-        ap.error("--features-json and --out are required unless --self-test is given")
+        ap.error("--features-json or --slab-dir and --out are required unless --self-test is given")
     train_ensemble(args)
 
 
