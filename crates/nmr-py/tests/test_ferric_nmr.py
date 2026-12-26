@@ -453,6 +453,73 @@ def test_validation_and_pathlike_support(tmp_path: Path):
     assert len(res_alias["assignments"]) == 1
     assert abs(res_alias["assignments"][0]["h"] - 8.25) < 1e-6
 
+    # R2 H1: highest peak count wins regardless of input order, with UserWarning + result["warnings"]
+    for label_small, label_big, expected_used in [
+        ("15N-TROSY", "TROSY", "TROSY"),
+        ("N15-HSQC", "15N-HSQC", "15NHSQC"),
+        ("HSQC", "15N-HSQC", "15NHSQC"),
+    ]:
+        small = [
+            {"exp": label_small, "h": 7.4 + 0.05 * i, "n": 114.0 + i, "height": 100.0}
+            for i in range(3)
+        ]
+        big = [
+            {"exp": label_big, "h": 7.8 + 0.02 * i, "n": 118.0 + 0.25 * i, "height": 100.0}
+            for i in range(20)
+        ]
+        seq20 = "MQIFVKTLTGKTITLEVEPS"
+        for ordered in (small + big, big + small):
+            with pytest.warns(UserWarning, match="dropped duplicate/secondary root"):
+                res_w = ferric_nmr.assign_backbone(seq20, ordered, solver="evo-graph", seeds=1)
+            assert res_w["root_experiment_used"] == expected_used
+            assert len(res_w["assignments"]) == 20
+            assert len(res_w["warnings"]) >= 1
+            assert any("20 peaks" in w and "3 peaks" in w for w in res_w["warnings"])
+
+    # R3 H1: 3D-support-first root selection in Python assign_backbone
+    # (a) 20 HSQC + 21 offset TROSY (+0.08 H / -0.8 N), 3D in HSQC frame -> HSQC wins
+    seq21 = "MQIFVKTLTGKTITLEVEPSA"
+    p_hsqc_frame = []
+    for i in range(21):
+        h = 6.5 + i * 0.08
+        n = 108.0 + (i % 10) * 1.8
+        if i < 20:
+            p_hsqc_frame.append({"exp": "HSQC", "h": h, "n": n, "height": 100.0})
+            p_hsqc_frame.append({"exp": "HNCA", "h": h, "n": n, "c": 54.0 + (i % 5), "height": 80.0})
+        p_hsqc_frame.append({"exp": "TROSY", "h": h + 0.08, "n": n - 0.8, "height": 100.0})
+    with pytest.warns(UserWarning, match="3D-supported"):
+        res_hf = ferric_nmr.assign_backbone(seq21, p_hsqc_frame, solver="evo-graph", seeds=1)
+    assert res_hf["root_experiment_used"] == "HSQC"
+    assert len(res_hf["assignments"]) == 20
+
+    # (b) 21 HSQC + 21 offset TROSY, 3D in TROSY frame -> TROSY wins
+    p_trosy_frame = []
+    for i in range(21):
+        h = 6.5 + i * 0.08
+        n = 108.0 + (i % 10) * 1.8
+        p_trosy_frame.append({"exp": "HSQC", "h": h, "n": n, "height": 100.0})
+        p_trosy_frame.append({"exp": "TROSY", "h": h + 0.08, "n": n - 0.8, "height": 100.0})
+        p_trosy_frame.append({"exp": "HNCA", "h": h + 0.08, "n": n - 0.8, "c": 54.0 + (i % 5), "height": 80.0})
+    with pytest.warns(UserWarning, match="3D-supported"):
+        res_tf = ferric_nmr.assign_backbone(seq21, p_trosy_frame, solver="evo-graph", seeds=1)
+    assert res_tf["root_experiment_used"] == "TROSY"
+    assert len(res_tf["assignments"]) == 21
+
+    # (c) Clean HSQC (20) vs noisy 15N-HSQC (25) with same 20 supported roots -> clean HSQC wins
+    p_clean = []
+    for i in range(20):
+        h = 6.5 + i * 0.08
+        n = 108.0 + (i % 10) * 1.8
+        p_clean.append({"exp": "HSQC", "h": h, "n": n, "height": 100.0})
+        p_clean.append({"exp": "15N-HSQC", "h": h, "n": n, "height": 100.0})
+        p_clean.append({"exp": "HNCA", "h": h, "n": n, "c": 54.0 + (i % 5), "height": 80.0})
+    for i in range(5):
+        p_clean.append({"exp": "15N-HSQC", "h": 9.8 + i * 0.05, "n": 132.0, "height": 100.0})
+    with pytest.warns(UserWarning, match="3D-supported"):
+        res_cl = ferric_nmr.assign_backbone(seq21, p_clean, solver="evo-graph", seeds=1)
+    assert res_cl["root_experiment_used"] == "HSQC"
+    assert len(res_cl["assignments"]) == 20
+
     # M3: both standard and evo-graph reject HNCA-only inputs missing HSQC roots
     for slv in ("evo-graph", "standard"):
         with pytest.raises(ValueError):
@@ -1035,6 +1102,67 @@ def test_r7_varian_vendor_si_caps_infer_and_cas(tmp_path: Path):
     bad_axes[1]["vendor"] = "Bruker"
     with pytest.raises(ValueError):
         ferric_nmr.process_fid_2d(vraw["data"], axes=bad_axes)
+
+    # M2 (v0.24.1): contradicting vendor= kwarg vs axes[idx]['vendor'] raises ValueError
+    with pytest.raises(ValueError, match="contradicts"):
+        ferric_nmr.process_fid_2d(vraw["data"], axes=vraw["axes"], vendor="Bruker")
+    arr1_m = np.ones(64, dtype=np.complex128)
+    with pytest.raises(ValueError, match="contradicts"):
+        ferric_nmr.process_fid_1d(
+            arr1_m,
+            axes=[
+                {
+                    "vendor": "Varian",
+                    "sw_hz": 5000.0,
+                    "obs_mhz": 500.0,
+                    "carrier_ppm": 5.0,
+                }
+            ],
+            vendor="Bruker",
+        )
+
+    # M1 (v0.24.1): omitted vendor with stored_proc phases (p0_deg/p1_deg) raises ValueError
+    axes_no_vendor_p0 = [
+        {k: v for k, v in vraw["axes"][0].items() if k != "vendor"},
+        {k: v for k, v in vraw["axes"][1].items() if k != "vendor"},
+    ]
+    axes_no_vendor_p0[0]["stored_proc"] = {
+        **axes_no_vendor_p0[0]["stored_proc"],
+        "p0_deg": 15.0,
+    }
+    with pytest.raises(ValueError, match="vendor-dependent"):
+        ferric_nmr.process_fid_2d(vraw["data"], axes=axes_no_vendor_p0)
+    # Explicit vendor= or axes[*]['vendor'] succeeds
+    ok_v = ferric_nmr.process_fid_2d(vraw["data"], axes=axes_no_vendor_p0, vendor="Varian")
+    assert ok_v["metadata"]["vendor"] == "Varian"
+    ok_b = ferric_nmr.process_fid_2d(vraw["data"], axes=axes_no_vendor_p0, vendor="Bruker")
+    assert ok_b["metadata"]["vendor"] == "Bruker"
+    # L4 (v0.24.1): exact 0.0/0.0 stored phases do NOT depend on vendor and succeed without vendor
+    ok_zero = ferric_nmr.process_fid_1d(
+        arr1_m,
+        axes=[
+            {
+                "sw_hz": 5000.0,
+                "obs_mhz": 500.0,
+                "carrier_ppm": 5.0,
+                "stored_proc": {"p0_deg": 0.0, "p1_deg": 0.0, "reverse": False},
+            }
+        ],
+    )
+    assert ok_zero["intensity"].shape[0] >= 64
+    # 1D omitted vendor with non-zero p1_deg still fails closed
+    with pytest.raises(ValueError, match="vendor-dependent"):
+        ferric_nmr.process_fid_1d(
+            arr1_m,
+            axes=[
+                {
+                    "sw_hz": 5000.0,
+                    "obs_mhz": 500.0,
+                    "carrier_ppm": 5.0,
+                    "stored_proc": {"p1_deg": 5.0, "reverse": False},
+                }
+            ],
+        )
 
     # M2: process_fid_1d rejects sw_hz/obs_mhz/carrier_ppm together with axes
     arr1 = np.ones(64, dtype=np.complex128)

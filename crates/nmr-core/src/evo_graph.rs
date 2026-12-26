@@ -227,6 +227,8 @@ pub struct EvoGraphReport {
     pub pass1_best_score: f64,
     pub final_best_score: f64,
     pub qc_report: DatasetQcReport,
+    /// Human-readable warnings (e.g., dropped duplicate/secondary root peak lists or missing roots).
+    pub warnings: Vec<String>,
 }
 
 impl EvoGraphReport {
@@ -1161,6 +1163,15 @@ pub fn build_stoichiometric_spin_systems(
     tol: &Tolerances,
     max_cands: usize,
 ) -> Vec<SpinSystem> {
+    let normalized_opt = if peaks
+        .iter()
+        .any(|p| p.exp != "HSQC" && crate::spinsystems::root_hsqc_priority(&p.exp).is_some())
+    {
+        Some(crate::spinsystems::select_canonical_root_peaks(peaks, tol).peaks)
+    } else {
+        None
+    };
+    let peaks = normalized_opt.as_deref().unwrap_or(peaks);
     let roots: Vec<&Peak> = peaks.iter().filter(|p| p.exp == "HSQC").collect();
     if roots.is_empty() {
         return Vec::new();
@@ -4687,8 +4698,19 @@ pub fn assign_evo_graph_from_peaks_with_minor_damping(
     cfg: &EvoGraphConfig<'_>,
     enable_minor_damping: bool,
 ) -> (Vec<SpinSystem>, AssignResult, EvoGraphReport) {
-    let mut report = EvoGraphReport::default();
-    let filtered = filter_peaks_with_report(peaks, sequence, cfg, &mut report);
+    let root_sel = crate::spinsystems::select_canonical_root_peaks(peaks, &cfg.tolerances);
+    let mut report = EvoGraphReport {
+        warnings: root_sel.warnings,
+        ..Default::default()
+    };
+    if root_sel.kept_count == 0 && !peaks.is_empty() {
+        report.warnings.push(format!(
+            "No HSQC/TROSY root peaks found among {} input peak(s); returning 0 spin systems",
+            peaks.len()
+        ));
+    }
+    let normalized_peaks = &root_sel.peaks;
+    let filtered = filter_peaks_with_report(normalized_peaks, sequence, cfg, &mut report);
     let systems = build_stoichiometric_spin_systems(&filtered, &cfg.tolerances, cfg.max_cands);
     let norm_seq = normalize_sequence(sequence);
     let raw_locks = merged_config_locks(cfg);
@@ -4714,7 +4736,7 @@ pub fn assign_evo_graph_from_peaks_with_minor_damping(
         priors,
         cfg,
         &remapped_locks,
-        Some(peaks),
+        Some(normalized_peaks),
         enable_minor_damping,
         &mut report,
     );
@@ -4727,7 +4749,7 @@ pub fn assign_evo_graph_from_peaks_with_minor_damping(
         cfg.auto_reference,
     );
     let mut qc = evaluate_dataset_qc(
-        Some(peaks),
+        Some(normalized_peaks),
         &systems,
         sequence,
         priors,

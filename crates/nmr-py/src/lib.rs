@@ -393,32 +393,25 @@ fn normalize_and_validate_experiment(raw: &str) -> PyResult<String> {
 }
 
 pub(crate) fn select_single_hsqc_root_list(
-    mut all_peaks: Vec<Peak>,
-) -> PyResult<(Vec<Peak>, String)> {
-    let mut best: Option<(u8, String)> = None;
-    for p in &all_peaks {
-        if let Some(prio) = root_label_priority(&p.exp) {
-            if best.as_ref().is_none_or(|(bp, _)| prio < *bp) {
-                best = Some((prio, p.exp.clone()));
-            }
-        }
-    }
-    let Some((_, winner)) = best else {
+    all_peaks: Vec<Peak>,
+) -> PyResult<(Vec<Peak>, String, Vec<String>)> {
+    let sel = spinsystems::select_canonical_root_peaks(&all_peaks, &Tolerances::default());
+    let Some(winner) = sel.winner_label else {
         return Err(PyValueError::new_err("an HSQC peak list is required"));
     };
-    all_peaks.retain_mut(|p| {
-        if root_label_priority(&p.exp).is_some() {
-            if p.exp == winner {
-                p.exp = "HSQC".to_string();
-                true
-            } else {
-                false
-            }
-        } else {
-            true
-        }
-    });
-    Ok((all_peaks, winner))
+    Ok((sel.peaks, winner, sel.warnings))
+}
+
+pub(crate) fn emit_python_warnings(py: Python<'_>, warnings: &[String]) -> PyResult<()> {
+    if warnings.is_empty() {
+        return Ok(());
+    }
+    let warnings_mod = py.import_bound("warnings")?;
+    let user_warn = py.get_type_bound::<pyo3::exceptions::PyUserWarning>();
+    for msg in warnings {
+        warnings_mod.call_method1("warn", (msg.as_str(), &user_warn))?;
+    }
+    Ok(())
 }
 
 fn validate_star_token(token: &str, label: &str) -> PyResult<()> {
@@ -895,11 +888,16 @@ fn pick_peaks_2d(
 
 /// Run automated protein backbone resonance assignment from a sequence and picked peaks.
 ///
-/// When multiple HSQC root labels are supplied (e.g. ``HSQC`` alongside ``15N-HSQC`` or
-/// ``TROSY``), only a single winning root list is retained using priority
-/// ``HSQC > 15N-HSQC/N15-HSQC > TROSY/15N-TROSY/N15-TROSY/HSQC-TROSY`` (first-seen
-/// tie-break within a priority tier). The chosen root label is reported under
-/// ``"root_experiment_used"``.
+/// When multiple HSQC/TROSY root labels appear, selects a single canonical root list
+/// using 3D-support-first matching: when non-root (3D) peaks exist, prefers the list with
+/// the most 3D-supported roots within tolerance, breaking ties by priority tier
+/// (``HSQC > 15N-HSQC/N15-HSQC > TROSY/15N-TROSY/N15-TROSY/HSQC-TROSY``), then fewer total
+/// (unsupported) peaks, then exact ``HSQC``, then alphabetical order. When no 3D peaks exist
+/// (or zero roots match), ignores tiny fragments (``< 25%`` of largest list) and breaks ties
+/// by priority tier, then highest count, then exact ``HSQC``, then alphabetical order. Emits
+/// a ``UserWarning`` when any duplicate/secondary root list is dropped (or when 0 kept roots
+/// match any 3D peak), and reports the messages in ``result["warnings"]``. The chosen root
+/// label is reported under ``"root_experiment_used"``.
 ///
 /// Args:
 ///     sequence: Protein sequence (FASTA, 1-letter, 3-letter, or numbered ``.seq`` text).
@@ -1024,7 +1022,8 @@ fn assign_backbone(
     for item in &peaks {
         parsed_peaks.push(pydict_to_peak(item.bind(py))?);
     }
-    let (parsed_peaks, root_used) = select_single_hsqc_root_list(parsed_peaks)?;
+    let (parsed_peaks, root_used, mut root_warnings) =
+        select_single_hsqc_root_list(parsed_peaks)?;
     let n_seeds = seeds;
     if !matches!(
         norm_solver.as_str(),
@@ -1038,38 +1037,47 @@ fn assign_backbone(
     let solver_key = norm_solver.clone();
     let seq_for_solve = seq_three.clone();
     let ids_for_solve = seq_ids.clone();
-    let (best_systems, best_res, seed_scores) = run_released(py, move || {
+    let (best_systems, best_res, seed_scores, solver_warnings) = run_released(py, move || {
         let priors = Priors::bmrb();
         match solver_key.as_str() {
             "evo-graph" | "evo_graph" | "evograph" => {
-                let mut best: Option<(Vec<spinsystems::SpinSystem>, solver::AssignResult)> = None;
+                let mut best: Option<(
+                    Vec<spinsystems::SpinSystem>,
+                    solver::AssignResult,
+                    Vec<String>,
+                )> = None;
                 let mut scores = Vec::with_capacity(n_seeds);
                 for s in 0..n_seeds {
                     let mut cfg = EvoGraphConfig::default();
                     cfg.score_cfg.seq_ids = Some(ids_for_solve.clone());
                     cfg.seed = s as u64;
-                    let (systems, res, _report) = evo_graph::assign_evo_graph_from_peaks(
+                    let (systems, res, report) = evo_graph::assign_evo_graph_from_peaks(
                         &parsed_peaks,
                         &seq_for_solve,
                         &priors,
                         &cfg,
                     );
                     scores.push(res.score);
-                    if best.as_ref().is_none_or(|(_, prev)| res.score > prev.score) {
-                        best = Some((systems, res));
+                    if best
+                        .as_ref()
+                        .is_none_or(|(_, prev, _)| res.score > prev.score)
+                    {
+                        best = Some((systems, res, report.warnings));
                     }
                 }
-                let (sys, res) = best.expect("n_seeds >= 1");
-                Ok((sys, res, scores))
+                let (sys, res, warns) = best.expect("n_seeds >= 1");
+                Ok((sys, res, scores, warns))
             }
             "standard" | "sa" => {
-                let systems = spinsystems::build_spin_systems(
+                let rep = spinsystems::build_spin_systems_with_options(
                     &parsed_peaks,
                     &Tolerances::default(),
                     3,
                     false,
+                    spinsystems::SpinSystemBuildOptions::default(),
                 )
                 .map_err(PyValueError::new_err)?;
+                let systems = rep.systems;
                 let score_cfg = ScoreConfig {
                     seq_ids: Some(ids_for_solve),
                     ..ScoreConfig::default()
@@ -1089,11 +1097,17 @@ fn assign_backbone(
                     }
                 }
                 let res = best.expect("n_seeds >= 1");
-                Ok((systems, res, scores))
+                Ok((systems, res, scores, rep.warnings))
             }
             _ => unreachable!("solver_key validated above"),
         }
     })?;
+    for w in solver_warnings {
+        if !root_warnings.contains(&w) {
+            root_warnings.push(w);
+        }
+    }
+    emit_python_warnings(py, &root_warnings)?;
 
     let assignments = PyList::empty_bound(py);
     let mut unassigned_count = 0usize;
@@ -1134,6 +1148,7 @@ fn assign_backbone(
     out.set_item("confidence", &best_res.confidence)?;
     out.set_item("unassigned_count", unassigned_count)?;
     out.set_item("assignments", assignments)?;
+    out.set_item("warnings", root_warnings)?;
     Ok(out.into_any().unbind())
 }
 

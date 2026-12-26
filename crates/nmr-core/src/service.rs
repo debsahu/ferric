@@ -32,7 +32,7 @@ use crate::report::{
 };
 use crate::simulate::{simulate, SimConfig};
 use crate::solver::{assign, AnnealConfig, ScoreConfig};
-use crate::spinsystems::{build_spin_systems, Tolerances};
+use crate::spinsystems::Tolerances;
 use crate::torsion_db::sha256_hex;
 use crate::workflow_dag::{
     compile_dag_manifest, dag_from_json, execute_dag_manifest_dry_run, execute_dag_manifest_real,
@@ -1641,7 +1641,17 @@ fn execute_job(
         };
 
     // 3. Spin-system assembly & multi-replica simulated annealing
-    let systems = build_spin_systems(&peaks, &Tolerances::default(), 3, false)?;
+    let build_rep = crate::spinsystems::build_spin_systems_with_options(
+        &peaks,
+        &Tolerances::default(),
+        3,
+        false,
+        crate::spinsystems::SpinSystemBuildOptions::default(),
+    )?;
+    for w in &build_rep.warnings {
+        eprintln!("Warning: [service] {w}");
+    }
+    let systems = build_rep.systems;
     let priors = Priors::default();
     let anneal_cfg = AnnealConfig {
         runs: req.n_runs.unwrap_or(16).clamp(1, 256),
@@ -2616,6 +2626,7 @@ mod dag_service_tests {
                 output_digest: format!("out_{tag}"),
                 summary: format!("sum_{tag}"),
                 payload_json: Some("x".repeat(payload_len)),
+                warnings: Vec::new(),
             });
             c
         };

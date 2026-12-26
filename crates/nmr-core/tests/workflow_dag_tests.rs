@@ -513,6 +513,7 @@ fn test_p1_3_manifest_integrity_rejects_reversed_nodes_forged_hashes_and_reloads
         output_digest: "stale".to_string(),
         summary: "stale cached output".to_string(),
         payload_json: None,
+        warnings: Vec::new(),
     });
     assert!(
         matches!(
@@ -1555,6 +1556,7 @@ fn test_t22_11_r2_b1_symlink_data_s1_limits_s2_oldest_first_and_m1_linear_prune(
         output_digest: format!("out_{key}"),
         summary: format!("sum_{key}"),
         payload_json: Some("x".repeat(payload_len)),
+        warnings: Vec::new(),
     };
     cache.insert(make_art("key_z", 100)); // oldest (seq 0)
     cache.insert(make_art("key_a", 100)); // seq 1
@@ -1784,5 +1786,243 @@ fn test_t22_11_r2_b1_symlink_data_s1_limits_s2_oldest_first_and_m1_linear_prune(
         );
     }
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_dag_cache_bypass_warnings_and_unreadable_dir() {
+    let base =
+        std::env::temp_dir().join(format!("ferric_dag_bypass_warnings_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ds_dir = base.join("ds");
+    std::fs::create_dir_all(&ds_dir).expect("mkdir ds");
+
+    let mut dag = preset_backbone_assignment_dag();
+    dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("ds"));
+    let manifest = compile_dag_manifest(&dag).expect("compile dag");
+    let opts = DagRunOptions {
+        data_root: Some(base.clone()),
+        use_demo_fixture: true,
+        allow_simulation_demo: true,
+        max_runs: Some(1),
+        max_steps_per_system: Some(100),
+        ..DagRunOptions::default()
+    };
+
+    // 1. Depth > MAX_FINGERPRINT_DEPTH sets cacheable=false and emits a warning in trace.warnings.
+    let mut deep = ds_dir.clone();
+    for i in 0..6 {
+        deep = deep.join(format!("d{i}"));
+    }
+    std::fs::create_dir_all(&deep).expect("mkdir deep");
+    std::fs::write(deep.join("leaf.txt"), "hello").expect("write leaf");
+
+    let mut cache = DagArtifactCache::new();
+    let r_deep = execute_dag_manifest_real(&manifest, &mut cache, &opts).expect("run deep");
+    assert!(
+        cache.is_empty(),
+        "cache must stay empty when max depth is exceeded"
+    );
+    assert!(
+        r_deep
+            .trace
+            .warnings
+            .iter()
+            .any(|w| w.contains("max_depth_exceeded")),
+        "expected max_depth_exceeded warning, got: {:?}",
+        r_deep.trace.warnings
+    );
+
+    // 2. Unreadable directory marks fingerprinting uncacheable and bypasses cache (skip if root).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::remove_dir_all(&ds_dir);
+        let locked = ds_dir.join("locked_sub");
+        std::fs::create_dir_all(&locked).expect("mkdir locked_sub");
+        std::fs::write(locked.join("secret.txt"), "data").expect("write secret");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000))
+            .expect("chmod 000");
+        let is_still_readable = std::fs::read_dir(&locked).is_ok();
+        if !is_still_readable {
+            let mut ucache = DagArtifactCache::new();
+            let r_unreadable =
+                execute_dag_manifest_real(&manifest, &mut ucache, &opts).expect("run unreadable");
+            assert!(
+                ucache.is_empty(),
+                "cache must stay empty when directory is unreadable"
+            );
+            assert!(
+                r_unreadable
+                    .trace
+                    .warnings
+                    .iter()
+                    .any(|w| w.contains("dir_unreadable") || w.contains("unreadable_dir_entry")),
+                "expected unreadable dir warning, got: {:?}",
+                r_unreadable.trace.warnings
+            );
+        }
+        let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755));
+    }
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn test_r3_dag_cache_replays_warnings_bumps_semantics_and_replaces_root_aliases() {
+    use nmr_core::spectrum::{write_nmrpipe_2d, AxisPpm, Spectrum2D};
+    use nmr_core::workflow_dag::compute_real_input_fingerprint_checked;
+
+    // M2: Cache semantics tag invalidates legacy v2 input fingerprints.
+    let dag = preset_backbone_assignment_dag();
+    let manifest = compile_dag_manifest(&dag).expect("compile");
+    let opts_demo = DagRunOptions {
+        use_demo_fixture: true,
+        allow_simulation_demo: true,
+        max_runs: Some(1),
+        max_steps_per_system: Some(100),
+        ..DagRunOptions::default()
+    };
+    let (fp_now, cacheable_now) = compute_real_input_fingerprint_checked(&manifest, &opts_demo);
+    assert!(cacheable_now);
+    assert!(!fp_now.is_empty());
+
+    // Simulate a legacy v0.24.0 cache entry with old input_fingerprint tag: must MISS and recompute.
+    let mut legacy_cache = DagArtifactCache::new();
+    legacy_cache.insert(CachedArtifact {
+        cache_key: "legacy_v0240".to_string(),
+        node_sha256: manifest.nodes[0].node_sha256.clone(),
+        kind: manifest.nodes[0].kind,
+        input_fingerprint: "legacy-fp-v2".to_string(),
+        dry_run: false,
+        output_digest: "old_digest".to_string(),
+        summary: "stale 0 systems".to_string(),
+        payload_json: None,
+        warnings: Vec::new(),
+    });
+    let r_legacy =
+        execute_dag_manifest_real(&manifest, &mut legacy_cache, &opts_demo).expect("run fresh");
+    assert_eq!(r_legacy.trace.executed_count, manifest.nodes.len());
+    assert_eq!(r_legacy.trace.cache_hit_count, 0);
+
+    // M1: Warnings are persisted in CachedArtifact and replayed on cache hits (run 2).
+    let nef_dup = "data_r3_warn\n\
+save_nef_molecular_system\n\
+   _nef_molecular_system.sf_category nef_molecular_system\n\
+   _nef_molecular_system.sf_framecode nef_molecular_system\n\
+   loop_\n\
+      _nef_sequence.index\n\
+      _nef_sequence.chain_code\n\
+      _nef_sequence.sequence_code\n\
+      _nef_sequence.residue_name\n\
+      _nef_sequence.linking\n\
+      1 A 1 ALA start\n\
+      2 A 2 GLY middle\n\
+      3 A 3 SER end\n\
+   stop_\nsave_\n\
+save_nef_nmr_spectrum_15N-TROSY\n\
+   _nef_nmr_spectrum.sf_category nef_nmr_spectrum\n\
+   _nef_nmr_spectrum.sf_framecode nef_nmr_spectrum_15N-TROSY\n\
+   _nef_nmr_spectrum.experiment_type 15N-TROSY\n\
+   loop_\n\
+      _nef_peak.index\n\
+      _nef_peak.peak_id\n\
+      _nef_peak.position_1\n\
+      _nef_peak.position_2\n\
+      _nef_peak.height\n\
+      1 1 7.4 115.0 100.0\n\
+   stop_\nsave_\n\
+save_nef_nmr_spectrum_TROSY\n\
+   _nef_nmr_spectrum.sf_category nef_nmr_spectrum\n\
+   _nef_nmr_spectrum.sf_framecode nef_nmr_spectrum_TROSY\n\
+   _nef_nmr_spectrum.experiment_type TROSY\n\
+   loop_\n\
+      _nef_peak.index\n\
+      _nef_peak.peak_id\n\
+      _nef_peak.position_1\n\
+      _nef_peak.position_2\n\
+      _nef_peak.height\n\
+      1 1 8.1 120.0 100.0\n\
+      2 2 8.2 121.0 100.0\n\
+      3 3 8.3 122.0 100.0\n\
+      4 4 8.4 123.0 100.0\n\
+      5 5 8.5 124.0 100.0\n\
+   stop_\nsave_\n";
+    let opts_nef = DagRunOptions {
+        nef_text: Some(nef_dup.to_string()),
+        max_runs: Some(1),
+        max_steps_per_system: Some(100),
+        ..DagRunOptions::default()
+    };
+    let mut cache = DagArtifactCache::new();
+    let r1 = execute_dag_manifest_real(&manifest, &mut cache, &opts_nef).expect("run 1");
+    assert_eq!(r1.trace.executed_count, 5);
+    assert_eq!(r1.trace.cache_hit_count, 0);
+    assert!(
+        r1.trace.warnings.iter().any(|w| w.contains("TROSY")),
+        "run 1 must warn about dropped root alias: {:?}",
+        r1.trace.warnings
+    );
+    let r2 = execute_dag_manifest_real(&manifest, &mut cache, &opts_nef).expect("run 2");
+    assert_eq!(r2.trace.executed_count, 0);
+    assert_eq!(r2.trace.cache_hit_count, 5);
+    assert_eq!(
+        r2.trace.warnings, r1.trace.warnings,
+        "M1: cache hit run 2 must replay identical warnings"
+    );
+
+    // M3: PeakPick replaces ALL prior root aliases (including TROSY), so freshly picked 2D peaks win.
+    let base = std::env::temp_dir().join(format!("ferric_r3_m3_pick_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    let ds = base.join("ds");
+    std::fs::create_dir_all(&ds).expect("mkdir ds");
+    let nx = 64usize;
+    let ny = 64usize;
+    let ax_x = AxisPpm::from_bounds("1H", nx, 10.0, 6.0, 600.0);
+    let ax_y = AxisPpm::from_bounds("15N", ny, 130.0, 105.0, 60.8);
+    let mut data = vec![0.0f32; nx * ny];
+    // Render 2 sharp synthetic Gaussian peaks.
+    for &(ph, pn) in &[(8.10_f64, 120.0_f64), (8.40_f64, 118.0_f64)] {
+        let cx = ax_x.ppm_to_index(ph);
+        let cy = ax_y.ppm_to_index(pn);
+        for iy in 0..ny {
+            for ix in 0..nx {
+                let d2 = ((ix as f64 - cx) / 1.4).powi(2) + ((iy as f64 - cy) / 1.4).powi(2);
+                data[iy * nx + ix] += (1000.0 * (-0.5 * d2).exp()) as f32;
+            }
+        }
+    }
+    let spec2 = Spectrum2D {
+        name: "hsqc2".to_string(),
+        axis_x: ax_x,
+        axis_y: ax_y,
+        data,
+    };
+    write_nmrpipe_2d(ds.join("hsqc.ft2"), &spec2).expect("write ft2");
+    let mut m3_dag = preset_backbone_assignment_dag();
+    m3_dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("ds"));
+    let m3_manifest = compile_dag_manifest(&m3_dag).expect("compile m3");
+    let m3_opts = DagRunOptions {
+        data_root: Some(base.clone()),
+        nef_text: Some(nef_dup.to_string()),
+        max_runs: Some(1),
+        max_steps_per_system: Some(100),
+        ..DagRunOptions::default()
+    };
+    let mut m3_cache = DagArtifactCache::new();
+    let r_m3 = execute_dag_manifest_real(&m3_manifest, &mut m3_cache, &m3_opts).expect("run m3");
+    let n_sys = r_m3
+        .metrics_json
+        .as_ref()
+        .and_then(|m| m["n_spin_systems"].as_u64())
+        .expect("n_spin_systems");
+    assert_eq!(
+        n_sys, 2,
+        "M3: freshly picked 2D peaks (2) must replace prior TROSY NEF roots (5)"
+    );
     let _ = std::fs::remove_dir_all(&base);
 }

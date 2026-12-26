@@ -82,6 +82,23 @@ causal group delay is removed before FFT — otherwise a raw Bruker FID shows se
 first-order phase roll. For **non-uniformly sampled (NUS)** 2D/3D arrays, pass
 `nus_schedule=raw["nus_schedule"]`.
 
+For **Varian/Agilent hand-built `axes`**, set `vendor="Varian"` on the call or
+`"vendor": "Varian"` inside each axis dict. Non-zero stored phases (`stored_proc` with
+`p0_deg != 0.0` or `p1_deg != 0.0`) are vendor-dependent, so omitting both `vendor=` and
+`axes[*]["vendor"]` when non-zero stored phases are present raises `ValueError`, and
+contradicting `vendor=` vs `axes[*]["vendor"]` also raises `ValueError`:
+
+```python
+spec2d = ferric_nmr.process_fid_2d(
+    hypercomplex_2d,
+    vendor="Varian",
+    axes=[
+        {"label": "1H", "vendor": "Varian", "sw_hz": 8000.0, "obs_mhz": 600.0, "carrier_ppm": 4.7},
+        {"label": "15N", "vendor": "Varian", "sw_hz": 2000.0, "obs_mhz": 60.8, "carrier_ppm": 118.0, "quadrature": "states"},
+    ],
+)
+```
+
 ```python
 import nmrglue as ng
 import numpy as np
@@ -101,11 +118,18 @@ peaks = ferric_nmr.pick_peaks_2d(
 
 ## HSQC Root Selection Rule
 
-When multiple HSQC root labels appear in a single `assign_backbone` call (for example
+When multiple HSQC/TROSY root labels appear in a single `assign_backbone` call (for example
 `HSQC` alongside `15N-HSQC` or `TROSY`), `ferric_nmr` keeps **only one** winning root list
-using the priority order:
+using the shared core **3D-support-first** rule:
 
-`HSQC` > `15N-HSQC` / `N15-HSQC` > `TROSY` / `15N-TROSY` / `N15-TROSY` / `HSQC-TROSY`
+- When non-root (3D) peaks are present, selects the list with the **most 3D-supported roots**
+  within tolerance, breaking ties by priority order
+  (`HSQC` > `15N-HSQC` / `N15-HSQC` > `TROSY` / `15N-TROSY` / `N15-TROSY` / `HSQC-TROSY`),
+  then fewer total (unsupported) peaks, then exact `HSQC`, then alphabetical order.
+- When no 3D peaks are present (or zero roots match), ignores tiny fragments (`< 25%` of the
+  largest list) and breaks ties by priority order, then highest count, then exact `HSQC`,
+  then alphabetical order.
 
-(first-seen tie-break within a tier). The winning label is returned under
+Any dropped duplicate/secondary root list (or 0-support mismatch) emits a `UserWarning` and is
+included in `result["warnings"]`. The winning label is returned under
 `result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).

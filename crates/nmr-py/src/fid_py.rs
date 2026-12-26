@@ -98,7 +98,7 @@ fn parse_vendor(raw: &str) -> PyResult<FidVendor> {
 fn resolve_array_vendor(
     axes: &[&Bound<'_, PyDict>],
     explicit_vendor: Option<&str>,
-) -> PyResult<FidVendor> {
+) -> PyResult<(FidVendor, bool)> {
     let mut from_axes: Option<(usize, FidVendor)> = None;
     for (idx, ax) in axes.iter().enumerate() {
         if let Some(v_obj) = ax.get_item("vendor")? {
@@ -122,10 +122,41 @@ fn resolve_array_vendor(
         }
     }
     if let Some(ev) = explicit_vendor {
-        parse_vendor(ev)
+        let parsed = parse_vendor(ev)?;
+        if let Some((ax_idx, ax_v)) = from_axes {
+            if ax_v != parsed {
+                return Err(PyValueError::new_err(format!(
+                    "conflicting vendor: vendor='{}' contradicts axes[{ax_idx}]['vendor']='{}'",
+                    vendor_str(parsed),
+                    vendor_str(ax_v)
+                )));
+            }
+        }
+        Ok((parsed, true))
+    } else if let Some((_, v)) = from_axes {
+        Ok((v, true))
     } else {
-        Ok(from_axes.map_or(FidVendor::Bruker, |(_, v)| v))
+        Ok((FidVendor::Bruker, false))
     }
+}
+
+fn validate_vendor_for_stored_phases(
+    axes: &[&FidAxisMeta],
+    vendor_explicit: bool,
+) -> PyResult<()> {
+    if vendor_explicit {
+        return Ok(());
+    }
+    for (idx, ax) in axes.iter().enumerate() {
+        let p0_nz = ax.stored_proc.p0_deg.is_some_and(|v| v != 0.0);
+        let p1_nz = ax.stored_proc.p1_deg.is_some_and(|v| v != 0.0);
+        if p0_nz || p1_nz {
+            return Err(PyValueError::new_err(format!(
+                "axes[{idx}]['stored_proc'] specifies non-zero stored phases (p0_deg/p1_deg), which are vendor-dependent; pass vendor='Bruker' or vendor='Varian' (or set axes[{idx}]['vendor'])"
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn infer_nucleus_from_meta(axis: &FidAxisMeta) -> String {
@@ -1073,9 +1104,10 @@ pub fn process_fid_1d(
                 .get_item(0)?
                 .downcast_into::<PyDict>()
                 .map_err(|_| PyTypeError::new_err("axes[0] must be a dict"))?;
-            let v = resolve_array_vendor(&[&ax0], vendor)?;
+            let (v, vendor_explicit) = resolve_array_vendor(&[&ax0], vendor)?;
             let mut m =
                 axis_meta_from_dict(py, &ax0, 0, data.len(), "1H", QuadMode::Dqd, MAX_SI_1D)?;
+            validate_vendor_for_stored_phases(&[&m], vendor_explicit)?;
             if let Some(gd) = group_delay {
                 require_finite(gd, "group_delay")?;
                 if gd < 0.0 {
@@ -1091,7 +1123,7 @@ pub fn process_fid_1d(
             }
             (m, v)
         } else {
-            let v = resolve_array_vendor(&[], vendor)?;
+            let (v, _vendor_explicit) = resolve_array_vendor(&[], vendor)?;
             let sw = sw_hz.ok_or_else(|| {
                 PyValueError::new_err(
                     "sw_hz (or axes=raw['axes']) is required when passing a raw 1D NumPy FID array",
@@ -1297,7 +1329,7 @@ pub fn process_fid_2d(
             .get_item(1)?
             .downcast_into::<PyDict>()
             .map_err(|_| PyTypeError::new_err("axes[1] must be a dict"))?;
-        let resolved_vendor = resolve_array_vendor(&[&ax0, &ax1], vendor)?;
+        let (resolved_vendor, vendor_explicit) = resolve_array_vendor(&[&ax0, &ax1], vendor)?;
         let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd, MAX_SI_2D_AXIS)?;
         let axis_y = axis_meta_from_dict(
             py,
@@ -1308,6 +1340,7 @@ pub fn process_fid_2d(
             QuadMode::States,
             MAX_SI_2D_AXIS,
         )?;
+        validate_vendor_for_stored_phases(&[&axis_x, &axis_y], vendor_explicit)?;
         let nus_mask = match nus_schedule {
             Some(ns) if !ns.is_none() => Some(extract_nus_mask_2d(ns, n1_cplx)?),
             _ => match ax1.get_item("nus_schedule")? {
@@ -1496,7 +1529,8 @@ pub fn process_fid_3d(
             .get_item(2)?
             .downcast_into::<PyDict>()
             .map_err(|_| PyTypeError::new_err("axes[2] must be a dict"))?;
-        let resolved_vendor = resolve_array_vendor(&[&ax0, &ax1, &ax2], vendor)?;
+        let (resolved_vendor, vendor_explicit) =
+            resolve_array_vendor(&[&ax0, &ax1, &ax2], vendor)?;
         let (n2_cplx, n1_cplx) = (n2_rows / 2, n1_rows / 2);
         let axis_x = axis_meta_from_dict(py, &ax0, 0, n0, "1H", QuadMode::Dqd, MAX_SI_3D_AXIS)?;
         let axis_y = axis_meta_from_dict(
@@ -1517,6 +1551,7 @@ pub fn process_fid_3d(
             QuadMode::States,
             MAX_SI_3D_AXIS,
         )?;
+        validate_vendor_for_stored_phases(&[&axis_x, &axis_y, &axis_z], vendor_explicit)?;
         let nus_mask = match nus_schedule {
             Some(ns) if !ns.is_none() => Some(extract_nus_mask_3d(ns, n2_cplx, n1_cplx)?),
             _ => {

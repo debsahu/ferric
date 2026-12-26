@@ -151,7 +151,7 @@ use crate::reaction_monitor::{
 use crate::relax_fit::{decay_inputs_from_series, fit_decay_batch_cpu, ExpFitConfig};
 use crate::relax_io::{parse_relax_series_nef_str, parse_relax_series_tsv_str};
 use crate::solver::{assign, prepare_scoring_priors, AnnealConfig, ScoreConfig};
-use crate::spinsystems::{build_spin_systems, Tolerances};
+use crate::spinsystems::Tolerances;
 use crate::starting_point_planner::{build_starting_point_plan, PlannerInput, PlannerLabeling};
 use crate::struct_shifts::{
     predict_structure_shifts_with_firewall, StructShiftConfig, StructureModel,
@@ -5056,26 +5056,41 @@ impl McpServer {
             );
         }
 
-        let has_hsqc = by_exp.contains_key("HSQC");
-        let has_3d_triple = by_exp
+        let has_hsqc = by_exp
             .keys()
-            .any(|e| is_backbone_experiment(e) && e != "HSQC");
-        let spin_system_count = if has_hsqc {
-            build_spin_systems(&peaks, &Tolerances::default(), 4, false)
-                .ok()
-                .map(|s| s.len())
+            .any(|e| crate::spinsystems::root_hsqc_priority(e).is_some());
+        let has_3d_triple = by_exp.keys().any(|e| {
+            is_backbone_experiment(e) && crate::spinsystems::root_hsqc_priority(e).is_none()
+        });
+        let (spin_system_count, root_warnings) = if has_hsqc {
+            match crate::spinsystems::build_spin_systems_with_options(
+                &peaks,
+                &Tolerances::default(),
+                4,
+                false,
+                crate::spinsystems::SpinSystemBuildOptions::default(),
+            ) {
+                Ok(rep) => (Some(rep.systems.len()), rep.warnings),
+                Err(_) => (None, Vec::new()),
+            }
         } else {
-            None
+            (None, Vec::new())
         };
 
-        McpCallToolResult::ok_json(&json!({
+        let mut payload = json!({
             "path": self.policy.relativize_display_path(&resolved),
             "total_peaks": peaks.len(),
             "experiment_count": by_exp.len(),
             "experiments": exp_summaries,
             "is_backbone_ready": has_hsqc && has_3d_triple,
             "assembled_spin_systems": spin_system_count,
-        }))
+        });
+        if !root_warnings.is_empty() {
+            if let Some(obj) = payload.as_object_mut() {
+                obj.insert("warnings".to_string(), json!(root_warnings));
+            }
+        }
+        McpCallToolResult::ok_json(&payload)
     }
 
     fn tool_evaluate_dataset_qc(&self, args: &Map<String, Value>) -> McpCallToolResult {
@@ -5152,8 +5167,14 @@ impl McpServer {
         for rn in &seq3 {
             self.taint(rn);
         }
-        let systems = match build_spin_systems(&peaks, &Tolerances::default(), 3, false) {
-            Ok(s) => s,
+        let (systems, qc_root_warnings) = match crate::spinsystems::build_spin_systems_with_options(
+            &peaks,
+            &Tolerances::default(),
+            3,
+            false,
+            crate::spinsystems::SpinSystemBuildOptions::default(),
+        ) {
+            Ok(rep) => (rep.systems, rep.warnings),
             Err(e) => {
                 return McpCallToolResult::domain_error(
                     "spin_system_error",
@@ -5220,7 +5241,7 @@ impl McpServer {
             .filter(|&(&c, &k)| k >= 0 && c >= 0.80)
             .count();
 
-        McpCallToolResult::ok_json(&json!({
+        let mut qc_payload = json!({
             "peaks_path": self.policy.relativize_display_path(&resolved_peaks),
             "verdict": qc.verdict.as_str(),
             "confidence_scale": qc.confidence_scale,
@@ -5249,7 +5270,13 @@ impl McpServer {
             "intensity_snr_summary": snr_proxy,
             "gate_warnings": qc.reasons,
             "qc_report": qc,
-        }))
+        });
+        if !qc_root_warnings.is_empty() {
+            if let Some(obj) = qc_payload.as_object_mut() {
+                obj.insert("warnings".to_string(), json!(qc_root_warnings));
+            }
+        }
+        McpCallToolResult::ok_json(&qc_payload)
     }
 
     fn tool_predict_homolog_free_torsions(&self, args: &Map<String, Value>) -> McpCallToolResult {

@@ -523,7 +523,11 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
         write_text_file(cp, &encoded, "DAG cache JSON")?;
     }
 
-    let trace_payload = serde_json::json!({
+    for w in &output.trace.warnings {
+        eprintln!("Warning: {w}");
+    }
+
+    let mut trace_payload = serde_json::json!({
         "schema": output.trace.schema,
         "manifest_sha256": output.trace.manifest_sha256,
         "executed_count": output.trace.executed_count,
@@ -533,6 +537,14 @@ fn cmd_dag_run(args: &[String]) -> Result<(), String> {
         "written_files": output.written_files,
         "metrics": output.metrics_json,
     });
+    if !output.trace.warnings.is_empty() {
+        if let Some(obj) = trace_payload.as_object_mut() {
+            obj.insert(
+                "warnings".to_string(),
+                serde_json::json!(output.trace.warnings),
+            );
+        }
+    }
     let trace_json = serde_json::to_string_pretty(&trace_payload)
         .map_err(|e| format!("failed to serialize DAG run trace JSON: {e}"))?;
 
@@ -646,18 +658,35 @@ fn cmd_dag_clean(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // B2: validate DAG cache schema BEFORE deleting or modifying the file so `--all` can never
-    // remove an unrelated file such as `notes.txt` or an arbitrary JSON object like `{}`.
+    // B2: validate strict DAG cache schema BEFORE deleting or modifying the file so `--all` can never
+    // remove an unrelated file such as `notes.txt`, `{}`, or `{"entries":{},"my_lab_notes":"keep"}`.
     let cache_raw = read_bounded_utf8(&cp, MAX_CACHE_JSON_BYTES, "DAG cache JSON")?;
     let val: serde_json::Value = serde_json::from_str(&cache_raw)
         .map_err(|e| format!("refusing to clean non-cache file '{}': {e}", cp.display()))?;
-    let has_entries_obj = val
-        .as_object()
-        .is_some_and(|obj| matches!(obj.get("entries"), Some(serde_json::Value::Object(_))));
-    if !has_entries_obj {
+    const ALLOWED_CACHE_KEYS: &[&str] = &["entries", "entry_order", "next_seq"];
+    let obj = val.as_object().ok_or_else(|| {
+        format!(
+            "refusing to clean '{}': JSON does not match DagArtifactCache schema (expected object)",
+            cp.display()
+        )
+    })?;
+    if !matches!(obj.get("entries"), Some(serde_json::Value::Object(_))) {
         return Err(format!(
             "refusing to clean '{}': JSON does not match DagArtifactCache schema (missing object field \"entries\")",
             cp.display()
+        ));
+    }
+    let mut unknown_keys: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !ALLOWED_CACHE_KEYS.contains(k))
+        .collect();
+    if !unknown_keys.is_empty() {
+        unknown_keys.sort_unstable();
+        return Err(format!(
+            "refusing to clean '{}': JSON contains unknown top-level field(s) outside DagArtifactCache schema: {}",
+            cp.display(),
+            unknown_keys.join(", ")
         ));
     }
     let mut cache = serde_json::from_str::<DagArtifactCache>(&cache_raw)

@@ -48,7 +48,7 @@ All heavy compute and I/O calls release the Python GIL so notebooks and multi-th
 | `read_nef(path_or_text)` | Parses a NEF v1.1 document from file or raw text into a structured dict. |
 
 > [!NOTE] Single Winning HSQC Root List
-> When multiple HSQC root labels appear in a single `assign_backbone` call (`HSQC`, `15N-HSQC`, `TROSY`), only one winning root list is kept (`HSQC` > `15N-HSQC`/`N15-HSQC` > `TROSY`/`15N-TROSY`/`N15-TROSY`/`HSQC-TROSY`, first-seen tie-break within a tier). The winning label is reported in `result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).
+> When multiple HSQC/TROSY root labels appear in a single `assign_backbone` call (`HSQC`, `15N-HSQC`, `TROSY`), only one winning root list is kept using the shared core **3D-support-first** rule: when 3D peaks exist, picks the list with the most 3D-supported roots within tolerance, breaking ties by priority (`HSQC` > `15N-HSQC`/`N15-HSQC` > `TROSY`/`15N-TROSY`/`N15-TROSY`/`HSQC-TROSY`), then fewer total peaks, then exact `HSQC`, then alphabetical order. With no 3D peaks (or 0 matches), ignores fragments `< 25%` of the largest list and breaks ties by priority, then highest count, then exact `HSQC`, then alphabetical order. Any dropped list or 0-support mismatch emits a `UserWarning` and is listed in `result["warnings"]`. The winning label is reported in `result["root_experiment_used"]` (`None` for `CON`-only `idp-joint` datasets).
 
 ---
 
@@ -92,6 +92,19 @@ for sig in pred["h1"]:
 
 > [!TIP]
 > Pass real arrays produced by `nmrglue` directly into `pick_peaks_2d`, `fit_dosy_1d`, or `fit_1d_multiplets` without intermediate text files. `float64`, `float32`, and integer NumPy arrays are accepted; complex arrays are rejected explicitly for peak/1D fitting (pass `.real` after phasing) and accepted by `process_fid_1d`/`2d`/`3d`. When passing raw **Bruker 1D FIDs** from `nmrglue.bruker.read` into `process_fid_1d`, always forward `group_delay` (or load via `ferric_nmr.read_fid` and pass `axes=raw["axes"]`) so the digital-filter delay is removed before FFT. For **NUS 2D/3D** NumPy arrays, pass `nus_schedule=raw["nus_schedule"]`.
+>
+> For **Varian/Agilent** hand-built `axes` dicts passed to `process_fid_1d`/`2d`/`3d`, specify `vendor="Varian"` as a keyword argument and/or `"vendor": "Varian"` inside each axis dict. Non-zero stored phases (`stored_proc` with `p0_deg != 0.0` or `p1_deg != 0.0`) are vendor-dependent: omitting vendor when non-zero stored phases are set raises `ValueError`, and contradicting `vendor=` vs `axes[*]["vendor"]` also raises `ValueError`.
+
+```python
+spec2d = ferric_nmr.process_fid_2d(
+    hypercomplex_2d,
+    vendor="Varian",
+    axes=[
+        {"label": "1H", "vendor": "Varian", "sw_hz": 8000.0, "obs_mhz": 600.0, "carrier_ppm": 4.7},
+        {"label": "15N", "vendor": "Varian", "sw_hz": 2000.0, "obs_mhz": 60.8, "carrier_ppm": 118.0, "quadrature": "states"},
+    ],
+)
+```
 
 ---
 

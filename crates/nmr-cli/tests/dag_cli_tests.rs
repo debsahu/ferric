@@ -769,6 +769,7 @@ fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
             output_digest: format!("out_{i}"),
             summary: format!("sum_{i}"),
             payload_json: Some("s".repeat(32)),
+            warnings: Vec::new(),
         });
     }
     mixed.insert(nmr_core::workflow_dag::CachedArtifact {
@@ -780,6 +781,7 @@ fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
         output_digest: "out_huge".to_string(),
         summary: "huge".to_string(),
         payload_json: Some("H".repeat(20_000)),
+        warnings: Vec::new(),
     });
     fs::write(
         &mixed_cache_path,
@@ -808,4 +810,308 @@ fn test_ferric_dag_cli_cache_clean_and_run_inline_eviction() {
         4,
         "S2: dropping oversized entry must preserve all 4 small entries"
     );
+}
+
+#[test]
+fn test_dag_clean_refuses_unknown_top_level_keys() {
+    let tmp = ScopedTempDir::new("dag_clean_unknown_keys");
+    let custom_json = tmp.path.join("lab_notes.json");
+    let body = r#"{"entries":{},"my_lab_notes":"keep"}"#;
+    fs::write(&custom_json, body).expect("write custom json");
+
+    let output = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &custom_json.to_string_lossy(),
+            "--all",
+        ])
+        .output()
+        .expect("run ferric dag clean --all");
+    assert!(
+        !output.status.success(),
+        "clean --all must refuse JSON with unknown top-level keys"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("my_lab_notes"),
+        "expected unknown key name in stderr, got: {stderr}"
+    );
+    assert!(
+        custom_json.is_file(),
+        "clean --all must NOT delete file with unknown top-level keys"
+    );
+    assert_eq!(
+        fs::read_to_string(&custom_json).expect("read intact file"),
+        body
+    );
+}
+
+#[test]
+fn test_dag_run_warns_on_stderr_when_cache_bypassed() {
+    let tmp = ScopedTempDir::new("dag_run_cache_bypass_warn");
+    let data_root = tmp.path.join("data");
+    let ds_dir = data_root.join("ds");
+    fs::create_dir_all(&ds_dir).expect("mkdir ds");
+    // Create a dangling symlink inside ds/ to trigger deterministic cache bypass.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            tmp.path.join("nonexistent_target"),
+            ds_dir.join("dangling.txt"),
+        )
+        .expect("create dangling symlink");
+    }
+    #[cfg(not(unix))]
+    {
+        // Trigger depth > MAX_FINGERPRINT_DEPTH fallback on non-Unix platforms.
+        let mut deep = ds_dir.clone();
+        for i in 0..6 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).expect("mkdir deep");
+        fs::write(deep.join("leaf.txt"), "x").expect("write leaf");
+    }
+
+    let mut dag = nmr_core::workflow_dag::preset_backbone_assignment_dag();
+    dag.nodes[0]
+        .params
+        .insert("dataset_path".to_string(), serde_json::json!("ds"));
+    let dag_path = tmp.path.join("dag.json");
+    let trace_path = tmp.path.join("trace.json");
+    fs::write(
+        &dag_path,
+        nmr_core::workflow_dag::dag_to_json(&dag).expect("serialize dag"),
+    )
+    .expect("write dag");
+
+    let run = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "run",
+            "--in",
+            &dag_path.to_string_lossy(),
+            "--data-dir",
+            &data_root.to_string_lossy(),
+            "--demo",
+            "--runs",
+            "1",
+            "--steps",
+            "100",
+            "--json-out",
+            &trace_path.to_string_lossy(),
+        ])
+        .output()
+        .expect("run ferric dag run with cache bypass");
+    assert!(
+        run.status.success(),
+        "dag run should still succeed when cache is bypassed: stderr={}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(
+        stderr.contains("Warning: DAG cache bypassed"),
+        "expected cache-bypass warning on stderr, got: {stderr}"
+    );
+    let trace: Value = serde_json::from_str(&fs::read_to_string(&trace_path).expect("read trace"))
+        .expect("parse trace");
+    let warnings = trace["warnings"]
+        .as_array()
+        .expect("trace JSON must include warnings array");
+    assert!(
+        !warnings.is_empty(),
+        "trace JSON warnings must be non-empty when cache is bypassed"
+    );
+}
+
+#[test]
+fn test_dag_clean_refuses_unknown_nested_entry_keys() {
+    let tmp = ScopedTempDir::new("dag_clean_nested_unknown");
+    let cache_path = tmp.path.join("cache.json");
+    let body = r#"{
+  "entries": {
+    "k1": {
+      "cache_key": "k1",
+      "node_sha256": "abc",
+      "kind": "ingest_bruker_varian",
+      "input_fingerprint": "fp",
+      "dry_run": true,
+      "output_digest": "dig",
+      "summary": "sum",
+      "my_notes": "keep me"
+    }
+  }
+}"#;
+    fs::write(&cache_path, body).expect("write cache json");
+
+    let output = Command::new(ferric_bin())
+        .args([
+            "dag",
+            "clean",
+            "--cache",
+            &cache_path.to_string_lossy(),
+            "--all",
+        ])
+        .output()
+        .expect("run ferric dag clean --all");
+    assert!(
+        !output.status.success(),
+        "L1: clean --all must refuse CachedArtifact entries with unknown keys"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains("my_notes"),
+        "expected unknown entry key name in stderr, got: {stderr}"
+    );
+    assert!(
+        cache_path.is_file(),
+        "L1: clean --all must NOT delete file with unknown entry keys"
+    );
+}
+
+fn build_synthetic_ubiquitin_nef(root_lists: &[(&str, usize)]) -> String {
+    let mut s = String::from(
+        "data_ubq_root_test\n\
+save_nef_molecular_system\n\
+   _nef_molecular_system.sf_category nef_molecular_system\n\
+   _nef_molecular_system.sf_framecode nef_molecular_system\n\
+   loop_\n\
+      _nef_sequence.index\n\
+      _nef_sequence.chain_code\n\
+      _nef_sequence.sequence_code\n\
+      _nef_sequence.residue_name\n\
+      _nef_sequence.linking\n",
+    );
+    let seq = [
+        "MET", "GLN", "ILE", "PHE", "VAL", "LYS", "THR", "LEU", "THR", "GLY", "LYS", "THR", "ILE",
+        "THR", "LEU", "GLU", "VAL", "GLU", "PRO", "SER",
+    ];
+    for (i, r) in seq.iter().enumerate() {
+        let link = if i == 0 {
+            "start"
+        } else if i + 1 == seq.len() {
+            "end"
+        } else {
+            "middle"
+        };
+        s.push_str(&format!("      {} A {} {r} {link}\n", i + 1, i + 1));
+    }
+    s.push_str("   stop_\nsave_\n");
+
+    for &(label, count) in root_lists {
+        s.push_str(&format!(
+            "\nsave_nef_nmr_spectrum_{label}\n\
+   _nef_nmr_spectrum.sf_category nef_nmr_spectrum\n\
+   _nef_nmr_spectrum.sf_framecode nef_nmr_spectrum_{label}\n\
+   _nef_nmr_spectrum.experiment_type {label}\n\
+   _nef_nmr_spectrum.experiment_classification H_N.HSQC\n\
+   loop_\n\
+      _nef_spectrum_dimension.dimension_id\n\
+      _nef_spectrum_dimension.axis_unit\n\
+      _nef_spectrum_dimension.axis_code\n\
+      1 ppm 1H\n\
+      2 ppm 15N\n\
+   stop_\n\
+   loop_\n\
+      _nef_peak.index\n\
+      _nef_peak.peak_id\n\
+      _nef_peak.position_1\n\
+      _nef_peak.position_2\n\
+      _nef_peak.height\n"
+        ));
+        for k in 0..count {
+            let h = 7.2 + (k as f64) * 0.02;
+            let n = 110.0 + (k as f64) * 0.3;
+            s.push_str(&format!("      {} {} {h:.3} {n:.3} 100.0\n", k + 1, k + 1));
+        }
+        s.push_str("   stop_\nsave_\n");
+    }
+    s
+}
+
+#[test]
+fn test_dag_run_nef_root_selection_and_warnings_both_solvers() {
+    let tmp = ScopedTempDir::new("dag_run_nef_roots");
+    type RootCase<'a> = (&'a str, &'a [(&'a str, usize)], usize, Option<&'a str>);
+    let cases: &[RootCase<'_>] = &[
+        ("trosy_only", &[("TROSY", 18)], 18, None),
+        (
+            "trosy_dup",
+            &[("15N-TROSY", 3), ("TROSY", 18)],
+            18,
+            Some("TROSY"),
+        ),
+        (
+            "hsqc_cross",
+            &[("HSQC", 3), ("15N-HSQC", 18)],
+            18,
+            Some("15NHSQC"),
+        ),
+    ];
+
+    for solver in ["standard", "evo_graph"] {
+        for &(tag, lists, expected_sys, expected_kept) in cases {
+            let nef_path = tmp.path.join(format!("{tag}.nef"));
+            fs::write(&nef_path, build_synthetic_ubiquitin_nef(lists)).expect("write nef");
+
+            let mut dag = preset_backbone_assignment_dag();
+            for n in &mut dag.nodes {
+                if n.kind == NodeKind::BackboneAssign {
+                    n.params
+                        .insert("solver".to_string(), serde_json::json!(solver));
+                }
+            }
+            let dag_path = tmp.path.join(format!("dag_{solver}_{tag}.json"));
+            let trace_path = tmp.path.join(format!("trace_{solver}_{tag}.json"));
+            fs::write(&dag_path, dag_to_json(&dag).expect("ser dag")).expect("write dag");
+
+            let run = Command::new(ferric_bin())
+                .args([
+                    "dag",
+                    "run",
+                    "--in",
+                    &dag_path.to_string_lossy(),
+                    "--nef",
+                    &nef_path.to_string_lossy(),
+                    "--runs",
+                    "1",
+                    "--steps",
+                    "100",
+                    "--json-out",
+                    &trace_path.to_string_lossy(),
+                ])
+                .output()
+                .expect("run ferric dag run --nef");
+            assert!(
+                run.status.success(),
+                "solver={solver} tag={tag} failed: stderr={}",
+                String::from_utf8_lossy(&run.stderr)
+            );
+            let trace: Value =
+                serde_json::from_str(&fs::read_to_string(&trace_path).expect("read trace"))
+                    .expect("parse trace");
+            let n_sys = trace["metrics"]["n_spin_systems"]
+                .as_u64()
+                .expect("metrics.n_spin_systems");
+            assert_eq!(
+                n_sys as usize, expected_sys,
+                "solver={solver} tag={tag}: expected {expected_sys} spin systems, got {n_sys}"
+            );
+            if let Some(kept_label) = expected_kept {
+                let stderr = String::from_utf8_lossy(&run.stderr);
+                assert!(
+                    stderr.contains("Warning:") && stderr.contains(kept_label),
+                    "solver={solver} tag={tag}: expected warning naming {kept_label} on stderr, got: {stderr}"
+                );
+                let warns = trace["warnings"]
+                    .as_array()
+                    .expect("trace.warnings must exist");
+                assert!(
+                    warns.iter().any(|v| v.as_str().is_some_and(|s| s.contains(kept_label))),
+                    "solver={solver} tag={tag}: expected warning naming {kept_label} in trace.warnings, got: {warns:?}"
+                );
+            }
+        }
+    }
 }

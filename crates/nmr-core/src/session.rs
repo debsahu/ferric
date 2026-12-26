@@ -43,6 +43,8 @@ pub const MAX_SESSION_PROCESSING_RECIPES: usize = 1_024;
 pub const MAX_SESSION_REFERENCE_OFFSETS: usize = 64;
 pub const MAX_SESSION_LOAD_WARNINGS: usize = 1_024;
 pub const MAX_SESSION_LOAD_WARNINGS_BYTES: usize = 256 * 1024;
+pub const MAX_SESSION_SPIN_SYSTEM_COORDS: usize = 50_000;
+pub const MAX_SESSION_REFERENCE_SHIFTS: usize = 200_000;
 
 // ============================================================================
 // Serde shim for `Peak` (kept local so `crates/nmr-core/src/peaks.rs` stays untouched)
@@ -548,6 +550,41 @@ impl WorkbenchSessionState {
             return Err(format!(
                 "load_warnings total byte length ({load_warnings_bytes}) exceeds maximum ({MAX_SESSION_LOAD_WARNINGS_BYTES})"
             ));
+        }
+        if self.spin_system_coords.len() > MAX_SESSION_SPIN_SYSTEM_COORDS {
+            return Err(format!(
+                "spin_system_coords length ({}) exceeds maximum ({MAX_SESSION_SPIN_SYSTEM_COORDS})",
+                self.spin_system_coords.len()
+            ));
+        }
+        for (&ss_id, &[h, n]) in &self.spin_system_coords {
+            if !h.is_finite() || !n.is_finite() {
+                return Err(format!(
+                    "spin_system_coords[{ss_id}] contains non-finite coordinate [{h}, {n}]"
+                ));
+            }
+        }
+        if self.reference_shifts.len() > MAX_SESSION_ASSIGNMENTS {
+            return Err(format!(
+                "reference_shifts residue count ({}) exceeds maximum ({MAX_SESSION_ASSIGNMENTS})",
+                self.reference_shifts.len()
+            ));
+        }
+        let mut total_reference_shifts = 0usize;
+        for (&res_idx, atoms) in &self.reference_shifts {
+            total_reference_shifts = total_reference_shifts.saturating_add(atoms.len());
+            if total_reference_shifts > MAX_SESSION_REFERENCE_SHIFTS {
+                return Err(format!(
+                    "reference_shifts total shift count exceeds maximum ({MAX_SESSION_REFERENCE_SHIFTS})"
+                ));
+            }
+            for (atom, &val) in atoms {
+                if !val.is_finite() {
+                    return Err(format!(
+                        "reference_shifts[{res_idx}]['{atom}'] is non-finite ({val})"
+                    ));
+                }
+            }
         }
 
         if !self.seq_ids.is_empty() && self.seq_ids.len() != self.sequence.len() {
@@ -1876,5 +1913,46 @@ fn reconcile_external_nef_shift_edits(
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod v0241_invariant_tests {
+    use super::*;
+
+    #[test]
+    fn test_validate_invariants_rejects_non_finite_and_oversized_coords_and_ref_shifts() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut st = WorkbenchSessionState::default();
+            st.spin_system_coords.insert(1, [bad, 120.0]);
+            assert!(st.validate_invariants().is_err(), "h={bad} must fail");
+
+            let mut st2 = WorkbenchSessionState::default();
+            st2.spin_system_coords.insert(1, [8.2, bad]);
+            assert!(st2.validate_invariants().is_err(), "n={bad} must fail");
+
+            let mut st3 = WorkbenchSessionState::default();
+            let mut inner = BTreeMap::new();
+            inner.insert("CA".to_string(), bad);
+            st3.reference_shifts.insert(0, inner);
+            assert!(
+                st3.validate_invariants().is_err(),
+                "ref shift={bad} must fail"
+            );
+        }
+
+        let mut too_many_coords = WorkbenchSessionState::default();
+        for i in 0..=MAX_SESSION_SPIN_SYSTEM_COORDS {
+            too_many_coords.spin_system_coords.insert(i, [8.0, 120.0]);
+        }
+        assert!(too_many_coords.validate_invariants().is_err());
+
+        let mut too_many_refs = WorkbenchSessionState::default();
+        let mut inner = BTreeMap::new();
+        for i in 0..=MAX_SESSION_REFERENCE_SHIFTS {
+            inner.insert(format!("A{i}"), 50.0);
+        }
+        too_many_refs.reference_shifts.insert(0, inner);
+        assert!(too_many_refs.validate_invariants().is_err());
     }
 }
