@@ -129,6 +129,7 @@ pub struct ShareLinkOutput {
     pub exceeds_warn_threshold: bool,
     pub warning: Option<String>,
     pub protein_data_omitted: bool,
+    pub small_molecule_data_omitted: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -2393,8 +2394,8 @@ pub fn create_share_link_from_workbench(
 }
 
 /// Build a `#p=v1:` share link, keeping protein `session` data when `prefer_protein` is `true`
-/// and explicitly flagging [`ShareLinkOutput::protein_data_omitted`] whenever protein data is
-/// omitted from a small-molecule link.
+/// and explicitly flagging [`ShareLinkOutput::protein_data_omitted`] or
+/// [`ShareLinkOutput::small_molecule_data_omitted`] whenever the other domain's data is omitted.
 pub fn create_share_link_from_workbench_with_view(
     base_url: &str,
     session: &WorkbenchSessionState,
@@ -2419,6 +2420,7 @@ pub fn create_share_link_from_workbench_with_view(
     let keep_protein = has_protein_data && (prefer_protein || !has_small_mol_work);
     let is_small_mol_share = !keep_protein && (has_small_mol_work || !octet.scene.is_empty());
     let protein_data_omitted = has_protein_data && is_small_mol_share;
+    let small_molecule_data_omitted = keep_protein && has_small_mol_work;
     let share_session = if is_small_mol_share {
         // Strip unrelated protein peak/assignment tables so default small-molecule demo links stay < 8 KiB.
         WorkbenchSessionState {
@@ -2471,6 +2473,12 @@ pub fn create_share_link_from_workbench_with_view(
             Some(existing) => format!("{existing} {note}"),
             None => note.to_string(),
         })
+    } else if small_molecule_data_omitted {
+        let note = "1D spectrum / small-molecule work was omitted from this protein share link; switch to Small Molecule view to share small-molecule data.";
+        Some(match formatted.warning {
+            Some(existing) => format!("{existing} {note}"),
+            None => note.to_string(),
+        })
     } else {
         formatted.warning
     };
@@ -2481,6 +2489,7 @@ pub fn create_share_link_from_workbench_with_view(
         exceeds_warn_threshold: encoded.exceeds_warn_threshold,
         warning,
         protein_data_omitted,
+        small_molecule_data_omitted,
     })
 }
 

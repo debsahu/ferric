@@ -8,7 +8,7 @@
 //! default `embedded-models` builds, all model-ensure calls are instant no-ops with
 //! zero network traffic.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -314,11 +314,21 @@ pub const fn is_lazy_web_build() -> bool {
     ))
 }
 
+/// View-scoped context controlling which dismissed heteronucleus Retry chips should be visible.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct WebModelNoticeContext {
+    /// `true` only when the user is viewing a Small Molecule / 1D Studio workspace.
+    pub is_small_molecule_view: bool,
+    /// Heteronuclei present in the currently active small molecule (sketcher / elucidation / 1D).
+    pub active_hetero_nuclei: Vec<HeteroNucleus>,
+}
+
 /// Thread-safe / wasm-safe manager coordinating lazy model fetches, attempt-safe cancellation,
 /// explicit retries, persistent dismissal, and non-blocking UI progress notices.
 #[derive(Clone, Default)]
 pub struct WebModelManager {
     states: Arc<Mutex<BTreeMap<WebModelKey, WebModelLoadState>>>,
+    hidden_dismissed_chips: Arc<Mutex<BTreeSet<WebModelKey>>>,
     completions: Arc<Mutex<Vec<WebModelCompletionEvent>>>,
     active_attempts: Arc<Mutex<BTreeMap<WebModelKey, AttemptHandle>>>,
     #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
@@ -381,19 +391,61 @@ impl WebModelManager {
             .collect()
     }
 
-    /// Returns dismissed heteronucleus models so the UI can keep a tiny non-intrusive Retry chip
-    /// available without reloading the page.
+    /// Returns dismissed heteronucleus models whose Retry chip has not been explicitly closed,
+    /// so the UI can keep a tiny non-intrusive Retry chip available without reloading the page.
     pub fn dismissed_hetero_models(&self) -> Vec<WebModelKey> {
         let Ok(map) = self.states.lock() else {
             return Vec::new();
         };
+        let hidden = self.hidden_dismissed_chips.lock().ok();
         map.iter()
             .filter_map(|(&key, st)| match (key, st) {
                 (WebModelKey::SmallMoleculeSuite, _) => None,
-                (_, WebModelLoadState::Dismissed) => Some(key),
+                (_, WebModelLoadState::Dismissed) => {
+                    if hidden.as_ref().is_some_and(|h| h.contains(&key)) {
+                        None
+                    } else {
+                        Some(key)
+                    }
+                }
                 _ => None,
             })
             .collect()
+    }
+
+    /// Returns dismissed heteronucleus models filtered by view scope and active molecule nuclei.
+    pub fn visible_dismissed_hetero_models(
+        &self,
+        notice_ctx: &WebModelNoticeContext,
+    ) -> Vec<WebModelKey> {
+        if !notice_ctx.is_small_molecule_view {
+            return Vec::new();
+        }
+        self.dismissed_hetero_models()
+            .into_iter()
+            .filter(|k| {
+                notice_ctx
+                    .active_hetero_nuclei
+                    .iter()
+                    .any(|&n| WebModelKey::from_hetero(n) == *k)
+            })
+            .collect()
+    }
+
+    /// Hide a dismissed heteronucleus Retry chip (via `×`) without clearing its `Dismissed`
+    /// state, so `ensure_hetero_model` still never auto-restarts until the user explicitly retries.
+    pub fn close_dismissed_notice(&self, key: WebModelKey) {
+        if let Ok(mut hidden) = self.hidden_dismissed_chips.lock() {
+            hidden.insert(key);
+        }
+    }
+
+    /// Returns `true` when the user closed a dismissed notice chip via `×`.
+    pub fn is_dismissed_notice_closed(&self, key: WebModelKey) -> bool {
+        self.hidden_dismissed_chips
+            .lock()
+            .ok()
+            .is_some_and(|h| h.contains(&key))
     }
 
     /// Cancel an active model download cleanly (and abort any in-flight browser fetch via
@@ -424,6 +476,9 @@ impl WebModelManager {
         if let Ok(mut map) = self.states.lock() {
             if matches!(map.get(&key), Some(WebModelLoadState::Failed(_))) {
                 map.insert(key, WebModelLoadState::Dismissed);
+                if let Ok(mut hidden) = self.hidden_dismissed_chips.lock() {
+                    hidden.remove(&key);
+                }
             }
         }
     }
@@ -441,6 +496,15 @@ impl WebModelManager {
     pub fn inject_completion_event(&self, event: WebModelCompletionEvent) {
         if let Ok(mut q) = self.completions.lock() {
             q.push(event);
+        }
+    }
+
+    /// Inject a load state directly (used by layout-shift tests verifying 0 px geometry across
+    /// Idle -> Downloading -> Failed -> Dismissed -> Closed transitions).
+    #[doc(hidden)]
+    pub fn inject_test_state_for_layout(&self, key: WebModelKey, state: WebModelLoadState) {
+        if let Ok(mut map) = self.states.lock() {
+            map.insert(key, state);
         }
     }
 
@@ -588,6 +652,9 @@ impl WebModelManager {
 
     /// Explicitly retry downloading a previously failed, cancelled, or dismissed model group.
     pub fn retry_model(&self, key: WebModelKey, ctx: &egui::Context) {
+        if let Ok(mut hidden) = self.hidden_dismissed_chips.lock() {
+            hidden.remove(&key);
+        }
         if let Ok(mut map) = self.states.lock() {
             if matches!(
                 map.get(&key),
@@ -682,27 +749,163 @@ impl WebModelManager {
     }
 }
 
-/// Render a compact, non-overlapping docked bottom status strip (`egui::Panel::bottom`) for
-/// active lazy model downloads (with Cancel), failed/cancelled downloads (with concise warning,
-/// Retry, and Dismiss), and dismissed heteronucleus models (subtle 1-click Retry chip).
-///
-/// Because this reserves real layout height instead of floating over the canvas, it never covers
-/// top-right functional-group buttons (`C5..+CF3`), plot legends, axis ticks, or phone nav tabs
-/// on any screen size. Returns `Some(strip_rect)` when shown.
+fn notice_dismissed_keys(
+    mgr: &WebModelManager,
+    notice_ctx: Option<&WebModelNoticeContext>,
+) -> Vec<WebModelKey> {
+    match notice_ctx {
+        Some(ctx) => mgr.visible_dismissed_hetero_models(ctx),
+        None => mgr.dismissed_hetero_models(),
+    }
+}
+
+/// Returns `true` if there is any active, failed, or view-scoped dismissed model notice to show.
+pub fn has_visible_web_model_notice(
+    mgr: &WebModelManager,
+    notice_ctx: &WebModelNoticeContext,
+) -> bool {
+    mgr.active_download().is_some()
+        || !mgr.failed_models().is_empty()
+        || !mgr.visible_dismissed_hetero_models(notice_ctx).is_empty()
+}
+
+/// Render a compact single-line model notice inline inside the fixed-height Desktop/Tablet bottom
+/// status bar (`draw_bottom_status_bar`), guaranteeing `0.0 px` viewport / central-panel layout
+/// shift across Idle -> Downloading -> Failed -> Dismissed -> Closed transitions.
+/// Returns `true` if anything was rendered.
+pub fn render_web_model_status_bar_inline(
+    ui: &mut egui::Ui,
+    mgr: &WebModelManager,
+    notice_ctx: &WebModelNoticeContext,
+) -> bool {
+    let active = mgr.active_download();
+    let failed = mgr.failed_models();
+    let dismissed_hetero = mgr.visible_dismissed_hetero_models(notice_ctx);
+    if active.is_none() && failed.is_empty() && dismissed_hetero.is_empty() {
+        return false;
+    }
+
+    let ctx = ui.ctx().clone();
+    let title_col = egui::Color32::from_rgb(240, 246, 255);
+    let detail_col = egui::Color32::from_rgb(174, 193, 218);
+    let warn_col = egui::Color32::from_rgb(245, 196, 81);
+    let prev_spacing = ui.spacing().item_spacing;
+    ui.spacing_mut().item_spacing = egui::vec2(5.0, 0.0);
+
+    let compact_btn = |ui: &mut egui::Ui, label: &str, hover: &str| -> bool {
+        ui.add(
+            egui::Button::new(egui::RichText::new(label).size(10.5))
+                .corner_radius(egui::CornerRadius::same(3))
+                .min_size(egui::vec2(0.0, 16.0)),
+        )
+        .on_hover_text(hover)
+        .clicked()
+    };
+
+    if let Some((key, _step_label, loaded, total)) = active {
+        let frac = total.and_then(|t| {
+            let eff = t.max(loaded);
+            (eff > 0).then(|| (loaded as f32 / eff as f32).clamp(0.0, 1.0))
+        });
+        ui.add(egui::Spinner::new().size(11.0));
+        ui.label(
+            egui::RichText::new(format!(
+                "{} {}",
+                key.short_nucleus_label(),
+                WebModelManager::format_download_detail(loaded, total)
+            ))
+            .size(10.5)
+            .color(title_col),
+        );
+        if let Some(f) = frac {
+            ui.add(
+                egui::ProgressBar::new(f)
+                    .desired_width(64.0)
+                    .desired_height(10.0)
+                    .show_percentage(),
+            );
+        }
+        if compact_btn(ui, "Cancel", "Cancel model download") {
+            mgr.cancel_download(key);
+            ctx.request_repaint();
+        }
+    } else if let Some((key, msg)) = failed.first() {
+        ui.label(egui::RichText::new(msg).size(10.5).strong().color(warn_col));
+        if compact_btn(ui, "Retry", "Retry downloading model weights") {
+            mgr.retry_model(*key, &ctx);
+            ctx.request_repaint();
+        }
+        if compact_btn(
+            ui,
+            "Dismiss",
+            "Keep rule-based predictions and hide this notice",
+        ) {
+            mgr.dismiss_failure(*key);
+            ctx.request_repaint();
+        }
+    } else {
+        for key in dismissed_hetero {
+            ui.label(
+                egui::RichText::new(format!("{}: rule-based", key.short_nucleus_label()))
+                    .size(10.5)
+                    .color(detail_col),
+            );
+            if compact_btn(
+                ui,
+                &format!("Retry {}", key.short_nucleus_label()),
+                "Retry downloading heteronucleus GNN weights",
+            ) {
+                mgr.retry_model(key, &ctx);
+                ctx.request_repaint();
+            }
+            if compact_btn(ui, "×", "Close this notice for the session") {
+                mgr.close_dismissed_notice(key);
+                ctx.request_repaint();
+            }
+        }
+    }
+
+    ui.spacing_mut().item_spacing = prev_spacing;
+    true
+}
+
+/// Render a non-layout-shifting floating bottom-left notice (`egui::Area`, `Order::Foreground`)
+/// for CompactMobile and standalone callers. Anchored strictly above `bottom_nav_rect` (when
+/// provided) so it produces `0.0 px` central-panel layout shift, never covers top-right
+/// functional-group buttons (`C5..+CF3`), and never overlaps the mobile bottom navigation bar.
+/// Returns `Some(area_rect)` when shown.
 pub fn render_web_model_corner_notice(
     ui: &mut egui::Ui,
     mgr: &WebModelManager,
-    _bottom_nav_rect: Option<egui::Rect>,
+    bottom_nav_rect: Option<egui::Rect>,
+) -> Option<egui::Rect> {
+    render_web_model_corner_notice_with_context(ui, mgr, bottom_nav_rect, None)
+}
+
+/// View-scoped variant of [`render_web_model_corner_notice`]. When `notice_ctx` is `Some`,
+/// dismissed heteronucleus chips are shown only in Small Molecule views where the active molecule
+/// contains that heteronucleus.
+pub fn render_web_model_corner_notice_with_context(
+    ui: &mut egui::Ui,
+    mgr: &WebModelManager,
+    bottom_nav_rect: Option<egui::Rect>,
+    notice_ctx: Option<&WebModelNoticeContext>,
 ) -> Option<egui::Rect> {
     let active = mgr.active_download();
     let failed = mgr.failed_models();
-    let dismissed_hetero = mgr.dismissed_hetero_models();
+    let dismissed_hetero = notice_dismissed_keys(mgr, notice_ctx);
     if active.is_none() && failed.is_empty() && dismissed_hetero.is_empty() {
         return None;
     }
 
     let ctx = ui.ctx().clone();
-    let strip_fill = egui::Color32::from_rgb(18, 25, 36);
+    let screen_rect = ctx.content_rect();
+    let max_card_w = (screen_rect.width() - 16.0).clamp(160.0, 460.0);
+    let bottom_clearance = bottom_nav_rect
+        .map(|nav| (screen_rect.bottom() - nav.top()).max(0.0) + 6.0)
+        .unwrap_or(8.0);
+
+    let card_fill = egui::Color32::from_rgba_unmultiplied(18, 25, 36, 238);
     let title_col = egui::Color32::from_rgb(240, 246, 255);
     let detail_col = egui::Color32::from_rgb(174, 193, 218);
     let warn_col = egui::Color32::from_rgb(245, 196, 81);
@@ -714,97 +917,116 @@ pub fn render_web_model_corner_notice(
         egui::Color32::from_rgb(45, 58, 78)
     };
 
-    let resp = egui::Panel::bottom("web_model_status_strip")
-        .resizable(false)
-        .frame(
+    let resp = egui::Area::new(egui::Id::unique("web_model_corner_notice"))
+        .order(egui::Order::Foreground)
+        .interactable(true)
+        .anchor(egui::Align2::LEFT_BOTTOM, [8.0, -bottom_clearance])
+        .constrain(true)
+        .show(&ctx, |ui| {
             egui::Frame::NONE
-                .fill(strip_fill)
+                .fill(card_fill)
                 .stroke(egui::Stroke::new(1.0, border_col))
-                .inner_margin(egui::Margin::symmetric(10, 5)),
-        )
-        .show(ui, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = egui::vec2(8.0, 4.0);
-                if let Some((key, step_label, loaded, total)) = active {
-                    let frac = total.and_then(|t| {
-                        let eff = t.max(loaded);
-                        (eff > 0).then(|| (loaded as f32 / eff as f32).clamp(0.0, 1.0))
-                    });
-                    ui.add(egui::Spinner::new().size(13.0));
-                    ui.label(
-                        egui::RichText::new(key.display_label())
-                            .strong()
-                            .size(11.5)
-                            .color(title_col),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{step_label} — {}",
-                            WebModelManager::format_download_detail(loaded, total)
-                        ))
-                        .size(11.0)
-                        .color(detail_col),
-                    );
-                    if let Some(f) = frac {
-                        let bar_w = (ui.available_width() * 0.35).clamp(80.0, 160.0);
-                        ui.add(
-                            egui::ProgressBar::new(f)
-                                .desired_width(bar_w)
-                                .show_percentage(),
-                        );
-                    }
-                    ui.label(
-                        egui::RichText::new("Rule-based until loaded")
-                            .size(11.0)
-                            .color(warn_col),
-                    );
-                    if ui
-                        .small_button("Cancel")
-                        .on_hover_text("Cancel model download")
-                        .clicked()
-                    {
-                        mgr.cancel_download(key);
-                        ctx.request_repaint();
-                    }
-                } else if let Some((key, msg)) = failed.first() {
-                    ui.label(egui::RichText::new(msg).strong().size(11.5).color(warn_col));
-                    if ui
-                        .small_button("Retry")
-                        .on_hover_text("Retry downloading model weights")
-                        .clicked()
-                    {
-                        mgr.retry_model(*key, &ctx);
-                        ctx.request_repaint();
-                    }
-                    if ui
-                        .small_button("Dismiss")
-                        .on_hover_text("Keep rule-based predictions and hide this notice")
-                        .clicked()
-                    {
-                        mgr.dismiss_failure(*key);
-                        ctx.request_repaint();
-                    }
-                } else {
-                    for key in dismissed_hetero {
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{}: rule-based",
-                                key.short_nucleus_label()
-                            ))
-                            .size(11.0)
-                            .color(detail_col),
-                        );
-                        if ui
-                            .small_button(format!("Retry {}", key.short_nucleus_label()))
-                            .on_hover_text("Retry downloading heteronucleus GNN weights")
-                            .clicked()
-                        {
-                            mgr.retry_model(key, &ctx);
-                            ctx.request_repaint();
+                .corner_radius(egui::CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(8, 5))
+                .shadow(egui::Shadow {
+                    offset: [0, 3],
+                    blur: 10,
+                    spread: 0,
+                    color: egui::Color32::from_black_alpha(110),
+                })
+                .show(ui, |ui| {
+                    ui.set_max_width((max_card_w - 16.0).max(140.0));
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(6.0, 4.0);
+                        if let Some((key, step_label, loaded, total)) = active {
+                            let frac = total.and_then(|t| {
+                                let eff = t.max(loaded);
+                                (eff > 0).then(|| (loaded as f32 / eff as f32).clamp(0.0, 1.0))
+                            });
+                            ui.add(egui::Spinner::new().size(12.0));
+                            ui.label(
+                                egui::RichText::new(key.display_label())
+                                    .strong()
+                                    .size(11.0)
+                                    .color(title_col),
+                            );
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{step_label} — {}",
+                                    WebModelManager::format_download_detail(loaded, total)
+                                ))
+                                .size(10.5)
+                                .color(detail_col),
+                            );
+                            if let Some(f) = frac {
+                                let bar_w = (max_card_w * 0.28).clamp(64.0, 120.0);
+                                ui.add(
+                                    egui::ProgressBar::new(f)
+                                        .desired_width(bar_w)
+                                        .show_percentage(),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new("Rule-based until loaded")
+                                    .size(10.5)
+                                    .color(warn_col),
+                            );
+                            if ui
+                                .small_button("Cancel")
+                                .on_hover_text("Cancel model download")
+                                .clicked()
+                            {
+                                mgr.cancel_download(key);
+                                ctx.request_repaint();
+                            }
+                        } else if let Some((key, msg)) = failed.first() {
+                            ui.label(egui::RichText::new(msg).strong().size(11.0).color(warn_col));
+                            if ui
+                                .small_button("Retry")
+                                .on_hover_text("Retry downloading model weights")
+                                .clicked()
+                            {
+                                mgr.retry_model(*key, &ctx);
+                                ctx.request_repaint();
+                            }
+                            if ui
+                                .small_button("Dismiss")
+                                .on_hover_text("Keep rule-based predictions and hide this notice")
+                                .clicked()
+                            {
+                                mgr.dismiss_failure(*key);
+                                ctx.request_repaint();
+                            }
+                        } else {
+                            for key in dismissed_hetero {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{}: rule-based",
+                                        key.short_nucleus_label()
+                                    ))
+                                    .size(10.5)
+                                    .color(detail_col),
+                                );
+                                if ui
+                                    .small_button(format!("Retry {}", key.short_nucleus_label()))
+                                    .on_hover_text("Retry downloading heteronucleus GNN weights")
+                                    .clicked()
+                                {
+                                    mgr.retry_model(key, &ctx);
+                                    ctx.request_repaint();
+                                }
+                                if ui
+                                    .small_button("×")
+                                    .on_hover_text("Close this notice for the session")
+                                    .clicked()
+                                {
+                                    mgr.close_dismissed_notice(key);
+                                    ctx.request_repaint();
+                                }
+                            }
                         }
-                    }
-                }
-            });
+                    });
+                });
         });
 
     Some(resp.response.rect)
@@ -1404,7 +1626,8 @@ mod tests {
             dr.height()
         );
 
-        // Phone 412x900: docked strip claims its own band, leaving mobile_bottom_nav disjoint.
+        // Phone 412x900: floating bottom-left notice sits strictly above mobile_bottom_nav
+        // and produces 0.0 px central-panel layout shift.
         if let Ok(mut map) = mgr.states.lock() {
             map.insert(
                 WebModelKey::SmallMoleculeSuite,
@@ -1417,6 +1640,7 @@ mod tests {
         let phone_vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(412.0, 900.0));
         let mut phone_strip = None;
         let mut phone_nav = None;
+        let mut central_with_notice = egui::Rect::ZERO;
         for _ in 0..2 {
             let mut out = ctx.run_ui(
                 egui::RawInput {
@@ -1424,22 +1648,122 @@ mod tests {
                     ..Default::default()
                 },
                 |ui| {
-                    phone_strip = render_web_model_corner_notice(ui, &mgr, None);
                     let nav = egui::Panel::bottom("test_mobile_bottom_nav")
+                        .exact_size(44.0)
                         .show(ui, |ui| ui.label("1D / qNMR"));
                     phone_nav = Some(nav.response.rect);
+                    let c = egui::CentralPanel::default().show(ui, |_ui| {});
+                    central_with_notice = c.response.rect;
+                    phone_strip = render_web_model_corner_notice(ui, &mgr, Some(nav.response.rect));
                 },
             );
             out.textures_delta.clear();
         }
-        let nr = phone_strip.expect("phone strip rect must be returned");
+        let nr = phone_strip.expect("phone notice rect must be returned");
         let nav_r = phone_nav.expect("phone nav rect must be returned");
-        // Docked Panels share a crisp boundary edge (zero overlapping interior area).
-        let overlap_area = nr.intersect(nav_r).area();
         assert!(
-            overlap_area <= 0.0 || !nr.intersect(nav_r).is_positive(),
-            "phone strip ({nr:?}) must not overlap bottom nav ({nav_r:?}), overlap={overlap_area}"
+            nr.bottom() <= nav_r.top() + 0.01,
+            "phone notice ({nr:?}) must sit above bottom nav ({nav_r:?})"
         );
+        assert!(
+            nr.right() <= phone_vp.right() + 0.01 && nr.left() >= phone_vp.left() - 0.01,
+            "phone notice ({nr:?}) must stay clamped within viewport ({phone_vp:?})"
+        );
+
+        // Dismiss -> central panel height must change by EXACTLY 0.0 px.
+        mgr.dismiss_failure(WebModelKey::SmallMoleculeSuite);
+        let mut central_without_notice = egui::Rect::ZERO;
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(phone_vp),
+                    ..Default::default()
+                },
+                |ui| {
+                    let nav = egui::Panel::bottom("test_mobile_bottom_nav")
+                        .exact_size(44.0)
+                        .show(ui, |ui| ui.label("1D / qNMR"));
+                    let c = egui::CentralPanel::default().show(ui, |_ui| {});
+                    central_without_notice = c.response.rect;
+                    let none = render_web_model_corner_notice(ui, &mgr, Some(nav.response.rect));
+                    assert!(none.is_none());
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            central_with_notice.height(),
+            central_without_notice.height(),
+            "floating notice must produce exactly 0.0 px central-panel height shift"
+        );
+    }
+
+    #[test]
+    fn test_scoped_dismissed_hetero_notice_and_close_button() {
+        let mgr = WebModelManager::new();
+        let ctx = egui::Context::default();
+        if let Ok(mut map) = mgr.states.lock() {
+            map.insert(WebModelKey::HeteroF19, WebModelLoadState::Dismissed);
+        }
+
+        // Hidden in Protein/Assign view even if molecule had F.
+        let protein_ctx = WebModelNoticeContext {
+            is_small_molecule_view: false,
+            active_hetero_nuclei: vec![HeteroNucleus::F19],
+        };
+        assert!(mgr.visible_dismissed_hetero_models(&protein_ctx).is_empty());
+
+        // Hidden in Small Molecule view when active molecule has NO F.
+        let sm_no_f_ctx = WebModelNoticeContext {
+            is_small_molecule_view: true,
+            active_hetero_nuclei: vec![HeteroNucleus::P31],
+        };
+        assert!(mgr.visible_dismissed_hetero_models(&sm_no_f_ctx).is_empty());
+
+        // Visible in Small Molecule view with fluorinated molecule.
+        let sm_f_ctx = WebModelNoticeContext {
+            is_small_molecule_view: true,
+            active_hetero_nuclei: vec![HeteroNucleus::F19],
+        };
+        assert_eq!(
+            mgr.visible_dismissed_hetero_models(&sm_f_ctx),
+            vec![WebModelKey::HeteroF19]
+        );
+
+        let vp = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 720.0));
+        let mut out_vis = egui::FullOutput::default();
+        for _ in 0..2 {
+            out_vis = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(vp),
+                    ..Default::default()
+                },
+                |ui| {
+                    render_web_model_corner_notice_with_context(ui, &mgr, None, Some(&sm_f_ctx));
+                },
+            );
+            out_vis.textures_delta.clear();
+        }
+        assert!(find_text_rect(&out_vis.shapes, "Retry 19F model").is_some());
+        assert!(find_text_rect(&out_vis.shapes, "×").is_some());
+
+        // Close via × hides the chip while keeping Dismissed state so ensure_* won't auto-restart.
+        mgr.close_dismissed_notice(WebModelKey::HeteroF19);
+        assert!(mgr.is_dismissed_notice_closed(WebModelKey::HeteroF19));
+        assert!(mgr.visible_dismissed_hetero_models(&sm_f_ctx).is_empty());
+        assert_eq!(
+            mgr.states
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&WebModelKey::HeteroF19).cloned()),
+            Some(WebModelLoadState::Dismissed)
+        );
+        mgr.ensure_hetero_model(HeteroNucleus::F19, &ctx);
+        assert!(mgr.active_download().is_none());
+
+        // Explicit retry clears the hidden flag so a later dismissal can show again.
+        mgr.retry_model(WebModelKey::HeteroF19, &ctx);
+        assert!(!mgr.is_dismissed_notice_closed(WebModelKey::HeteroF19));
     }
 
     #[test]
