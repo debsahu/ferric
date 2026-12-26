@@ -11,7 +11,7 @@ exclude = [
 ]
 
 [workspace.package]
-version = "0.24.0"
+version = "0.24.1"
 edition = "2021"
 license = "MIT"
 authors = ["Debashish Sahu <debashish.sahu@gmail.com>", "Antigravity <noreply@google.com>"]
