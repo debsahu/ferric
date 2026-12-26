@@ -76,6 +76,11 @@ pub const NMREXP_MULTI_ENV_UNCERTAINTY_LABEL: &str =
 /// Honest uncertainty label emitted for rule-based / fallback / empty outputs.
 pub const NMREXP_RULE_UNCERTAINTY_LABEL: &str = "literature-estimate ±σ (uncalibrated)";
 
+/// Honest warning label emitted when any predicted atom is unfamiliar (out-of-distribution)
+/// or its nucleus lacks sufficient development data for calibration.
+pub const NMREXP_UNFAMILIAR_UNCERTAINTY_LABEL: &str =
+    "unfamiliar chemistry warning: widened ±σ (uncalibrated; atom environment outside training support)";
+
 /// Predictor engine selector for heteronuclear chemical-shift evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HeteroPredictorMode {
@@ -160,6 +165,12 @@ pub fn assess_hetero_calibration(
     if !all_gnn {
         return (false, NMREXP_RULE_UNCERTAINTY_LABEL);
     }
+    if predictions
+        .iter()
+        .any(|p| p.familiarity.as_ref().is_some_and(|f| !f.is_familiar))
+    {
+        return (false, NMREXP_UNFAMILIAR_UNCERTAINTY_LABEL);
+    }
     let env = perceive_topological_env(mol);
     for nuc in HeteroNucleus::ALL {
         let mut classes = std::collections::BTreeSet::new();
@@ -176,7 +187,60 @@ pub fn assess_hetero_calibration(
             return (false, NMREXP_MULTI_ENV_UNCERTAINTY_LABEL);
         }
     }
+    if predictions
+        .iter()
+        .any(|p| p.familiarity.as_ref().is_some_and(|f| f.insufficient_data))
+    {
+        return (false, NMREXP_UNFAMILIAR_UNCERTAINTY_LABEL);
+    }
     (true, NMREXP_CALIBRATED_UNCERTAINTY_LABEL)
+}
+
+/// Rich counterpart to [`assess_hetero_calibration`] that emits a plain-English warning
+/// naming every unfamiliar atom, nucleus, and reason when familiarity flags trigger.
+pub fn assess_hetero_calibration_with_warning(
+    mol: &AnalytMol,
+    predictions: &[HeteroShiftPrediction],
+    bundle_calibrated: bool,
+) -> (bool, String) {
+    let mut unfamiliar_msgs: Vec<String> = Vec::new();
+    let mut insuff_nuclei: std::collections::BTreeSet<&'static str> =
+        std::collections::BTreeSet::new();
+    for p in predictions {
+        if let Some(ref f) = p.familiarity {
+            if !f.is_familiar {
+                let idx_str = p
+                    .atom_indices
+                    .first()
+                    .map_or_else(|| "?".to_string(), |i| i.to_string());
+                let reason = f.reason.as_deref().unwrap_or("unfamiliar environment");
+                unfamiliar_msgs.push(format!("{} atom {idx_str}: {reason}", p.nucleus));
+            } else if f.insufficient_data {
+                insuff_nuclei.insert(p.nucleus.as_str());
+            }
+        }
+    }
+    if !unfamiliar_msgs.is_empty() {
+        return (
+            false,
+            format!(
+                "unfamiliar chemistry warning (uncertainty widened, not calibrated): {}",
+                unfamiliar_msgs.join("; ")
+            ),
+        );
+    }
+    let (is_cal, base_lbl) = assess_hetero_calibration(mol, predictions, bundle_calibrated);
+    if !insuff_nuclei.is_empty() {
+        let nucs: Vec<&str> = insuff_nuclei.into_iter().collect();
+        return (
+            false,
+            format!(
+                "insufficient calibration data for {}: too little dev data to calibrate uncertainty reliably",
+                nucs.join(", ")
+            ),
+        );
+    }
+    (is_cal, base_lbl.to_string())
 }
 
 #[cfg(feature = "embedded-models")]
@@ -423,6 +487,9 @@ pub struct HeteroShiftPrediction {
     pub multiplicity: String,
     pub couplings: Vec<HeteroCoupling>,
     pub source: String,
+    /// Optional per-atom familiarity/OOD metadata (`None` if no familiarity table is loaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub familiarity: Option<crate::chem_analyt::familiarity::SignalFamiliarity>,
 }
 
 // ============================================================================
@@ -441,23 +508,51 @@ pub fn predict_heteronucleus_shifts(
 }
 
 fn apply_gnn_overlay(
+    mol: &AnalytMol,
     preds: &mut [HeteroShiftPrediction],
     atom_preds: &[AtomShiftPrediction],
     source_tag: &str,
 ) {
-    let mut by_mol_idx: BTreeMap<usize, (f64, f64)> = BTreeMap::new();
+    let mut by_mol_idx: BTreeMap<usize, (f64, f64, f64, f64)> = BTreeMap::new();
     for ap in atom_preds {
-        by_mol_idx.insert(ap.mol_atom_idx, (ap.mu_ppm, ap.sd_ppm));
+        by_mol_idx.insert(
+            ap.mol_atom_idx,
+            (
+                ap.mu_ppm,
+                ap.sd_ppm,
+                ap.aleatoric_sd_ppm,
+                ap.epistemic_sd_ppm,
+            ),
+        );
     }
+    let fam_tbl = crate::chem_analyt::familiarity::embedded_familiarity_table();
     for p in preds {
         if is_exact_identity_inorganic_site(&p.environment_label) {
             continue;
         }
         if let Some(&atom_idx) = p.atom_indices.first() {
-            if let Some(&(mu, sd)) = by_mol_idx.get(&atom_idx) {
+            if let Some(&(mu, sd, al, ep)) = by_mol_idx.get(&atom_idx) {
                 if mu.is_finite() && sd.is_finite() && sd > 0.0 {
+                    // Never change predicted shift_ppm; only widen sigma_ppm when unfamiliar.
                     p.shift_ppm = mu;
-                    p.sigma_ppm = sd;
+                    let mut final_sd = sd;
+                    p.familiarity = fam_tbl.and_then(|tbl| {
+                        let fam_nuc = crate::chem_analyt::familiarity::FamiliarityNucleus::from_hetero_nucleus(p.nucleus);
+                        let af = crate::chem_analyt::familiarity::assess_atom_familiarity_with_table(
+                            mol,
+                            atom_idx,
+                            fam_nuc,
+                            tbl,
+                            Some(ep),
+                            Some(al),
+                        )?;
+                        let max_sd = tbl
+                            .for_nucleus(fam_nuc)
+                            .map_or_else(|| fam_nuc.default_max_sigma_ppm(), |nt| f64::from(nt.max_sigma_ppm));
+                        final_sd = crate::chem_analyt::familiarity::widen_sd_ppm(final_sd, &af, max_sd);
+                        Some(crate::chem_analyt::familiarity::SignalFamiliarity::from(&af))
+                    });
+                    p.sigma_ppm = final_sd;
                     p.source = source_tag.to_string();
                 }
             }
@@ -487,7 +582,7 @@ pub fn predict_heteronucleus_shifts_in_solvent(
     let Ok(atom_preds) = bundle.forward_all_heavy_atoms(&features, true, false) else {
         return Ok(preds);
     };
-    apply_gnn_overlay(&mut preds, &atom_preds, NMREXP_GNN_SOURCE_TAG);
+    apply_gnn_overlay(mol, &mut preds, &atom_preds, NMREXP_GNN_SOURCE_TAG);
     Ok(preds)
 }
 
@@ -539,7 +634,7 @@ pub fn predict_heteronucleus_shifts_with_gnn_bundle(
     let atom_preds = bundle
         .forward_all_heavy_atoms(&features, true, false)
         .map_err(|e| HeteroNucleusError::BundleFormat(e.to_string()))?;
-    apply_gnn_overlay(&mut preds, &atom_preds, source_tag);
+    apply_gnn_overlay(mol, &mut preds, &atom_preds, source_tag);
     Ok(preds)
 }
 
@@ -738,6 +833,7 @@ fn predict_f19_site(
             multiplicity: "s".to_string(),
             couplings,
             source: NMREXP_RULE_SOURCE_TAG.to_string(),
+            familiarity: None,
         };
     };
 
@@ -1024,6 +1120,7 @@ fn predict_f19_site(
         multiplicity,
         couplings,
         source: NMREXP_RULE_SOURCE_TAG.to_string(),
+        familiarity: None,
     }
 }
 
@@ -1205,6 +1302,7 @@ fn predict_p31_site(
         multiplicity,
         couplings,
         source: NMREXP_RULE_SOURCE_TAG.to_string(),
+        familiarity: None,
     }
 }
 
@@ -1313,6 +1411,7 @@ fn predict_b11_site(
         multiplicity,
         couplings,
         source: NMREXP_RULE_SOURCE_TAG.to_string(),
+        familiarity: None,
     }
 }
 
@@ -1503,6 +1602,7 @@ fn predict_si29_site(
         multiplicity,
         couplings,
         source: NMREXP_RULE_SOURCE_TAG.to_string(),
+        familiarity: None,
     }
 }
 

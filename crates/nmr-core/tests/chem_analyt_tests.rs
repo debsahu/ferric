@@ -1065,6 +1065,7 @@ fn r2_additivity_quality_acs_tsv_and_fail_closed_validation() {
         hose_code: String::new(),
         solvent: None,
         source,
+        familiarity: None,
     };
     assert_eq!(
         signal_quality(&mk_sig(1.4, ShiftSource::Ensemble), NmrNucleus::C13),
@@ -1156,6 +1157,7 @@ fn r2_iupac_tpsa_1d_integral_and_stoich_contracts() {
     let pred = NmrPrediction {
         nucleus: NmrNucleus::H1,
         solvent: "CDCl3".to_string(),
+        uncertainty_warning: None,
         signals: vec![
             NmrSignal {
                 atoms: vec![0],
@@ -1184,6 +1186,7 @@ fn r2_iupac_tpsa_1d_integral_and_stoich_contracts() {
                 hose_code: String::new(),
                 solvent: None,
                 source: ShiftSource::Hose,
+                familiarity: None,
             },
             NmrSignal {
                 atoms: vec![2],
@@ -1199,6 +1202,7 @@ fn r2_iupac_tpsa_1d_integral_and_stoich_contracts() {
                 hose_code: String::new(),
                 solvent: None,
                 source: ShiftSource::Hose,
+                familiarity: None,
             },
             NmrSignal {
                 atoms: vec![1],
@@ -1227,6 +1231,7 @@ fn r2_iupac_tpsa_1d_integral_and_stoich_contracts() {
                 hose_code: String::new(),
                 solvent: None,
                 source: ShiftSource::Hose,
+                familiarity: None,
             },
         ],
     };
@@ -1335,6 +1340,7 @@ fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
         &NmrPrediction {
             nucleus: NmrNucleus::H1,
             solvent: "CDCl3".to_string(),
+            uncertainty_warning: None,
             signals: vec![
                 NmrSignal {
                     atoms: vec![0],
@@ -1350,6 +1356,7 @@ fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
                     hose_code: String::new(),
                     solvent: None,
                     source: ShiftSource::Hose,
+                    familiarity: None,
                 },
                 NmrSignal {
                     atoms: vec![1],
@@ -1365,6 +1372,7 @@ fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
                     hose_code: String::new(),
                     solvent: None,
                     source: ShiftSource::Hose,
+                    familiarity: None,
                 },
                 NmrSignal {
                     atoms: vec![2],
@@ -1380,6 +1388,7 @@ fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
                     hose_code: String::new(),
                     solvent: None,
                     source: ShiftSource::Hose,
+                    familiarity: None,
                 },
             ],
         },

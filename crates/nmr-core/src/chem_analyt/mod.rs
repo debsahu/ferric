@@ -14,6 +14,7 @@ pub mod conformer_gen;
 pub mod conformer_gnn_3d;
 pub mod conformer_shifts;
 pub mod elucidation;
+pub mod familiarity;
 pub mod heteronuclei_nmrexp;
 pub mod iupac_naming;
 pub mod jcamp_spec1d;

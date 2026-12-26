@@ -997,6 +997,7 @@ fn t24_4d_calibrated_sd_ppm_from_nmr_prediction_flows_into_cost_and_confidence()
         hose_code: String::new(),
         solvent: Some("CDCl3".to_string()),
         source: ShiftSource::Ensemble,
+        familiarity: None,
     };
     let g_cal = PredictedGroup1D::from_nmr_signal(0, &base_sig, true);
     assert!((g_cal.sd_ppm - 0.90).abs() < 1e-12);
@@ -1025,11 +1026,13 @@ fn t24_4d_calibrated_sd_ppm_from_nmr_prediction_flows_into_cost_and_confidence()
         nucleus: NmrNucleus::C13,
         signals: vec![base_sig],
         solvent: "CDCl3".to_string(),
+        uncertainty_warning: None,
     };
     let wide_pred = NmrPrediction {
         nucleus: NmrNucleus::C13,
         signals: vec![wide_sig],
         solvent: "CDCl3".to_string(),
+        uncertainty_warning: None,
     };
     let groups_tight = PredictedGroup1D::from_nmr_prediction(&tight_pred);
     let groups_wide = PredictedGroup1D::from_nmr_prediction(&wide_pred);

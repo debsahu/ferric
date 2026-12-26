@@ -714,3 +714,117 @@ fn elucidation_loop_ranks_pentavalent_nitro_top1_and_surfaces_rejections_in_summ
         session_rej.summary_note
     );
 }
+
+#[test]
+fn unfamiliar_high_sigma_wrong_candidate_never_beats_accurate_familiar_candidate() {
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+
+    let cand_fam = validate_candidate_smiles("CCO", None).expect("valid ethanol");
+    let cand_unfam = validate_candidate_smiles("COC", None).expect("valid dme");
+
+    let mut sim_fam = simulate_candidate_spectra(&cand_fam, &sim_cfg, None).expect("sim fam");
+    let mut sim_unfam = simulate_candidate_spectra(&cand_unfam, &sim_cfg, None).expect("sim unfam");
+
+    // Observed peaks sit very close to the familiar candidate.
+    let obs_c13: Vec<f64> = sim_fam
+        .c13_peaks
+        .iter()
+        .map(|p| p.shift_ppm + 0.30)
+        .collect();
+    let obs_h1: Vec<f64> = sim_fam
+        .h1_peaks
+        .iter()
+        .map(|p| p.shift_ppm + 0.05)
+        .collect();
+    let obs_hsqc: Vec<ObservedCrossPeak2D> = sim_fam
+        .hsqc_peaks
+        .iter()
+        .map(|p| ObservedCrossPeak2D {
+            f2_ppm: p.f2_ppm + 0.05,
+            f1_ppm: p.f1_ppm + 0.30,
+        })
+        .collect();
+    let obs = ObservedSpectra {
+        h1_ppm: Some(obs_h1.clone()),
+        c13_ppm: Some(obs_c13.clone()),
+        hsqc: Some(obs_hsqc.clone()),
+        ..Default::default()
+    };
+
+    // Familiar candidate: sharp calibrated uncertainties.
+    for p in &mut sim_fam.c13_peaks {
+        p.sd_ppm = 0.5;
+    }
+    for p in &mut sim_fam.h1_peaks {
+        p.sd_ppm = 0.1;
+    }
+    for p in &mut sim_fam.hsqc_peaks {
+        p.f2_sd_ppm = 0.1;
+        p.f1_sd_ppm = 0.5;
+    }
+
+    // Adversarial unfamiliar candidate: wrong shifts (+4.0 ppm 13C / +0.5 ppm 1H)
+    // masked by huge widened uncertainties so its unnormalized z-scores are TINY (< 0.25).
+    for (i, p) in sim_unfam.c13_peaks.iter_mut().enumerate() {
+        p.shift_ppm = obs_c13[i.min(obs_c13.len() - 1)] + 4.0;
+        p.sd_ppm = 20.0;
+    }
+    for (i, p) in sim_unfam.h1_peaks.iter_mut().enumerate() {
+        p.shift_ppm = obs_h1[i.min(obs_h1.len() - 1)] + 0.5;
+        p.sd_ppm = 3.0;
+    }
+    for (i, p) in sim_unfam.hsqc_peaks.iter_mut().enumerate() {
+        let o = &obs_hsqc[i.min(obs_hsqc.len() - 1)];
+        p.f2_ppm = o.f2_ppm + 0.5;
+        p.f1_ppm = o.f1_ppm + 4.0;
+        p.f2_sd_ppm = 3.0;
+        p.f1_sd_ppm = 20.0;
+    }
+
+    let mut ranked = vec![
+        score_candidate_against_experiment(&cand_fam, &sim_fam, &obs, &score_cfg).unwrap(),
+        score_candidate_against_experiment(&cand_unfam, &sim_unfam, &obs, &score_cfg).unwrap(),
+    ];
+    normalize_candidate_posteriors(&mut ranked, score_cfg.beta).unwrap();
+
+    assert_eq!(
+        ranked[0].canonical_smiles, cand_fam.canonical_smiles,
+        "accurate familiar candidate must beat high-sigma wrong candidate (fam ll={}, unfam ll={})",
+        ranked[0].log_likelihood, ranked[1].log_likelihood
+    );
+    assert!(
+        ranked[0].log_likelihood > ranked[1].log_likelihood + 1.0,
+        "expected clear log-likelihood margin from normalized Gaussian penalty"
+    );
+    assert!(
+        ranked[0].posterior_prob > 0.70,
+        "expected familiar candidate to dominate posterior, got {}",
+        ranked[0].posterior_prob
+    );
+
+    // Even at zero residual (z == 0), pure sigma inflation MUST penalize the vague candidate.
+    let mut sim_vague_exact = sim_fam.clone();
+    for p in &mut sim_vague_exact.c13_peaks {
+        p.shift_ppm = obs_c13[0]; // zero residual for single peak check
+        p.sd_ppm = 20.0;
+    }
+    for p in &mut sim_vague_exact.h1_peaks {
+        p.sd_ppm = 3.0;
+    }
+    for p in &mut sim_vague_exact.hsqc_peaks {
+        p.f2_sd_ppm = 3.0;
+        p.f1_sd_ppm = 20.0;
+    }
+    let sc_sharp =
+        score_candidate_against_experiment(&cand_fam, &sim_fam, &obs, &score_cfg).unwrap();
+    let sc_vague =
+        score_candidate_against_experiment(&cand_unfam, &sim_vague_exact, &obs, &score_cfg)
+            .unwrap();
+    assert!(
+        sc_sharp.log_likelihood > sc_vague.log_likelihood,
+        "sharp accurate candidate ({}) must outrank vague inflated-sigma candidate ({})",
+        sc_sharp.log_likelihood,
+        sc_vague.log_likelihood
+    );
+}

@@ -116,6 +116,9 @@ pub struct NmrSignal {
     pub solvent: Option<String>,
     #[serde(default)]
     pub source: ShiftSource,
+    /// Optional per-atom familiarity/OOD metadata (`None` if no familiarity table is loaded).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub familiarity: Option<crate::chem_analyt::familiarity::SignalFamiliarity>,
 }
 
 impl NmrSignal {
@@ -155,6 +158,9 @@ pub struct NmrPrediction {
     pub nucleus: NmrNucleus,
     pub signals: Vec<NmrSignal>,
     pub solvent: String,
+    /// Plain-English warning naming unfamiliar atoms when any signal lies outside training support.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uncertainty_warning: Option<String>,
 }
 
 impl NmrPrediction {
@@ -391,24 +397,26 @@ impl OnmrTables {
 
 #[derive(Debug, Clone)]
 pub struct HeavyAtom {
-    element: String,
-    formal_charge: i8,
-    h_count: u8,
+    pub(crate) element: String,
+    pub(crate) formal_charge: i8,
+    pub(crate) h_count: u8,
 }
 
 #[derive(Debug, Clone)]
 pub struct EnvEdge {
-    to: usize,
-    bond_idx: usize,
-    mark: &'static str,
+    pub(crate) to: usize,
+    #[allow(dead_code)]
+    pub(crate) bond_idx: usize,
+    pub(crate) mark: &'static str,
 }
 
 #[derive(Debug, Clone)]
 pub struct TopologicalEnv {
-    atoms: Vec<HeavyAtom>,
-    bonds: Vec<AnalytBond>,
-    edges: Vec<Vec<EnvEdge>>,
-    labels: Vec<String>,
+    pub(crate) atoms: Vec<HeavyAtom>,
+    pub(crate) bonds: Vec<AnalytBond>,
+    pub(crate) edges: Vec<Vec<EnvEdge>>,
+    #[allow(dead_code)]
+    pub(crate) labels: Vec<String>,
     pub symmetry_class: Vec<usize>,
     pub aromatic: Vec<bool>,
     pub kekule_variable_bonds: Vec<bool>,
@@ -448,7 +456,7 @@ fn is_metal_like(el: &str) -> bool {
 }
 
 /// Non-recursive Tarjan bridge detection on an undirected graph.
-fn iterative_tarjan_bridges(n: usize, bonds: &[AnalytBond]) -> Vec<bool> {
+pub(crate) fn iterative_tarjan_bridges(n: usize, bonds: &[AnalytBond]) -> Vec<bool> {
     let m = bonds.len();
     let mut is_bridge = vec![false; m];
     if n == 0 || m == 0 {
@@ -1724,6 +1732,8 @@ fn gnn_eligible_components(mol: &AnalytMol) -> Vec<(AnalytMol, Vec<usize>)> {
 struct GnnAtomHit {
     mu: f64,
     sd: f64,
+    aleatoric_sd: f64,
+    epistemic_sd: f64,
     is_novel: bool,
 }
 
@@ -1767,6 +1777,8 @@ fn run_gnn_components_single(
                     GnnAtomHit {
                         mu: p.mu_ppm,
                         sd: p.sd_ppm,
+                        aleatoric_sd: p.aleatoric_sd_ppm,
+                        epistemic_sd: p.epistemic_sd_ppm,
                         is_novel,
                     },
                 );
@@ -1788,6 +1800,8 @@ fn run_gnn_components_single(
                         GnnAtomHit {
                             mu: p.mu_ppm,
                             sd: p.sd_ppm,
+                            aleatoric_sd: p.aleatoric_sd_ppm,
+                            epistemic_sd: p.epistemic_sd_ppm,
                             is_novel,
                         },
                     );
@@ -1835,6 +1849,8 @@ fn run_gnn_components_both(
                     GnnAtomHit {
                         mu: p.mu_ppm,
                         sd: p.sd_ppm,
+                        aleatoric_sd: p.aleatoric_sd_ppm,
+                        epistemic_sd: p.epistemic_sd_ppm,
                         is_novel,
                     },
                 );
@@ -1848,6 +1864,8 @@ fn run_gnn_components_both(
                     GnnAtomHit {
                         mu: p.mu_ppm,
                         sd: p.sd_ppm,
+                        aleatoric_sd: p.aleatoric_sd_ppm,
+                        epistemic_sd: p.epistemic_sd_ppm,
                         is_novel,
                     },
                 );
@@ -1869,6 +1887,8 @@ fn run_gnn_components_both(
                         GnnAtomHit {
                             mu: p.mu_ppm,
                             sd: p.sd_ppm,
+                            aleatoric_sd: p.aleatoric_sd_ppm,
+                            epistemic_sd: p.epistemic_sd_ppm,
                             is_novel,
                         },
                     );
@@ -1884,6 +1904,8 @@ fn run_gnn_components_both(
                         GnnAtomHit {
                             mu: p.mu_ppm,
                             sd: p.sd_ppm,
+                            aleatoric_sd: p.aleatoric_sd_ppm,
+                            epistemic_sd: p.epistemic_sd_ppm,
                             is_novel,
                         },
                     );
@@ -2177,6 +2199,7 @@ fn predict_additivity_only(
         nucleus,
         signals: Vec::new(),
         solvent: sol_str,
+        uncertainty_warning: None,
     })
 }
 
@@ -2345,12 +2368,16 @@ fn build_signals(
         let gnn_hit: Option<GnnAtomHit> = gnn_preds.and_then(|m| {
             let mut sum_mu = 0.0;
             let mut sum_sd = 0.0;
+            let mut sum_al = 0.0;
+            let mut sum_ep = 0.0;
             let mut cnt = 0usize;
             let mut any_novel = false;
             for &idx in &atom_group {
                 if let Some(h) = m.get(&idx) {
                     sum_mu += h.mu;
                     sum_sd += h.sd;
+                    sum_al += h.aleatoric_sd;
+                    sum_ep += h.epistemic_sd;
                     any_novel |= h.is_novel;
                     cnt += 1;
                 }
@@ -2359,6 +2386,8 @@ fn build_signals(
                 Some(GnnAtomHit {
                     mu: sum_mu / cnt as f64,
                     sd: sum_sd / cnt as f64,
+                    aleatoric_sd: sum_al / cnt as f64,
+                    epistemic_sd: sum_ep / cnt as f64,
                     is_novel: any_novel,
                 })
             } else {
@@ -2456,10 +2485,36 @@ fn build_signals(
         let mol_atoms: Vec<usize> = atom_group.iter().map(|&i| env.from_mol[i]).collect();
 
         // P2-15 sanity clamps (even when a custom ONMR table supplies out-of-range values).
-        let (shift_ppm, sd_ppm) = match nucleus {
+        let (shift_ppm, mut sd_ppm) = match nucleus {
             NmrNucleus::C13 => (shift_ppm.clamp(-100.0, 300.0), sd_ppm.clamp(0.10, 25.0)),
             NmrNucleus::H1 => (shift_ppm.clamp(-20.0, 25.0), sd_ppm.clamp(0.02, 5.0)),
         };
+
+        // Per-atom familiarity check (never alters shift_ppm; only widens sd_ppm & records warning).
+        let fam_nuc =
+            crate::chem_analyt::familiarity::FamiliarityNucleus::from_nmr_nucleus(nucleus);
+        let familiarity =
+            crate::chem_analyt::familiarity::embedded_familiarity_table().and_then(|tbl| {
+                let rep_mol_idx = *mol_atoms.first()?;
+                let ep = gnn_hit.map(|gh| gh.epistemic_sd);
+                let al = gnn_hit.map(|gh| gh.aleatoric_sd);
+                let af = crate::chem_analyt::familiarity::assess_atom_familiarity_with_table(
+                    _mol,
+                    rep_mol_idx,
+                    fam_nuc,
+                    tbl,
+                    ep,
+                    al,
+                )?;
+                let max_sd = tbl.for_nucleus(fam_nuc).map_or_else(
+                    || fam_nuc.default_max_sigma_ppm(),
+                    |nt| f64::from(nt.max_sigma_ppm),
+                );
+                sd_ppm = crate::chem_analyt::familiarity::widen_sd_ppm(sd_ppm, &af, max_sd);
+                Some(crate::chem_analyt::familiarity::SignalFamiliarity::from(
+                    &af,
+                ))
+            });
 
         signals.push(NmrSignal {
             atoms: mol_atoms,
@@ -2475,15 +2530,35 @@ fn build_signals(
             hose_code: used_code,
             solvent: sig_solvent,
             source,
+            familiarity,
         });
     }
 
     // Sort signals descending (standard NMR downfield -> upfield convention).
     signals.sort_by(|a, b| b.shift_ppm.total_cmp(&a.shift_ppm));
+    let mut warnings: Vec<String> = Vec::new();
+    let fam_nuc = crate::chem_analyt::familiarity::FamiliarityNucleus::from_nmr_nucleus(nucleus);
+    for s in &signals {
+        if let Some(ref f) = s.familiarity {
+            if !f.is_familiar {
+                let reason = f.reason.as_deref().unwrap_or("unfamiliar environment");
+                warnings.push(format!("{} ({fam_nuc}): {reason}", s.group_label));
+            }
+        }
+    }
+    let uncertainty_warning = if warnings.is_empty() {
+        None
+    } else {
+        Some(format!(
+            "unfamiliar chemistry warning (uncertainty widened, not calibrated): {}",
+            warnings.join("; ")
+        ))
+    };
     Ok(NmrPrediction {
         nucleus,
         signals,
         solvent: solvent.to_string(),
+        uncertainty_warning,
     })
 }
 
@@ -9007,6 +9082,8 @@ mod s2_hose_guard_tests {
         let gh = GnnAtomHit {
             mu: 128.0,
             sd: 1.2,
+            aleatoric_sd: 1.0,
+            epistemic_sd: 0.6,
             is_novel: false,
         };
         let hh = HoseLookupHit {
@@ -9056,6 +9133,8 @@ mod s2_hose_guard_tests {
         let gh = GnnAtomHit {
             mu: 120.0,
             sd: 1.0,
+            aleatoric_sd: 0.8,
+            epistemic_sd: 0.6,
             is_novel: false,
         };
         let hh = HoseLookupHit {
@@ -9096,6 +9175,8 @@ mod s2_hose_guard_tests {
         let gh = GnnAtomHit {
             mu: 16.2,
             sd: 1.4,
+            aleatoric_sd: 1.2,
+            epistemic_sd: 0.7,
             is_novel: true,
         };
         let hh = HoseLookupHit {
@@ -9147,6 +9228,8 @@ mod s2_hose_guard_tests {
         let gh = GnnAtomHit {
             mu: 16.2,
             sd: 1.4,
+            aleatoric_sd: 1.2,
+            epistemic_sd: 0.7,
             is_novel: false,
         };
         let hh = HoseLookupHit {

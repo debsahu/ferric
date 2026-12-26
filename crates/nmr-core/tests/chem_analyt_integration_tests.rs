@@ -1895,6 +1895,7 @@ fn test_r2_predict_hardening_quality_provenance_hose_solvent_and_salts() {
         hose_code: String::new(),
         solvent: None,
         source,
+        familiarity: None,
     };
     assert_eq!(
         make_sig(ShiftSource::Gnn, 0, 0.70).quality(NmrNucleus::C13),

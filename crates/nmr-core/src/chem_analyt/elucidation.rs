@@ -1782,7 +1782,11 @@ fn score_1d_experiment(
         if ae > max_err {
             max_err = ae;
         }
-        nll += 0.5 * z * z;
+        // Properly normalized Gaussian NLL (up to constant -0.5*ln(2*pi*min_sigma^2))
+        // so widening uncertainty on an unfamiliar candidate never beats a sharp,
+        // accurate familiar candidate.
+        let sigma = pred[pi].sd_ppm.max(min_sigma);
+        nll += 0.5 * z * z + (sigma / min_sigma).ln();
         residuals_1d.push(PeakResidual1D {
             pred_index: pi,
             obs_index: oi,
@@ -1861,6 +1865,11 @@ fn score_2d_experiment(
     let mut max_err = 0.0f64;
     let mut nll = 0.0;
 
+    let min_sigma_f1 = if is_homo {
+        min_sigma_h1
+    } else {
+        min_sigma_f1_c13
+    };
     for &(pi, oi, z) in &matched.matched_pairs {
         let p = &pred[pi];
         let o = &obs[oi];
@@ -1880,7 +1889,11 @@ fn score_2d_experiment(
         if err_norm > max_err {
             max_err = err_norm;
         }
-        nll += 0.5 * z * z;
+        // Properly normalized 2D Gaussian NLL so inflated uncertainty on an
+        // unfamiliar candidate cannot outrank a sharp, accurate familiar match.
+        let sf2 = p.f2_sd_ppm.max(min_sigma_h1);
+        let sf1 = p.f1_sd_ppm.max(min_sigma_f1);
+        nll += 0.5 * z * z + (sf2 / min_sigma_h1).ln() + (sf1 / min_sigma_f1).ln();
         residuals_2d.push(PeakResidual2D {
             pred_index: pi,
             obs_index: oi,
