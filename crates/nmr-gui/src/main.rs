@@ -1512,6 +1512,7 @@ impl ChemBackendAdapter for CoreChemBackendAdapter {
                     source: s.source.as_str().to_string(),
                     sphere_level: s.sphere_level,
                     quality: qual,
+                    familiarity: s.familiarity.clone(),
                 };
                 (
                     SpectrumSignal1D {
@@ -1542,6 +1543,7 @@ impl ChemBackendAdapter for CoreChemBackendAdapter {
                     source: s.source.as_str().to_string(),
                     sphere_level: s.sphere_level,
                     quality: qual,
+                    familiarity: s.familiarity.clone(),
                 };
                 (
                     SpectrumSignal1D {
@@ -13729,6 +13731,68 @@ impl NmrWorkbenchApp {
         Ok(())
     }
 
+    fn process_pending_conformer_exports(&mut self, ctx: &egui::Context) {
+        let Some(req) = self.octet_app.pending_conformer_save.take() else {
+            return;
+        };
+        let _ = ctx;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let ext = Path::new(&req.filename)
+                .extension()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sdf");
+            let out_p = {
+                let prefix = self.export_prefix.trim();
+                if prefix.is_empty() {
+                    PathBuf::from(format!("ferric_conformers.{ext}"))
+                } else {
+                    let stem = Path::new(prefix).with_extension("");
+                    PathBuf::from(format!("{}_conformers.{ext}", stem.display()))
+                }
+            };
+            match std::fs::write(&out_p, req.content.as_bytes()) {
+                Ok(()) => {
+                    let msg = format!(
+                        "Saved {} ({:.1} KB)",
+                        out_p.display(),
+                        (req.content.len() as f64) / 1024.0
+                    );
+                    self.status_msg = msg.clone();
+                    self.octet_app.status_msg = msg;
+                }
+                Err(e) => {
+                    let msg = format!("Conformer export write error: {e}");
+                    self.status_msg = msg.clone();
+                    self.octet_app.status_msg = msg;
+                }
+            }
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            match Self::trigger_browser_download_with_mime(
+                &req.filename,
+                req.mime,
+                req.content.as_bytes(),
+            ) {
+                Ok(()) => {
+                    let msg = format!(
+                        "Exported {} ({:.1} KB)",
+                        req.filename,
+                        (req.content.len() as f64) / 1024.0
+                    );
+                    self.status_msg = msg.clone();
+                    self.octet_app.status_msg = msg;
+                }
+                Err(e) => {
+                    let msg = format!("Conformer download error: {e}");
+                    self.status_msg = msg.clone();
+                    self.octet_app.status_msg = msg;
+                }
+            }
+        }
+    }
+
     fn process_pending_small_mol_dossier_exports(&mut self, ctx: &egui::Context) {
         let want_html = self.stack1d_panel.pending_export_dossier_html;
         let want_pdf = self.stack1d_panel.pending_export_dossier_pdf;
@@ -20754,6 +20818,7 @@ impl NmrWorkbenchApp {
         }
         if std::mem::take(&mut self.stack1d_panel.pending_model_load_request) {
             self.web_models.ensure_small_molecule_models(ctx);
+            self.web_models.ensure_familiarity_model(ctx);
         }
         // M3: Keep badge loading indicator in sync with actual download state.
         self.stack1d_panel.model_download_in_flight = self
@@ -20772,6 +20837,16 @@ impl NmrWorkbenchApp {
                     if ev.ok {
                         need_small_mol_refresh = true;
                         self.status_msg = "Loaded GNN + HOSE small-molecule NMR models".to_string();
+                    } else {
+                        let raw = ev.detail.as_deref().unwrap_or("");
+                        self.status_msg = short_failure_summary(ev.key, raw);
+                    }
+                }
+                WebModelKey::Familiarity => {
+                    if ev.ok {
+                        need_small_mol_refresh = true;
+                        need_hetero_refresh = true;
+                        self.status_msg = "Loaded chemistry familiarity table".to_string();
                     } else {
                         let raw = ev.detail.as_deref().unwrap_or("");
                         self.status_msg = short_failure_summary(ev.key, raw);
@@ -25087,9 +25162,11 @@ impl eframe::App for NmrWorkbenchApp {
         self.poll_web_models(&ctx);
         if self.stack1d_panel.pending_predict_1d_request.is_some() {
             self.web_models.ensure_small_molecule_models(&ctx);
+            self.web_models.ensure_familiarity_model(&ctx);
         }
         self.handle_pending_predict_1d_request();
         self.process_pending_small_mol_dossier_exports(&ctx);
+        self.process_pending_conformer_exports(&ctx);
         self.drain_1d_undo_into_journal();
         self.maybe_run_debounced_project_autosave(now_ms);
     }
@@ -25984,6 +26061,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
         is_tablet: bool,
     ) -> (egui::Rect, Option<egui::Rect>, Option<egui::Rect>) {
         self.web_models.ensure_small_molecule_models(ui.ctx());
+        self.web_models.ensure_familiarity_model(ui.ctx());
         self.web_models
             .ensure_hetero_models_for_scene(&self.octet_app.scene, ui.ctx());
         if is_tablet {
@@ -26076,6 +26154,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
 
     fn draw_mobile_octet_2d_view(&mut self, ui: &mut egui::Ui) -> egui::Rect {
         self.web_models.ensure_small_molecule_models(ui.ctx());
+        self.web_models.ensure_familiarity_model(ui.ctx());
         self.web_models
             .ensure_hetero_models_for_scene(&self.octet_app.scene, ui.ctx());
         self.draw_mobile_octet_2d_canvas(ui)
@@ -26083,6 +26162,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
 
     fn draw_mobile_chem_1d_qnmr_view(&mut self, ui: &mut egui::Ui) {
         self.web_models.ensure_small_molecule_models(ui.ctx());
+        self.web_models.ensure_familiarity_model(ui.ctx());
         self.web_models
             .ensure_hetero_models_for_scene(&self.octet_app.scene, ui.ctx());
         self.draw_mobile_chem_1d_qnmr(ui);
@@ -26180,6 +26260,7 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
 
     fn draw_elucidation_view(&mut self, ui: &mut egui::Ui) {
         self.web_models.ensure_small_molecule_models(ui.ctx());
+        self.web_models.ensure_familiarity_model(ui.ctx());
         if self.elucidation_panel.active_tab == ElucidationTab::Heteronuclei {
             self.web_models
                 .ensure_hetero_models_for_smiles(&self.elucidation_panel.hetero_smiles, ui.ctx());
@@ -28127,6 +28208,7 @@ impl NmrWorkbenchApp {
         // 5. 1D Suite `Predict 1H / 13C` quick request bridge (uses current Octet scene when SMILES blank; fail-closed otherwise)
         if self.stack1d_panel.pending_predict_1d_request.is_some() {
             self.web_models.ensure_small_molecule_models(ctx);
+            self.web_models.ensure_familiarity_model(ctx);
         }
         self.handle_pending_predict_1d_request();
 

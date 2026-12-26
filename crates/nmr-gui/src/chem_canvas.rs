@@ -10,8 +10,15 @@ use std::f64::consts::PI;
 
 use eframe::egui;
 use nmr_core::chem_analyt;
+use nmr_core::chem_analyt::conformer_gen::{
+    conformer_to_sdf_block, conformer_to_xyz, generate_conformers, ConformerGenConfig,
+    MAX_CONFORMER_GEN_COUNT,
+};
+use nmr_core::chem_analyt::conformer_shifts::DEFAULT_TEMPERATURE_K;
+use nmr_core::chem_analyt::familiarity::SignalFamiliarity;
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
-    assess_hetero_calibration, predict_all_heteronucleus_shifts_in_solvent, HeteroShiftPrediction,
+    assess_hetero_calibration_with_warning, predict_all_heteronucleus_shifts_in_solvent,
+    HeteroShiftPrediction,
 };
 use nmr_core::chem_analyt::{AnalytAtom, AnalytBond, AnalytMol};
 use nmr_core::chem_assign::AutoAssign1DResult;
@@ -208,6 +215,7 @@ pub struct SignalPredictionMeta {
     pub source: String,
     pub sphere_level: usize,
     pub quality: String,
+    pub familiarity: Option<SignalFamiliarity>,
 }
 
 impl Default for SignalPredictionMeta {
@@ -217,8 +225,73 @@ impl Default for SignalPredictionMeta {
             source: "additivity".to_string(),
             sphere_level: 0,
             quality: "medium".to_string(),
+            familiarity: None,
         }
     }
+}
+
+/// Output format for the 3D conformer generator modal (`SDF` or `XYZ`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ConformerExportFormat {
+    #[default]
+    Sdf,
+    Xyz,
+}
+
+impl ConformerExportFormat {
+    pub const ALL: [Self; 2] = [Self::Sdf, Self::Xyz];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Sdf => "SDF",
+            Self::Xyz => "XYZ",
+        }
+    }
+
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Sdf => "sdf",
+            Self::Xyz => "xyz",
+        }
+    }
+
+    pub const fn mime_type(self) -> &'static str {
+        match self {
+            Self::Sdf => "chemical/x-mdl-sdfile;charset=utf-8",
+            Self::Xyz => "chemical/x-xyz;charset=utf-8",
+        }
+    }
+}
+
+/// Summary and serialized exports produced by the pure-Rust 3D conformer generator.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ConformerGenSummary {
+    pub conformer_count: usize,
+    pub converged_count: usize,
+    pub pruned_duplicates: usize,
+    pub lowest_energy_kcal_mol: f64,
+    pub boltzmann_n_eff: f64,
+    pub temperature_k: f64,
+    pub sdf_text: String,
+    pub xyz_text: String,
+}
+
+impl ConformerGenSummary {
+    pub fn text_for(&self, fmt: ConformerExportFormat) -> &str {
+        match fmt {
+            ConformerExportFormat::Sdf => &self.sdf_text,
+            ConformerExportFormat::Xyz => &self.xyz_text,
+        }
+    }
+}
+
+/// Pending file save request emitted by the 3D conformers modal so the host handles native
+/// filesystem writes or `wasm32` Blob downloads without pulling `std::fs` into `chem_canvas`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingConformerSave {
+    pub filename: String,
+    pub mime: &'static str,
+    pub content: String,
 }
 
 pub type PredictedSignalWithMeta = (SpectrumSignal1D, SignalPredictionMeta);
@@ -481,7 +554,15 @@ pub struct ChemDrawPanel {
     pub cached_1h_meta: Vec<SignalPredictionMeta>,
     pub cached_13c_meta: Vec<SignalPredictionMeta>,
     pub cached_hetero_shifts: Vec<HeteroShiftPrediction>,
-    pub cached_hetero_cal_note: &'static str,
+    pub cached_hetero_cal_note: String,
+    pub cached_hetero_is_calibrated: bool,
+    pub show_conformers_modal: bool,
+    pub conformer_count_target: usize,
+    pub conformer_seed: u64,
+    pub conformer_export_format: ConformerExportFormat,
+    pub conformer_summary: Option<ConformerGenSummary>,
+    pub conformer_error: Option<String>,
+    pub pending_conformer_save: Option<PendingConformerSave>,
     pub prediction_solvent: String,
     pub pending_send_to_1d: Option<SceneSpectrum1D>,
     pub experimental_spectra: Vec<SceneSpectrum1D>,
@@ -574,7 +655,15 @@ impl ChemDrawPanel {
             cached_1h_meta: Vec::new(),
             cached_13c_meta: Vec::new(),
             cached_hetero_shifts: Vec::new(),
-            cached_hetero_cal_note: HETERO_RULE_NOTE,
+            cached_hetero_cal_note: HETERO_RULE_NOTE.to_string(),
+            cached_hetero_is_calibrated: false,
+            show_conformers_modal: false,
+            conformer_count_target: 8,
+            conformer_seed: 0,
+            conformer_export_format: ConformerExportFormat::Sdf,
+            conformer_summary: None,
+            conformer_error: None,
+            pending_conformer_save: None,
             prediction_solvent: "CDCl3".to_string(),
             pending_send_to_1d: None,
             experimental_spectra: Vec::new(),
@@ -1239,7 +1328,7 @@ impl ChemDrawPanel {
         );
         let (h1, h1_meta): (Vec<_>, Vec<_>) = h1_pairs.into_iter().unzip();
         let (c13, c13_meta): (Vec<_>, Vec<_>) = c13_pairs.into_iter().unzip();
-        let (hetero_shifts, hetero_cal_note) =
+        let (hetero_shifts, hetero_is_cal, hetero_cal_note) =
             predict_hetero_shifts_for_scene(&active_scene, &self.prediction_solvent);
         Self {
             scene: self.scene.clone(),
@@ -1289,6 +1378,14 @@ impl ChemDrawPanel {
             cached_13c_meta: c13_meta,
             cached_hetero_shifts: hetero_shifts,
             cached_hetero_cal_note: hetero_cal_note,
+            cached_hetero_is_calibrated: hetero_is_cal,
+            show_conformers_modal: self.show_conformers_modal,
+            conformer_count_target: self.conformer_count_target,
+            conformer_seed: self.conformer_seed,
+            conformer_export_format: self.conformer_export_format,
+            conformer_summary: self.conformer_summary.clone(),
+            conformer_error: self.conformer_error.clone(),
+            pending_conformer_save: None,
             prediction_solvent: self.prediction_solvent.clone(),
             pending_send_to_1d: self.pending_send_to_1d.clone(),
             experimental_spectra: self.experimental_spectra.clone(),
@@ -1348,10 +1445,11 @@ impl ChemDrawPanel {
         self.cached_1h_meta = h1_meta;
         self.cached_13c = c13;
         self.cached_13c_meta = c13_meta;
-        let (hetero_shifts, hetero_cal_note) =
+        let (hetero_shifts, hetero_is_cal, hetero_cal_note) =
             predict_hetero_shifts_for_scene(&active_scene, &self.prediction_solvent);
         self.cached_hetero_shifts = hetero_shifts;
         self.cached_hetero_cal_note = hetero_cal_note;
+        self.cached_hetero_is_calibrated = hetero_is_cal;
         self.scene_dirty = false;
         self.pending_live_predict = false;
         self.pending_predict_since_s = None;
@@ -2102,6 +2200,7 @@ impl ChemDrawPanel {
 
         self.draw_template_gallery_modal(&ctx);
         self.draw_io_modal(&ctx);
+        self.draw_conformers_modal(&ctx);
         if self.show_hotkey_legend {
             self.draw_hotkey_legend_window_in_rect(&ctx, full_rect);
         }
@@ -2829,6 +2928,10 @@ impl ChemDrawPanel {
                     if self.show_io_modal {
                         self.refresh_export_buffer();
                     }
+                    ui.close();
+                }
+                if ui.button("Generate 3D Conformers (SDF/XYZ)").clicked() {
+                    self.generate_3d_conformers();
                     ui.close();
                 }
             });
@@ -3942,7 +4045,11 @@ impl ChemDrawPanel {
         }
         let max_lines = 4usize;
         let mut lines = Vec::with_capacity(max_lines + 2);
-        let note = self.cached_hetero_cal_note;
+        let note = self.cached_hetero_cal_note.as_str();
+        let any_unfam = self
+            .cached_hetero_shifts
+            .iter()
+            .any(|p| p.familiarity.as_ref().is_some_and(|f| !f.is_familiar));
         lines.push(format!(
             "Heteronuclear Shifts ({}) — {note}",
             self.cached_hetero_shifts.len()
@@ -3958,8 +4065,15 @@ impl ChemDrawPanel {
                     .collect::<Vec<_>>()
                     .join(", ")
             };
+            let fam_tag = match pred.familiarity.as_ref() {
+                Some(f) if !f.is_familiar => {
+                    format!("  [UNFAMILIAR ×{:.1} σ]", f.sigma_multiplier)
+                }
+                Some(f) if f.insufficient_data => "  [LOW DEV DATA]".to_string(),
+                _ => String::new(),
+            };
             lines.push(format!(
-                "{}: {:.1} ± {:.1} ppm  [{}]  ({})",
+                "{}: {:.1} ± {:.1} ppm  [{}]  ({}){fam_tag}",
                 pred.nucleus.as_str(),
                 pred.shift_ppm,
                 pred.sigma_ppm,
@@ -3975,7 +4089,11 @@ impl ChemDrawPanel {
         }
         let font = egui::FontId::proportional(11.0);
         let text_col = egui::Color32::from_rgb(15, 23, 42);
-        let header_col = egui::Color32::from_rgb(15, 118, 110);
+        let header_col = if self.cached_hetero_is_calibrated && !any_unfam {
+            egui::Color32::from_rgb(15, 118, 110)
+        } else {
+            egui::Color32::from_rgb(180, 83, 9)
+        };
         let galleys: Vec<_> = lines
             .into_iter()
             .enumerate()
@@ -4012,7 +4130,7 @@ impl ChemDrawPanel {
         clipped.rect_stroke(
             strip_rect,
             egui::CornerRadius::same(5),
-            egui::Stroke::new(1.0, egui::Color32::from_rgb(15, 118, 110)),
+            egui::Stroke::new(1.0, header_col),
             egui::StrokeKind::Inside,
         );
         let mut y = strip_rect.top() + pad;
@@ -4223,6 +4341,23 @@ impl ChemDrawPanel {
                                     .size(11.0),
                                 );
                             }
+                            ui.separator();
+                        }
+
+                        ui.label(egui::RichText::new("3D Conformers").strong().size(11.0));
+                        if ui.button("Generate 3D Conformers (SDF/XYZ)").clicked() {
+                            self.generate_3d_conformers();
+                        }
+                        if let Some(ref summary) = self.conformer_summary {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} conf | E₀ {:.2} kcal/mol | N_eff {:.2}",
+                                    summary.conformer_count,
+                                    summary.lowest_energy_kcal_mol,
+                                    summary.boltzmann_n_eff
+                                ))
+                                .size(11.0),
+                            );
                         }
                     });
             },
@@ -4282,11 +4417,59 @@ impl ChemDrawPanel {
                     });
                 });
 
-                let (sigs, ppm_min, ppm_max) = match self.nmr_tab {
-                    NmrViewTab::Proton1H => (&self.cached_1h, 0.0, 12.0),
-                    NmrViewTab::Carbon13C => (&self.cached_13c, 0.0, 220.0),
+                let (sigs, metas, ppm_min, ppm_max, nuc_lbl) = match self.nmr_tab {
+                    NmrViewTab::Proton1H => {
+                        (&self.cached_1h, &self.cached_1h_meta, 0.0, 12.0, "1H")
+                    }
+                    NmrViewTab::Carbon13C => {
+                        (&self.cached_13c, &self.cached_13c_meta, 0.0, 220.0, "13C")
+                    }
                 };
-                let plot_h = (height - 46.0).max(56.0);
+                let mut unfam_alerts: Vec<String> = Vec::new();
+                let mut has_insuff_data = false;
+                for (sig, meta) in sigs.iter().zip(metas.iter()) {
+                    if let Some(ref f) = meta.familiarity {
+                        if !f.is_familiar {
+                            let reason = f.reason.as_deref().unwrap_or("unfamiliar environment");
+                            unfam_alerts.push(format!(
+                                "{nuc_lbl} {:.2} ppm (±{:.2}, ×{:.1} σ): {reason}",
+                                sig.ppm, meta.sd_ppm, f.sigma_multiplier
+                            ));
+                        } else if f.insufficient_data {
+                            has_insuff_data = true;
+                        }
+                    }
+                }
+                let mut extra_h = 0.0_f32;
+                if !unfam_alerts.is_empty() {
+                    let msg = format!(
+                        "Unfamiliar chemistry warning — uncertainty widened (not calibrated): {}",
+                        unfam_alerts.join("; ")
+                    );
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(254, 243, 199))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(180, 83, 9)))
+                        .corner_radius(egui::CornerRadius::same(3))
+                        .inner_margin(egui::Margin::symmetric(6, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(msg)
+                                    .size(10.5)
+                                    .color(egui::Color32::from_rgb(120, 53, 15)),
+                            );
+                        });
+                    extra_h += 24.0;
+                } else if has_insuff_data {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{nuc_lbl}: insufficient dev data — uncertainty not calibrated"
+                        ))
+                        .size(10.5)
+                        .color(egui::Color32::from_rgb(180, 83, 9)),
+                    );
+                    extra_h += 16.0;
+                }
+                let plot_h = (height - 46.0 - extra_h).max(48.0);
                 let (plot_rect, _) = ui.allocate_exact_size(
                     egui::vec2(ui.available_width(), plot_h),
                     egui::Sense::hover(),
@@ -4304,6 +4487,28 @@ impl ChemDrawPanel {
                     egui::StrokeKind::Inside,
                 );
                 draw_mini_spectrum_sticks(&painter, plot_rect, sigs, ppm_min, ppm_max);
+                if !unfam_alerts.is_empty() {
+                    ui.horizontal_wrapped(|ui| {
+                        for (sig, meta) in sigs.iter().zip(metas.iter()) {
+                            if let Some(ref f) = meta.familiarity {
+                                if !f.is_familiar {
+                                    let reason =
+                                        f.reason.as_deref().unwrap_or("unfamiliar environment");
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{:.2} ppm ±{:.2} Unfamiliar (×{:.1} σ)",
+                                            sig.ppm, meta.sd_ppm, f.sigma_multiplier
+                                        ))
+                                        .size(10.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(180, 83, 9)),
+                                    )
+                                    .on_hover_text(reason);
+                                }
+                            }
+                        }
+                    });
+                }
             },
         );
     }
@@ -4397,6 +4602,213 @@ impl ChemDrawPanel {
         }
         if do_import {
             self.import_from_buffer();
+        }
+    }
+
+    /// Generate a deterministic 3D conformer ensemble for the active molecule subgraph using
+    /// the pure-Rust distance-geometry + UFF-inspired force-field engine and open the modal.
+    pub fn generate_3d_conformers(&mut self) {
+        self.show_conformers_modal = true;
+        self.conformer_error = None;
+        let sel: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
+        let (active_scene, _, _) =
+            extract_active_molecule_subgraph(&self.scene, &sel, self.active_molecule_index);
+        if active_scene.atoms.is_empty() {
+            self.conformer_summary = None;
+            self.conformer_error =
+                Some("Active molecule is empty; draw or load a structure first.".to_string());
+            self.status_msg = "3D conformer generation failed: empty molecule.".to_string();
+            return;
+        }
+        let amol = active_scene_to_analyt_mol(&active_scene);
+        let n_conf = self
+            .conformer_count_target
+            .clamp(1, MAX_CONFORMER_GEN_COUNT);
+        let cfg = ConformerGenConfig {
+            n_conformers: n_conf,
+            max_attempts: (n_conf * 3).max(24),
+            seed: self.conformer_seed,
+            temperature_k: DEFAULT_TEMPERATURE_K,
+            ..ConformerGenConfig::default()
+        };
+        match generate_conformers(&amol, &cfg) {
+            Ok(gen) => {
+                let conformers = &gen.ensemble.conformers;
+                if conformers.is_empty() {
+                    self.conformer_summary = None;
+                    self.conformer_error = Some("No valid 3D conformers converged.".to_string());
+                    self.status_msg = "3D conformer generation produced 0 conformers.".to_string();
+                    return;
+                }
+                let lowest_e = conformers
+                    .iter()
+                    .map(|c| c.energy_kcal_mol)
+                    .fold(f64::INFINITY, f64::min);
+                let weights = gen
+                    .ensemble
+                    .boltzmann_weights(DEFAULT_TEMPERATURE_K)
+                    .unwrap_or_else(|_| vec![1.0 / (conformers.len() as f64); conformers.len()]);
+                let sum_w2: f64 = weights.iter().map(|w| w * w).sum();
+                let n_eff = if sum_w2 > 0.0 && sum_w2.is_finite() {
+                    1.0 / sum_w2
+                } else {
+                    1.0
+                };
+                let title_base = if self.name_or_smiles_input.trim().is_empty() {
+                    "ferric_mol"
+                } else {
+                    self.name_or_smiles_input.trim()
+                };
+                let mut sdf_text = String::new();
+                let mut xyz_text = String::new();
+                for (idx, conf) in conformers.iter().enumerate() {
+                    let title = format!("{title_base}_conf{}", idx + 1);
+                    sdf_text.push_str(&conformer_to_sdf_block(&title, conf));
+                    xyz_text.push_str(&conformer_to_xyz(conf));
+                }
+                self.status_msg = format!(
+                    "Generated {} 3D conformer(s) (lowest E = {:.2} kcal/mol, Boltzmann N_eff = {:.2}).",
+                    conformers.len(),
+                    lowest_e,
+                    n_eff
+                );
+                self.conformer_summary = Some(ConformerGenSummary {
+                    conformer_count: conformers.len(),
+                    converged_count: gen.converged_count,
+                    pruned_duplicates: gen.pruned_duplicates,
+                    lowest_energy_kcal_mol: lowest_e,
+                    boltzmann_n_eff: n_eff,
+                    temperature_k: DEFAULT_TEMPERATURE_K,
+                    sdf_text,
+                    xyz_text,
+                });
+            }
+            Err(e) => {
+                self.conformer_summary = None;
+                self.conformer_error = Some(format!("3D conformer generation failed: {e}"));
+                self.status_msg = format!("3D conformer generation failed: {e}");
+            }
+        }
+    }
+
+    pub fn draw_conformers_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_conformers_modal {
+            return;
+        }
+        let mut open = self.show_conformers_modal;
+        let mut regenerate = false;
+        let mut copy_payload: Option<(&'static str, String)> = None;
+        let mut save_payload: Option<PendingConformerSave> = None;
+
+        egui::Window::new("3D Conformers (SDF/XYZ)")
+            .open(&mut open)
+            .default_size([560.0, 420.0])
+            .show(ctx, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Target:");
+                    ui.add(
+                        egui::DragValue::new(&mut self.conformer_count_target)
+                            .range(1..=MAX_CONFORMER_GEN_COUNT)
+                            .speed(1),
+                    );
+                    ui.label("Seed:");
+                    ui.add(egui::DragValue::new(&mut self.conformer_seed).speed(1));
+                    if ui.button("Regenerate").clicked() {
+                        regenerate = true;
+                    }
+                });
+                ui.separator();
+
+                if let Some(ref err) = self.conformer_error {
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(254, 243, 199))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(180, 83, 9)))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(err)
+                                    .color(egui::Color32::from_rgb(120, 53, 15)),
+                            );
+                        });
+                    return;
+                }
+
+                let Some(ref summary) = self.conformer_summary else {
+                    ui.label("No 3D conformers generated yet.");
+                    return;
+                };
+
+                egui::Grid::new("conformer_summary_grid")
+                    .num_columns(2)
+                    .spacing([16.0, 4.0])
+                    .show(ui, |ui| {
+                        ui.label(egui::RichText::new("Conformers:").strong());
+                        ui.label(format!(
+                            "{} (converged: {}, pruned: {})",
+                            summary.conformer_count,
+                            summary.converged_count,
+                            summary.pruned_duplicates
+                        ));
+                        ui.end_row();
+                        ui.label(egui::RichText::new("Lowest Energy:").strong());
+                        ui.label(format!("{:.2} kcal/mol", summary.lowest_energy_kcal_mol));
+                        ui.end_row();
+                        ui.label(egui::RichText::new("Boltzmann N_eff:").strong());
+                        ui.label(format!(
+                            "{:.2} (at {:.2} K)",
+                            summary.boltzmann_n_eff, summary.temperature_k
+                        ));
+                        ui.end_row();
+                    });
+                ui.add_space(6.0);
+
+                ui.horizontal(|ui| {
+                    for fmt in ConformerExportFormat::ALL {
+                        ui.selectable_value(&mut self.conformer_export_format, fmt, fmt.label());
+                    }
+                    ui.separator();
+                    let fmt = self.conformer_export_format;
+                    let fmt_lbl = fmt.label();
+                    if ui.button(format!("Copy {fmt_lbl}")).clicked() {
+                        copy_payload = Some((fmt_lbl, summary.text_for(fmt).to_string()));
+                    }
+                    if ui.button(format!("Save {fmt_lbl}")).clicked() {
+                        let filename = format!("ferric_conformers.{}", fmt.extension());
+                        save_payload = Some(PendingConformerSave {
+                            filename,
+                            mime: fmt.mime_type(),
+                            content: summary.text_for(fmt).to_string(),
+                        });
+                    }
+                });
+                ui.separator();
+
+                let mut preview = summary.text_for(self.conformer_export_format).to_string();
+                egui::ScrollArea::vertical()
+                    .id_salt("conformer_export_preview")
+                    .show(ui, |ui| {
+                        ui.add(
+                            egui::TextEdit::multiline(&mut preview)
+                                .font(egui::TextStyle::Monospace)
+                                .desired_rows(12)
+                                .desired_width(f32::INFINITY)
+                                .interactive(false),
+                        );
+                    });
+            });
+
+        self.show_conformers_modal = open;
+        if regenerate {
+            self.generate_3d_conformers();
+        }
+        if let Some((fmt_lbl, text)) = copy_payload {
+            ctx.copy_text(text);
+            self.status_msg = format!("Copied {fmt_lbl} conformers to clipboard.");
+        }
+        if let Some(req) = save_payload {
+            self.status_msg = format!("Queued {} for saving.", req.filename);
+            self.pending_conformer_save = Some(req);
         }
     }
 }
@@ -4688,6 +5100,7 @@ fn analyt_pred_to_signals_with_meta(
                 quality: chem_analyt::nmr_predict::signal_quality(s, pred.nucleus)
                     .as_str()
                     .to_string(),
+                familiarity: s.familiarity.clone(),
             };
             (sig, meta)
         })
@@ -4785,22 +5198,22 @@ fn active_scene_to_analyt_mol(scene: &RenderScene) -> AnalytMol {
 fn predict_hetero_shifts_for_scene(
     scene: &RenderScene,
     solvent: &str,
-) -> (Vec<HeteroShiftPrediction>, &'static str) {
+) -> (Vec<HeteroShiftPrediction>, bool, String) {
     let has_exotic = scene
         .atoms
         .iter()
         .any(|a| matches!(a.label.as_str(), "F" | "P" | "B" | "Si"));
     if !has_exotic {
-        return (Vec::new(), HETERO_RULE_NOTE);
+        return (Vec::new(), false, HETERO_RULE_NOTE.to_string());
     }
     let amol = active_scene_to_analyt_mol(scene);
     if amol.atoms.is_empty() {
-        return (Vec::new(), HETERO_RULE_NOTE);
+        return (Vec::new(), false, HETERO_RULE_NOTE.to_string());
     }
     let preds =
         predict_all_heteronucleus_shifts_in_solvent(&amol, Some(solvent)).unwrap_or_default();
-    let (_, note) = assess_hetero_calibration(&amol, &preds, true);
-    (preds, note)
+    let (is_cal, note) = assess_hetero_calibration_with_warning(&amol, &preds, true);
+    (preds, is_cal, note)
 }
 
 fn scene_to_chem_mol(scene: &RenderScene) -> chem_mol::graph::Molecule {
@@ -5574,5 +5987,143 @@ mod tests {
         // Disabled -> unchanged.
         let raw = snap_mol_vector([0.0, 0.0], [ang.cos(), ang.sin()], 30.0, false);
         assert!((raw[0] - ang.cos()).abs() < 1e-9);
+    }
+
+    fn collect_rendered_text(shapes: &[egui::epaint::ClippedShape]) -> Vec<String> {
+        fn walk(shape: &egui::epaint::Shape, out: &mut Vec<String>) {
+            match shape {
+                egui::epaint::Shape::Text(t) => out.push(t.galley.job.text.clone()),
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        for cs in shapes {
+            walk(&cs.shape, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn conformer_generation_modal_renders_summary_and_exports() {
+        let mut panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        panel.conformer_count_target = 4;
+        panel.conformer_seed = 42;
+        panel.generate_3d_conformers();
+
+        assert!(panel.show_conformers_modal);
+        assert!(panel.conformer_error.is_none());
+        let summary = panel
+            .conformer_summary
+            .as_ref()
+            .expect("conformer summary should be populated");
+        assert!(summary.conformer_count >= 1);
+        assert!(summary.lowest_energy_kcal_mol.is_finite());
+        assert!(summary.boltzmann_n_eff.is_finite() && summary.boltzmann_n_eff >= 1.0);
+        assert!(summary.sdf_text.contains("$$$$"));
+        assert!(summary.xyz_text.contains("energy_kcal_mol="));
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    panel.draw_conformers_modal(ui.ctx());
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(
+            texts.contains("3D Conformers (SDF/XYZ)"),
+            "modal title missing: {texts}"
+        );
+        assert!(
+            texts.contains("Lowest Energy:"),
+            "lowest energy label missing: {texts}"
+        );
+        assert!(
+            texts.contains("Boltzmann N_eff:"),
+            "Boltzmann N_eff label missing: {texts}"
+        );
+        assert!(
+            texts.contains("Copy SDF"),
+            "Copy SDF button missing: {texts}"
+        );
+        assert!(
+            texts.contains("Save SDF"),
+            "Save SDF button missing: {texts}"
+        );
+    }
+
+    #[test]
+    fn unfamiliar_chemistry_warning_surfaces_in_1d_nmr_panel() {
+        let mut panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        panel.show_bottom_nmr_panel = true;
+        panel.nmr_tab = NmrViewTab::Proton1H;
+        // Ensure at least one signal carries an explicit unfamiliar familiarity flag.
+        if panel.cached_1h.is_empty() {
+            panel.cached_1h.push(SpectrumSignal1D {
+                ppm: 5.50,
+                multiplicity: "s".to_string(),
+                couplings_hz: Vec::new(),
+                integral: 1.0,
+                atom_indices: vec![0],
+                assignment_label: Some("1H".to_string()),
+            });
+            panel.cached_1h_meta.push(SignalPredictionMeta::default());
+        }
+        panel.cached_1h_meta[0].sd_ppm = 1.25;
+        panel.cached_1h_meta[0].familiarity = Some(SignalFamiliarity {
+            is_familiar: false,
+            score: 0.0,
+            support_r1: 0,
+            support_r2: 0,
+            sigma_multiplier: 2.5,
+            reason: Some("unseen F-N bond environment".to_string()),
+            insufficient_data: false,
+        });
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    panel.draw_bottom_nmr_panel(ui, 180.0);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(
+            texts.contains("Unfamiliar chemistry warning"),
+            "missing unfamiliar warning banner: {texts}"
+        );
+        assert!(
+            texts.contains("unseen F-N bond environment"),
+            "missing plain-English reason: {texts}"
+        );
+        assert!(
+            texts.contains("Unfamiliar (×2.5 σ)"),
+            "missing widened multiplier badge: {texts}"
+        );
+        assert!(
+            !texts.contains("(calibrated)") && texts.contains("not calibrated"),
+            "unfamiliar signal must never be labeled calibrated: {texts}"
+        );
     }
 }

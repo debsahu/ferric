@@ -24,6 +24,7 @@ pub const KNOWN_MODEL_BYTES: &[(&str, u64)] = &[
     ("nmr_gnn_v2.bin", 5_429_070),
     ("nmr_hose_v2.onmr", 2_003_464),
     ("nmr_train_scaffolds_v2.bin", 59_872),
+    ("nmr_familiarity_v1.bin", 171_280),
     ("nmr_gnn_19f_v1.bin", 1_637_213),
     ("nmr_gnn_31p_v1.bin", 1_208_859),
     ("nmr_gnn_11b_v1.bin", 924_442),
@@ -221,6 +222,8 @@ pub fn render_centered_loading_overlay(
 pub enum WebModelKey {
     /// Core 1H/13C predictor bundle (`nmr_gnn_v2.bin`, `nmr_hose_v2.onmr`, `nmr_train_scaffolds_v2.bin`).
     SmallMoleculeSuite,
+    /// Per-atom chemistry familiarity table (`nmr_familiarity_v1.bin`).
+    Familiarity,
     /// `19F` heteronuclear `NMRexp` GNN bundle (`nmr_gnn_19f_v1.bin`).
     HeteroF19,
     /// `31P` heteronuclear `NMRexp` GNN bundle (`nmr_gnn_31p_v1.bin`).
@@ -244,6 +247,7 @@ impl WebModelKey {
     pub const fn display_label(self) -> &'static str {
         match self {
             Self::SmallMoleculeSuite => "Small-Molecule NMR Models",
+            Self::Familiarity => "Chemistry Familiarity Table",
             Self::HeteroF19 => "19F NMRexp GNN Model",
             Self::HeteroP31 => "31P NMRexp GNN Model",
             Self::HeteroB11 => "11B NMRexp GNN Model",
@@ -254,6 +258,7 @@ impl WebModelKey {
     pub const fn short_nucleus_label(self) -> &'static str {
         match self {
             Self::SmallMoleculeSuite => "Model",
+            Self::Familiarity => "Familiarity",
             Self::HeteroF19 => "19F model",
             Self::HeteroP31 => "31P model",
             Self::HeteroB11 => "11B model",
@@ -265,6 +270,14 @@ impl WebModelKey {
 /// Concise, user-readable failure message (never embeds raw 64-character SHA digests).
 pub fn short_failure_summary(key: WebModelKey, err: &str) -> String {
     let cancelled = err.to_ascii_lowercase().contains("cancelled");
+    if key == WebModelKey::Familiarity {
+        return if cancelled {
+            "Familiarity check download cancelled — unfamiliar-chemistry check unavailable"
+                .to_string()
+        } else {
+            "Familiarity check download failed — unfamiliar-chemistry check unavailable".to_string()
+        };
+    }
     let prefix = key.short_nucleus_label();
     if cancelled {
         format!("{prefix} download cancelled — showing rule-based shifts")
@@ -401,7 +414,7 @@ impl WebModelManager {
         let hidden = self.hidden_dismissed_chips.lock().ok();
         map.iter()
             .filter_map(|(&key, st)| match (key, st) {
-                (WebModelKey::SmallMoleculeSuite, _) => None,
+                (WebModelKey::SmallMoleculeSuite | WebModelKey::Familiarity, _) => None,
                 (_, WebModelLoadState::Dismissed) => {
                     if hidden.as_ref().is_some_and(|h| h.contains(&key)) {
                         None
@@ -479,8 +492,10 @@ impl WebModelManager {
         };
         let hidden = self.hidden_dismissed_chips.lock().ok();
         map.iter().any(|(&key, st)| {
-            !matches!(key, WebModelKey::SmallMoleculeSuite)
-                && matches!(st, WebModelLoadState::Dismissed)
+            !matches!(
+                key,
+                WebModelKey::SmallMoleculeSuite | WebModelKey::Familiarity
+            ) && matches!(st, WebModelLoadState::Dismissed)
                 && !hidden.as_ref().is_some_and(|h| h.contains(&key))
         })
     }
@@ -617,6 +632,20 @@ impl WebModelManager {
         #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
         {
             self.start_if_idle(WebModelKey::SmallMoleculeSuite, ctx);
+        }
+        #[cfg(not(all(target_arch = "wasm32", not(feature = "embedded-models"))))]
+        {
+            let _ = ctx;
+        }
+    }
+
+    /// Ensure the per-atom chemistry familiarity table (`nmr_familiarity_v1.bin`) is loaded
+    /// (no-op unless compiled for `wasm32` without `embedded-models`; respects `Dismissed` &
+    /// `Failed`). Gracefully leaves `embedded_familiarity_table()` returning `None` until ready.
+    pub fn ensure_familiarity_model(&self, ctx: &egui::Context) {
+        #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
+        {
+            self.start_if_idle(WebModelKey::Familiarity, ctx);
         }
         #[cfg(not(all(target_arch = "wasm32", not(feature = "embedded-models"))))]
         {
@@ -814,8 +843,9 @@ pub fn is_web_model_failure_status(msg: &str) -> bool {
     if trimmed.is_empty() {
         return false;
     }
-    const ALL_KEYS: [WebModelKey; 5] = [
+    const ALL_KEYS: [WebModelKey; 6] = [
         WebModelKey::SmallMoleculeSuite,
+        WebModelKey::Familiarity,
         WebModelKey::HeteroF19,
         WebModelKey::HeteroP31,
         WebModelKey::HeteroB11,
@@ -1114,10 +1144,12 @@ pub fn detect_hetero_nuclei_in_symbols<'a>(
 
 #[cfg(all(target_arch = "wasm32", not(feature = "embedded-models")))]
 fn is_key_already_registered(key: WebModelKey) -> bool {
+    use nmr_core::chem_analyt::familiarity::is_familiarity_table_loaded;
     use nmr_core::chem_analyt::heteronuclei_nmrexp::is_hetero_gnn_loaded;
     use nmr_core::chem_analyt::nmr_predict::is_small_mol_ml_available;
     match key {
         WebModelKey::SmallMoleculeSuite => is_small_mol_ml_available(),
+        WebModelKey::Familiarity => is_familiarity_table_loaded(),
         WebModelKey::HeteroF19 => is_hetero_gnn_loaded(HeteroNucleus::F19),
         WebModelKey::HeteroP31 => is_hetero_gnn_loaded(HeteroNucleus::P31),
         WebModelKey::HeteroB11 => is_hetero_gnn_loaded(HeteroNucleus::B11),
@@ -1235,6 +1267,43 @@ async fn fetch_and_register_key(
             register_train_scaffolds_v2_bytes(&scaf)?;
             Ok(())
         }
+        WebModelKey::Familiarity => {
+            use nmr_core::chem_analyt::familiarity::{
+                is_familiarity_table_loaded, register_familiarity_table_bytes,
+            };
+            if is_familiarity_table_loaded() {
+                return Ok(());
+            }
+            let filename = "nmr_familiarity_v1.bin";
+            let entry = manifest.get(filename);
+            let known_bytes = entry
+                .map(|e| e.bytes)
+                .filter(|&b| b > 0)
+                .or_else(|| known_model_uncompressed_bytes(filename));
+            let url = model_fetch_url(filename, entry);
+            let bytes = fetch_bytes_streaming(
+                &url,
+                known_bytes,
+                ctx,
+                cancel_flag,
+                abort_signal,
+                |loaded, total| {
+                    mgr.update_progress_if_current(
+                        key,
+                        attempt_id,
+                        key.display_label().to_string(),
+                        loaded,
+                        total.map(|t| t.max(loaded)),
+                    );
+                },
+            )
+            .await?;
+            if cancel_flag.load(Ordering::Relaxed) {
+                return Err("Download cancelled".to_string());
+            }
+            verify_manifest_sha256(filename, &bytes, entry)?;
+            register_familiarity_table_bytes(&bytes)
+        }
         WebModelKey::HeteroF19
         | WebModelKey::HeteroP31
         | WebModelKey::HeteroB11
@@ -1244,7 +1313,7 @@ async fn fetch_and_register_key(
                 WebModelKey::HeteroP31 => (HeteroNucleus::P31, "nmr_gnn_31p_v1.bin"),
                 WebModelKey::HeteroB11 => (HeteroNucleus::B11, "nmr_gnn_11b_v1.bin"),
                 WebModelKey::HeteroSi29 => (HeteroNucleus::Si29, "nmr_gnn_29si_v1.bin"),
-                WebModelKey::SmallMoleculeSuite => unreachable!(),
+                WebModelKey::SmallMoleculeSuite | WebModelKey::Familiarity => unreachable!(),
             };
             if is_hetero_gnn_loaded(nucleus) {
                 return Ok(());
@@ -1492,6 +1561,25 @@ mod tests {
             known_model_uncompressed_bytes("nmr_gnn_19f_v1.bin"),
             Some(1_637_213)
         );
+        assert_eq!(
+            known_model_uncompressed_bytes("nmr_familiarity_v1.bin"),
+            Some(171_280)
+        );
+        assert_eq!(
+            short_failure_summary(WebModelKey::Familiarity, "HTTP 404"),
+            "Familiarity check download failed — unfamiliar-chemistry check unavailable"
+        );
+        assert!(is_web_model_failure_status(
+            "Familiarity check download failed — unfamiliar-chemistry check unavailable"
+        ));
+        assert!(is_web_model_failure_status(
+            "Familiarity check download cancelled — unfamiliar-chemistry check unavailable"
+        ));
+        let fam_mgr = WebModelManager::new();
+        fam_mgr
+            .inject_test_state_for_layout(WebModelKey::Familiarity, WebModelLoadState::Dismissed);
+        assert!(!fam_mgr.has_any_dismissed_hetero());
+        assert!(fam_mgr.dismissed_hetero_models().is_empty());
         let syms = ["C", "H", "F", "P", "F", "Si", "O"];
         let found = detect_hetero_nuclei_in_symbols(syms.into_iter());
         assert_eq!(
