@@ -1,0 +1,3853 @@
+//! Clean-room pure-Rust 3D molecular conformer generation using Distance Geometry,
+//! 4D metric-matrix embedding, torsion-informed optimization, UFF-inspired analytic
+//! force-field minimization, and Horn (1987) quaternion Kabsch alignment.
+//!
+//! All algorithms are pure `f64`, deterministic for a given seed, zero external
+//! dependencies beyond `serde`, and `wasm32-unknown-unknown` clean.
+//!
+//! # Clean-Room Literature Provenance
+//! - Crippen, G. M. & Havel, T. F., *Distance Geometry and Molecular Conformation*
+//!   (Research Studies Press / Wiley, 1988) (triangle bounds smoothing, 4D metric-matrix
+//!   embedding, chiral signed-volume constraints).
+//! - Blaney, J. M. & Dixon, J. S., *Rev. Comput. Chem.* **1994**, 5, 299–335
+//!   (distance-geometry bounds matrix setup and metrization).
+//! - Riniker, S. & Landrum, G. A., *J. Chem. Inf. Model.* **2015**, 55, 2562–2574
+//!   (experimental torsion-angle preference concepts for small-molecule conformer search).
+//! - Rappé, A. K., Casewit, C. J., Colwell, K. S., Goddard, W. A. III & Skiff, W. M.,
+//!   *J. Am. Chem. Soc.* **1992**, 114, 10024–10035 (UFF-inspired bond, angle, torsion,
+//!   out-of-plane, and Lennard-Jones 12-6 force-field terms).
+//! - Horn, B. K. P., *J. Opt. Soc. Am. A* **1987**, 4, 629–642
+//!   (closed-form 4×4 quaternion eigensystem for optimal rigid-body RMSD alignment).
+
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::f64::consts::PI;
+
+use crate::chem_analyt::conformer_shifts::{
+    AnisotropicGroup3D, AnisotropicGroupKind, AromaticRing3D, Atom3D, Bond3D, Conformer3D,
+    ConformerEnsemble, ConformerShiftError, DEFAULT_ALKENE_ANISO_PPM_A3, DEFAULT_TEMPERATURE_K,
+};
+use crate::chem_analyt::{
+    atomic_number, AnalytMol, AtomStereoTag, BondStereoTag, SMILES_BRACKET_H_SENTINEL,
+};
+
+/// Maximum allowed explicit atom count (heavy atoms + explicit hydrogens).
+pub const MAX_CONFORMER_GEN_ATOMS: usize = 256;
+
+/// Maximum allowed number of retained conformers per generated ensemble.
+pub const MAX_CONFORMER_GEN_COUNT: usize = 64;
+
+/// Configuration parameters for [`generate_conformers`] and [`generate_conformers_from_smiles`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ConformerGenConfig {
+    /// Target number of deduplicated conformers to return.
+    pub n_conformers: usize,
+    /// Number of independent distance-geometry embedding attempts.
+    pub max_attempts: usize,
+    /// Deterministic PRNG seed (`SplitMix64`).
+    pub seed: u64,
+    /// Heavy-atom RMSD threshold (`Å`) below which higher-energy conformers are pruned.
+    pub rmsd_threshold_a: f64,
+    /// Maximum energy window (`kcal/mol`) above the lowest-energy conformer.
+    pub energy_window_kcal_mol: f64,
+    /// Maximum L-BFGS iterations during Stage 2 force-field minimization.
+    pub max_ff_iters: usize,
+    /// Temperature (`K`) recorded for Boltzmann context.
+    pub temperature_k: f64,
+}
+
+impl Default for ConformerGenConfig {
+    fn default() -> Self {
+        Self {
+            n_conformers: 8,
+            max_attempts: 24,
+            seed: 0,
+            rmsd_threshold_a: 0.35,
+            energy_window_kcal_mol: 5.0,
+            max_ff_iters: 180,
+            temperature_k: DEFAULT_TEMPERATURE_K,
+        }
+    }
+}
+
+/// Generated 3D conformer ensemble together with atom-index mappings between heavy atoms
+/// and explicit hydrogens inside each [`Conformer3D`].
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GeneratedConformerEnsemble {
+    pub ensemble: ConformerEnsemble,
+    /// Maps each heavy-atom index `0..n_heavy` to its 3D atom index in `Conformer3D::atoms`.
+    pub heavy_to_3d: Vec<usize>,
+    /// For each heavy-atom index `0..n_heavy`, lists 3D atom indices of directly bonded `H` atoms.
+    pub heavy_attached_h: Vec<Vec<usize>>,
+    /// Number of embedding attempts that converged with valid stereochemistry and finite geometry.
+    pub converged_count: usize,
+    /// Number of valid conformers pruned due to RMSD deduplication or energy window.
+    pub pruned_duplicates: usize,
+}
+
+// ============================================================================
+// 1. Deterministic PRNG (SplitMix64)
+// ============================================================================
+
+#[derive(Clone, Debug)]
+struct SplitMix64 {
+    state: u64,
+}
+
+impl SplitMix64 {
+    #[inline]
+    fn new(seed: u64) -> Self {
+        Self { state: seed }
+    }
+
+    #[inline]
+    fn next_u64(&mut self) -> u64 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Uniform `f64` in `[0.0, 1.0)`.
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        ((self.next_u64() >> 11) as f64) * (1.0 / ((1u64 << 53) as f64))
+    }
+
+    /// Uniform `f64` in `[-1.0, 1.0]`.
+    #[inline]
+    fn next_signed(&mut self) -> f64 {
+        2.0 * self.next_f64() - 1.0
+    }
+}
+
+// ============================================================================
+// 2. Internal Molecular Graph & Force-Field Topology
+// ============================================================================
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Hybridization {
+    Terminal,
+    Sp,
+    Sp2,
+    Sp3,
+    Aromatic,
+}
+
+#[derive(Clone, Debug)]
+struct MolBond {
+    a: usize,
+    b: usize,
+    order: u8,
+    aromatic: bool,
+    stereo: BondStereoTag,
+    is_amide: bool,
+    is_ester_co: bool,
+    in_ring: bool,
+    smallest_ring: Option<usize>,
+    r0: f64,
+    k_stretch: f64,
+}
+
+#[derive(Clone, Debug)]
+struct AngleTerm {
+    i: usize, // end 1
+    j: usize, // center
+    k: usize, // end 2
+    theta0: f64,
+    k_bend: f64,
+    is_linear: bool,
+}
+
+#[derive(Clone, Debug)]
+struct TorsionTerm {
+    i: usize,
+    j: usize,
+    k: usize,
+    l: usize,
+    /// Multiplicity `n` in `0.5 * v * (1 + s * cos(n * phi))`.
+    n: f64,
+    /// Sign `+1.0` (maximum at 0°) or `-1.0` (minimum at 0°).
+    s: f64,
+    /// Barrier height `kcal/mol`.
+    v: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ImproperTerm {
+    center: usize,
+    a: usize,
+    b: usize,
+    c: usize,
+    k_oop: f64,
+}
+
+#[derive(Clone, Debug)]
+struct ChiralConstraint {
+    /// Ordered 4 neighbors `[p0, p1, p2, p3]` such that `sign * V(p0,p1,p2,p3) > 0`.
+    /// `V = ((p2 - p1) x (p3 - p1)) . (p0 - p1)`.
+    nbs: [usize; 4],
+    /// `+1.0` for CCW (`@`), `-1.0` for CW (`@@`).
+    target_sign: f64,
+    min_volume: f64,
+}
+
+#[derive(Clone, Debug)]
+struct DoubleBondStereo {
+    u: usize,
+    v: usize,
+    u_ref: usize,
+    v_ref: usize,
+    /// `true` => cis (`~0°`), `false` => trans (`~180°`).
+    is_cis: bool,
+}
+
+#[derive(Clone, Debug)]
+struct NonBondedPair {
+    i: usize,
+    j: usize,
+    r_min: f64,
+    eps: f64,
+    scale: f64, // 0.5 for 1-4, 1.0 for >=1-5
+}
+
+#[derive(Clone, Debug)]
+struct AromaticRingInfo {
+    /// Ordered ring perimeter atom indices in 3D coordinates.
+    atoms: Vec<usize>,
+    intensity_factor: f64,
+}
+
+#[derive(Clone, Debug)]
+struct AnisoGroupSpec {
+    kind: AnisotropicGroupKind,
+    a: usize,
+    b: usize,
+    /// Third substituent for plane normal (carbonyl / alkene).
+    c: Option<usize>,
+}
+
+#[derive(Clone, Debug)]
+struct ExpandedMol {
+    n_total: usize,
+    elements: Vec<String>,
+    formal_charges: Vec<i8>,
+    bonds: Vec<MolBond>,
+    angles: Vec<AngleTerm>,
+    torsions: Vec<TorsionTerm>,
+    impropers: Vec<ImproperTerm>,
+    chirals: Vec<ChiralConstraint>,
+    ez_bonds: Vec<DoubleBondStereo>,
+    nb_pairs: Vec<NonBondedPair>,
+    aromatic_rings: Vec<AromaticRingInfo>,
+    aniso_specs: Vec<AnisoGroupSpec>,
+    heavy_to_3d: Vec<usize>,
+    heavy_attached_h: Vec<Vec<usize>>,
+    topo_dist: Vec<u8>, // shortest-path bond distance (capped at 5)
+    lower_bounds: Vec<f64>,
+    upper_bounds: Vec<f64>,
+    lower_bounds_sq: Vec<f64>,
+    upper_bounds_sq: Vec<f64>,
+    bounds_relaxed: bool,
+}
+
+// ============================================================================
+// 3. Public API
+// ============================================================================
+
+/// Generate a deterministic, deduplicated, energy-windowed 3D conformer ensemble from an
+/// [`AnalytMol`] graph with explicit-H expansion, stereochemical preservation, and automatic
+/// [`AromaticRing3D`] / [`AnisotropicGroup3D`] annotations.
+pub fn generate_conformers(
+    mol: &AnalytMol,
+    cfg: &ConformerGenConfig,
+) -> Result<GeneratedConformerEnsemble, ConformerShiftError> {
+    validate_config(cfg)?;
+    if mol.atoms.is_empty() {
+        return Err(ConformerShiftError::EmptyInput(
+            "input molecule has no atoms".to_string(),
+        ));
+    }
+
+    let em = build_expanded_mol(mol)?;
+    let n = em.n_total;
+
+    // Trivial single-atom molecule.
+    if n == 1 {
+        let conf = build_conformer_3d(&em, &[0.0, 0.0, 0.0], 0.0, "conf_0")?;
+        return Ok(GeneratedConformerEnsemble {
+            ensemble: ConformerEnsemble::new(vec![conf]),
+            heavy_to_3d: em.heavy_to_3d,
+            heavy_attached_h: em.heavy_attached_h,
+            converged_count: 1,
+            pruned_duplicates: 0,
+        });
+    }
+
+    let attempts = cfg.max_attempts.max(cfg.n_conformers).max(1);
+    let mut candidates: Vec<(f64, Vec<f64>)> = Vec::new();
+    let mut converged_count = 0usize;
+
+    let stage1_iters = if n <= 60 { 40 } else { 38 };
+    let stage2_iters = cfg.max_ff_iters;
+
+    // Keep track of whether the molecule has rotatable degrees of freedom.
+    for attempt in 0..attempts {
+        let mut rng = SplitMix64::new(
+            cfg.seed
+                .wrapping_add((attempt as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)),
+        );
+
+        let coords4 = sample_and_embed_4d(&em, &mut rng);
+        let mut coords4 = coords4;
+
+        // If >50% of chiral constraints start inverted, reflect x axis to start on right enantiomer.
+        if !em.chirals.is_empty() {
+            let mut wrong = 0usize;
+            for ch in &em.chirals {
+                let vol = chiral_signed_volume_4d(&coords4, ch.nbs);
+                if vol * ch.target_sign < 0.0 {
+                    wrong += 1;
+                }
+            }
+            if wrong * 2 > em.chirals.len() {
+                for i in 0..n {
+                    coords4[4 * i] = -coords4[4 * i];
+                }
+            }
+        }
+
+        // Stage 1a: loose 4th-dim collapse with bounds + chirality + planarity.
+        run_lbfgs_stage1(&em, &mut coords4, stage1_iters / 2 + 1, 0.12);
+        // Stage 1b: stronger 4th-dim collapse into 3D space.
+        run_lbfgs_stage1(&em, &mut coords4, stage1_iters / 2 + 1, 2.50);
+
+        let mut coords3 = vec![0.0_f64; 3 * n];
+        for i in 0..n {
+            coords3[3 * i] = coords4[4 * i];
+            coords3[3 * i + 1] = coords4[4 * i + 1];
+            coords3[3 * i + 2] = coords4[4 * i + 2];
+        }
+
+        // If a single chiral center is inverted right before Stage 2, try reflecting coords3.
+        if !em.chirals.is_empty() && !verify_chirality(&em, &coords3) {
+            let mut flipped = coords3.clone();
+            for i in 0..n {
+                flipped[3 * i] = -flipped[3 * i];
+            }
+            if verify_chirality(&em, &flipped) {
+                coords3 = flipped;
+            }
+        }
+
+        // Stage 2: UFF-inspired 3D minimization with exact analytic gradients.
+        let chiral_w = if em.bounds_relaxed { 220.0 } else { 350.0 };
+        let inv_sqrt_dim = 1.0 / ((3 * n) as f64).sqrt();
+        let gnorm = run_lbfgs_stage2(&em, &mut coords3, stage2_iters, chiral_w, 1.0);
+        // Only restart L-BFGS if a small molecule still has a very large RMS residual gradient.
+        if gnorm * inv_sqrt_dim > 4.0 && em.n_total <= 40 {
+            let _ = run_lbfgs_stage2(&em, &mut coords3, stage2_iters / 2, chiral_w, 1.0);
+        }
+
+        // If any chiral center flipped or clash remains, run one gentle recovery pass.
+        if (!em.chirals.is_empty() && !verify_chirality(&em, &coords3))
+            || (!em.ez_bonds.is_empty() && !verify_ez(&em, &coords3))
+        {
+            run_lbfgs_stage2(&em, &mut coords3, stage2_iters / 2 + 20, 900.0, 1.5);
+        }
+
+        if !coords3.iter().all(|v| v.is_finite()) {
+            continue;
+        }
+        if !em.chirals.is_empty() && !verify_chirality(&em, &coords3) {
+            continue;
+        }
+        if !em.ez_bonds.is_empty() && !verify_ez(&em, &coords3) {
+            continue;
+        }
+
+        // Reject severe non-bonded clashes unless the skeleton is heavily strained.
+        let min_nb = min_nonbonded_dist(&em, &coords3);
+        let clash_floor = if em.bounds_relaxed { 0.85 } else { 1.05 };
+        if min_nb < clash_floor {
+            continue;
+        }
+
+        let energy = evaluate_ff_energy_only(&em, &coords3);
+        if !energy.is_finite() {
+            continue;
+        }
+
+        converged_count += 1;
+        candidates.push((energy, coords3));
+
+        // Early exit when we already collected plenty of converged candidates and
+        // already ran at least max(n_conformers, 8) attempts? Wait: better to run all
+        // requested attempts up to cfg.max_attempts for maximum conformational diversity,
+        // unless n is large and we already have 2x target unique-like samples.
+        if n > 80 && converged_count >= cfg.n_conformers * 2 && attempt + 1 >= cfg.n_conformers {
+            break;
+        }
+    }
+
+    if candidates.is_empty() {
+        return Err(ConformerShiftError::InvalidGeometry(
+            "no conformer attempts converged with valid stereochemistry and clash-free geometry"
+                .to_string(),
+        ));
+    }
+
+    // Sort ascending by force-field energy.
+    candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+    let e_min = candidates[0].0;
+    let heavy_indices = &em.heavy_to_3d;
+
+    // Align to lowest-energy conformer and deduplicate by heavy-atom Kabsch RMSD + energy window.
+    let mut kept: Vec<(f64, Vec<f64>)> = Vec::with_capacity(cfg.n_conformers);
+    let mut pruned_duplicates = 0usize;
+
+    let ref_coords = center_coords_on_subset(&candidates[0].1, heavy_indices);
+    kept.push((candidates[0].0, ref_coords));
+
+    for (e, mut c) in candidates.into_iter().skip(1) {
+        if e - e_min > cfg.energy_window_kcal_mol {
+            pruned_duplicates += 1;
+            continue;
+        }
+        let mut is_dup = false;
+        let mut aligned_to_ref = None;
+        for (idx, (_, prev_c)) in kept.iter().enumerate() {
+            let (rmsd, aligned) = kabsch_align_coords(&c, prev_c, heavy_indices);
+            if idx == 0 {
+                aligned_to_ref = Some(aligned);
+            }
+            if rmsd < cfg.rmsd_threshold_a {
+                is_dup = true;
+                break;
+            }
+        }
+        if is_dup {
+            pruned_duplicates += 1;
+            continue;
+        }
+        if let Some(al) = aligned_to_ref {
+            c = al;
+        }
+        kept.push((e, c));
+        if kept.len() >= cfg.n_conformers {
+            break;
+        }
+    }
+
+    let mut conformers = Vec::with_capacity(kept.len());
+    for (idx, (e, coords)) in kept.into_iter().enumerate() {
+        let rel_e = (e - e_min).max(0.0);
+        let conf = build_conformer_3d(&em, &coords, rel_e, &format!("conf_{idx}"))?;
+        conformers.push(conf);
+    }
+
+    Ok(GeneratedConformerEnsemble {
+        ensemble: ConformerEnsemble::new(conformers),
+        heavy_to_3d: em.heavy_to_3d,
+        heavy_attached_h: em.heavy_attached_h,
+        converged_count,
+        pruned_duplicates,
+    })
+}
+
+/// Parse a SMILES string and generate a 3D conformer ensemble using [`generate_conformers`].
+pub fn generate_conformers_from_smiles(
+    smiles: &str,
+    cfg: &ConformerGenConfig,
+) -> Result<(AnalytMol, GeneratedConformerEnsemble), ConformerShiftError> {
+    let mol = AnalytMol::from_smiles(smiles)
+        .map_err(|e| ConformerShiftError::InvalidGeometry(format!("SMILES parse error: {e}")))?;
+    let ens = generate_conformers(&mol, cfg)?;
+    Ok((mol, ens))
+}
+
+/// Compute heavy-atom optimal rigid-body RMSD (`Å`) between two conformers using
+/// Horn's (1987) closed-form 4×4 quaternion eigensystem.
+pub fn kabsch_rmsd_heavy(a: &Conformer3D, b: &Conformer3D, heavy_indices: &[usize]) -> f64 {
+    let mut ca = Vec::with_capacity(heavy_indices.len() * 3);
+    let mut cb = Vec::with_capacity(heavy_indices.len() * 3);
+    for &idx in heavy_indices {
+        if idx >= a.atoms.len() || idx >= b.atoms.len() {
+            return f64::NAN;
+        }
+        let pa = a.atoms[idx].coords_angstrom;
+        let pb = b.atoms[idx].coords_angstrom;
+        ca.push(pa[0]);
+        ca.push(pa[1]);
+        ca.push(pa[2]);
+        cb.push(pb[0]);
+        cb.push(pb[1]);
+        cb.push(pb[2]);
+    }
+    let idxs: Vec<usize> = (0..heavy_indices.len()).collect();
+    horn_kabsch_rmsd_and_transform(&ca, &cb, &idxs).0
+}
+
+/// Format a [`Conformer3D`] as a standard V2000 SDF / Molblock string terminated by `$$$$`.
+pub fn conformer_to_sdf_block(name: &str, conf: &Conformer3D) -> String {
+    let mut out = String::with_capacity(conf.atoms.len() * 80 + conf.bonds.len() * 24 + 160);
+    let clean_name = name.replace(['\r', '\n'], " ");
+    out.push_str(&clean_name);
+    out.push('\n');
+    out.push_str("  FERRIC  3D          0  0  0  0  0  0  0  0999 V2000\n");
+    out.push('\n');
+    out.push_str(&format!(
+        "{:>3}{:>3}  0  0  0  0  0  0  0  0999 V2000\n",
+        conf.atoms.len(),
+        conf.bonds.len()
+    ));
+    for atom in &conf.atoms {
+        let [x, y, z] = atom.coords_angstrom;
+        let chg_code = match atom.formal_charge.unwrap_or(0) {
+            3 => 1,
+            2 => 2,
+            1 => 3,
+            -1 => 5,
+            -2 => 6,
+            -3 => 7,
+            _ => 0,
+        };
+        out.push_str(&format!(
+            "{x:>10.4}{y:>10.4}{z:>10.4} {:<3} 0{chg_code:>3}  0  0  0  0  0  0  0  0  0  0\n",
+            atom.element
+        ));
+    }
+    for bond in &conf.bonds {
+        let bo = if bond.aromatic {
+            4
+        } else {
+            bond.order.clamp(1, 3)
+        };
+        out.push_str(&format!(
+            "{:>3}{:>3}{:>3}  0  0  0  0\n",
+            bond.atom_a + 1,
+            bond.atom_b + 1,
+            bo
+        ));
+    }
+    out.push_str("M  END\n");
+    out.push_str(&format!(
+        "> <ENERGY_KCAL_MOL>\n{:.4}\n\n$$$$\n",
+        conf.energy_kcal_mol
+    ));
+    out
+}
+
+/// Format a [`Conformer3D`] as a standard XYZ coordinate file string.
+pub fn conformer_to_xyz(conf: &Conformer3D) -> String {
+    let mut out = String::with_capacity(conf.atoms.len() * 48 + 64);
+    out.push_str(&format!("{}\n", conf.atoms.len()));
+    out.push_str(&format!(
+        "{} energy_kcal_mol={:.4}\n",
+        conf.id, conf.energy_kcal_mol
+    ));
+    for atom in &conf.atoms {
+        let [x, y, z] = atom.coords_angstrom;
+        out.push_str(&format!(
+            "{:<2} {:>12.6} {:>12.6} {:>12.6}\n",
+            atom.element, x, y, z
+        ));
+    }
+    out
+}
+
+// ============================================================================
+// 4. Configuration Validation & Conformer3D Assembly
+// ============================================================================
+
+fn validate_config(cfg: &ConformerGenConfig) -> Result<(), ConformerShiftError> {
+    if cfg.n_conformers == 0 || cfg.n_conformers > MAX_CONFORMER_GEN_COUNT {
+        return Err(ConformerShiftError::InvalidParameter(format!(
+            "n_conformers must be in 1..={MAX_CONFORMER_GEN_COUNT}, got {}",
+            cfg.n_conformers
+        )));
+    }
+    if cfg.max_attempts == 0 {
+        return Err(ConformerShiftError::InvalidParameter(
+            "max_attempts must be >= 1".to_string(),
+        ));
+    }
+    if !cfg.rmsd_threshold_a.is_finite() || cfg.rmsd_threshold_a < 0.0 {
+        return Err(ConformerShiftError::InvalidParameter(
+            "rmsd_threshold_a must be finite and >= 0".to_string(),
+        ));
+    }
+    if !cfg.energy_window_kcal_mol.is_finite() || cfg.energy_window_kcal_mol <= 0.0 {
+        return Err(ConformerShiftError::InvalidParameter(
+            "energy_window_kcal_mol must be finite and > 0".to_string(),
+        ));
+    }
+    if !cfg.temperature_k.is_finite() || cfg.temperature_k <= 0.0 {
+        return Err(ConformerShiftError::InvalidTemperature(format!(
+            "temperature_k must be finite and > 0, got {}",
+            cfg.temperature_k
+        )));
+    }
+    Ok(())
+}
+
+fn build_conformer_3d(
+    em: &ExpandedMol,
+    coords: &[f64],
+    energy_kcal_mol: f64,
+    id: &str,
+) -> Result<Conformer3D, ConformerShiftError> {
+    let n = em.n_total;
+    let mut atoms = Vec::with_capacity(n);
+    for i in 0..n {
+        let mut atom = Atom3D::new(
+            em.elements[i].clone(),
+            [coords[3 * i], coords[3 * i + 1], coords[3 * i + 2]],
+            i,
+        );
+        if em.formal_charges[i] != 0 {
+            atom = atom.with_formal_charge(em.formal_charges[i]);
+        }
+        atoms.push(atom);
+    }
+
+    let bonds: Vec<Bond3D> = em
+        .bonds
+        .iter()
+        .map(|b| {
+            if b.aromatic {
+                Bond3D::aromatic(b.a, b.b, b.order)
+            } else {
+                Bond3D::new(b.a, b.b, b.order)
+            }
+        })
+        .collect();
+
+    let mut aromatic_rings = Vec::with_capacity(em.aromatic_rings.len());
+    for ring in &em.aromatic_rings {
+        let verts: Vec<[f64; 3]> = ring
+            .atoms
+            .iter()
+            .map(|&idx| atoms[idx].coords_angstrom)
+            .collect();
+        if let Ok(r3d) =
+            AromaticRing3D::from_vertices(verts, ring.intensity_factor, ring.atoms.clone())
+        {
+            aromatic_rings.push(r3d);
+        }
+    }
+
+    let mut anisotropic_groups = Vec::with_capacity(em.aniso_specs.len());
+    for spec in &em.aniso_specs {
+        let pa = atoms[spec.a].coords_angstrom;
+        let pb = atoms[spec.b].coords_angstrom;
+        match spec.kind {
+            AnisotropicGroupKind::Carbonyl => {
+                if let Some(ci) = spec.c {
+                    let pc = atoms[ci].coords_angstrom;
+                    if let Ok(g) =
+                        AnisotropicGroup3D::carbonyl_from_atoms(pa, pb, pc, vec![spec.a, spec.b])
+                    {
+                        anisotropic_groups.push(g);
+                    }
+                }
+            }
+            AnisotropicGroupKind::Alkyne => {
+                if let Ok(g) = AnisotropicGroup3D::alkyne_from_atoms(pa, pb, vec![spec.a, spec.b]) {
+                    anisotropic_groups.push(g);
+                }
+            }
+            AnisotropicGroupKind::Alkene => {
+                if let Some(ci) = spec.c {
+                    let pc = atoms[ci].coords_angstrom;
+                    let center = [
+                        0.5 * (pa[0] + pb[0]),
+                        0.5 * (pa[1] + pb[1]),
+                        0.5 * (pa[2] + pb[2]),
+                    ];
+                    let normal = v3_cross(v3_sub(pb, pa), v3_sub(pc, pa));
+                    if v3_norm(normal) > 1e-9 {
+                        if let Ok(g) = AnisotropicGroup3D::new(
+                            AnisotropicGroupKind::Alkene,
+                            center,
+                            normal,
+                            DEFAULT_ALKENE_ANISO_PPM_A3,
+                            vec![spec.a, spec.b],
+                        ) {
+                            anisotropic_groups.push(g);
+                        }
+                    }
+                }
+            }
+            AnisotropicGroupKind::Custom => {}
+        }
+    }
+
+    let conf = Conformer3D {
+        id: id.to_string(),
+        energy_kcal_mol,
+        atoms,
+        bonds,
+        aromatic_rings,
+        anisotropic_groups,
+    };
+    conf.validate()?;
+    Ok(conf)
+}
+
+// ============================================================================
+// 5. Explicit-H Expansion, Perception & Bounds Matrix Construction
+// ============================================================================
+
+fn is_hydrogen_el(el: &str) -> bool {
+    matches!(el, "H" | "D" | "T")
+}
+
+fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftError> {
+    let n_orig = mol.atoms.len();
+
+    // Order heavy atoms first (0..n_heavy), then explicit H (from input), then added implicit H.
+    let mut heavy_orig = Vec::with_capacity(n_orig);
+    let mut exp_h_orig = Vec::new();
+    for (i, a) in mol.atoms.iter().enumerate() {
+        if is_hydrogen_el(&a.element) {
+            exp_h_orig.push(i);
+        } else {
+            heavy_orig.push(i);
+        }
+    }
+    let n_heavy = heavy_orig.len();
+    let mut orig_to_3d = vec![0usize; n_orig];
+
+    let mut elements = Vec::with_capacity(n_orig * 2);
+    let mut z_nums = Vec::with_capacity(n_orig * 2);
+    let mut formal_charges = Vec::with_capacity(n_orig * 2);
+
+    for (new_idx, &old_idx) in heavy_orig.iter().enumerate() {
+        orig_to_3d[old_idx] = new_idx;
+        let el = &mol.atoms[old_idx].element;
+        elements.push(el.clone());
+        z_nums.push(atomic_number(el));
+        formal_charges.push(mol.atoms[old_idx].formal_charge);
+    }
+    for &old_idx in &exp_h_orig {
+        let new_idx = elements.len();
+        orig_to_3d[old_idx] = new_idx;
+        elements.push("H".to_string());
+        z_nums.push(1);
+        formal_charges.push(mol.atoms[old_idx].formal_charge);
+    }
+
+    // Track explicit H attached to each heavy atom.
+    let mut heavy_attached_h: Vec<Vec<usize>> = vec![Vec::new(); n_heavy];
+    for b in &mol.bonds {
+        let ua = orig_to_3d[b.a];
+        let ub = orig_to_3d[b.b];
+        if ua < n_heavy && ub >= n_heavy {
+            heavy_attached_h[ua].push(ub);
+        } else if ub < n_heavy && ua >= n_heavy {
+            heavy_attached_h[ub].push(ua);
+        }
+    }
+
+    // Track the first added implicit H index per original heavy atom for SMILES_BRACKET_H_SENTINEL.
+    let mut first_added_h: Vec<Option<usize>> = vec![None; n_orig];
+    let mut raw_bonds: Vec<(usize, usize, u8, bool, BondStereoTag)> =
+        Vec::with_capacity(mol.bonds.len() + n_orig);
+
+    for b in &mol.bonds {
+        if b.a < n_orig && b.b < n_orig && b.a != b.b {
+            raw_bonds.push((
+                orig_to_3d[b.a],
+                orig_to_3d[b.b],
+                b.order.clamp(1, 3),
+                b.aromatic,
+                b.stereo,
+            ));
+        }
+    }
+
+    for (h_pos, &old_idx) in heavy_orig.iter().enumerate() {
+        let ih = mol.implicit_h_count(old_idx) as usize;
+        if elements.len() + ih > MAX_CONFORMER_GEN_ATOMS {
+            return Err(ConformerShiftError::InvalidParameter(format!(
+                "molecule exceeds MAX_CONFORMER_GEN_ATOMS ({MAX_CONFORMER_GEN_ATOMS}) after explicit-H expansion"
+            )));
+        }
+        for k in 0..ih {
+            let h_idx = elements.len();
+            if k == 0 {
+                first_added_h[old_idx] = Some(h_idx);
+            }
+            elements.push("H".to_string());
+            z_nums.push(1);
+            formal_charges.push(0);
+            heavy_attached_h[h_pos].push(h_idx);
+            raw_bonds.push((h_pos, h_idx, 1, false, BondStereoTag::None));
+        }
+    }
+
+    let n_total = elements.len();
+    if n_total > MAX_CONFORMER_GEN_ATOMS {
+        return Err(ConformerShiftError::InvalidParameter(format!(
+            "molecule has {n_total} explicit atoms, exceeding MAX_CONFORMER_GEN_ATOMS ({MAX_CONFORMER_GEN_ATOMS})"
+        )));
+    }
+
+    let mut adj: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_total];
+    for (bi, &(a, b, _, _, _)) in raw_bonds.iter().enumerate() {
+        adj[a].push((b, bi));
+        adj[b].push((a, bi));
+    }
+
+    // Ring & aromaticity perception on original AnalytMol (mapped to 3D indices).
+    let (arom_atom_flags_orig, arom_bond_flags_orig) = mol.perceive_aromaticity_flags();
+    let mut is_arom_atom = vec![false; n_total];
+    for (old_idx, &flag) in arom_atom_flags_orig.iter().enumerate() {
+        is_arom_atom[orig_to_3d[old_idx]] = flag;
+    }
+    let mut bond_aromatic_override = vec![false; raw_bonds.len()];
+    for (bi, &flag) in arom_bond_flags_orig.iter().enumerate() {
+        if bi < raw_bonds.len() {
+            bond_aromatic_override[bi] = flag || raw_bonds[bi].3;
+            if flag {
+                raw_bonds[bi].3 = true;
+            }
+        }
+    }
+
+    let sssr_orig = mol.sssr_rings();
+    let mut sssr: Vec<Vec<usize>> = Vec::with_capacity(sssr_orig.len());
+    for r in &sssr_orig {
+        sssr.push(r.iter().map(|&idx| orig_to_3d[idx]).collect());
+    }
+
+    let mut atom_smallest_ring = vec![None::<usize>; n_total];
+    let mut atom_in_ring_sizes: Vec<Vec<usize>> = vec![Vec::new(); n_total];
+    let mut bond_smallest_ring = vec![None::<usize>; raw_bonds.len()];
+    let mut bond_map: HashMap<(usize, usize), usize> = HashMap::with_capacity(raw_bonds.len());
+    for (bi, &(a, b, _, _, _)) in raw_bonds.iter().enumerate() {
+        bond_map.insert((a.min(b), a.max(b)), bi);
+    }
+
+    let mut aromatic_rings: Vec<AromaticRingInfo> = Vec::new();
+    for r in &sssr {
+        let len = r.len();
+        let mut all_arom_bonds = true;
+        for w in 0..len {
+            let u = r[w];
+            let v = r[(w + 1) % len];
+            atom_in_ring_sizes[u].push(len);
+            if atom_smallest_ring[u].is_none_or(|prev| len < prev) {
+                atom_smallest_ring[u] = Some(len);
+            }
+            if let Some(&bi) = bond_map.get(&(u.min(v), u.max(v))) {
+                if bond_smallest_ring[bi].is_none_or(|prev| len < prev) {
+                    bond_smallest_ring[bi] = Some(len);
+                }
+                if !raw_bonds[bi].3 {
+                    all_arom_bonds = false;
+                }
+            } else {
+                all_arom_bonds = false;
+            }
+        }
+        if all_arom_bonds && (5..=7).contains(&len) {
+            let intensity = if len == 6 { 1.0 } else { 0.90 };
+            aromatic_rings.push(AromaticRingInfo {
+                atoms: r.clone(),
+                intensity_factor: intensity,
+            });
+            for &u in r {
+                is_arom_atom[u] = true;
+            }
+        }
+    }
+
+    // Identify amide C(=O)-N and ester C(=O)-O bonds.
+    let is_carbonyl_c = |idx: usize| -> bool {
+        if z_nums[idx] != 6 {
+            return false;
+        }
+        adj[idx].iter().any(|&(nb, bi)| {
+            !raw_bonds[bi].3 && raw_bonds[bi].2 == 2 && matches!(z_nums[nb], 8 | 16)
+        })
+    };
+
+    let mut is_amide_n = vec![false; n_total];
+    let mut is_amide_bond = vec![false; raw_bonds.len()];
+    let mut is_ester_co_bond = vec![false; raw_bonds.len()];
+    for (bi, &(a, b, order, arom, _)) in raw_bonds.iter().enumerate() {
+        if arom || order != 1 {
+            continue;
+        }
+        if (is_carbonyl_c(a) && z_nums[b] == 7) || (is_carbonyl_c(b) && z_nums[a] == 7) {
+            is_amide_bond[bi] = true;
+            let n_idx = if z_nums[a] == 7 { a } else { b };
+            is_amide_n[n_idx] = true;
+        }
+        if (is_carbonyl_c(a) && z_nums[b] == 8) || (is_carbonyl_c(b) && z_nums[a] == 8) {
+            let o_idx = if z_nums[a] == 8 { a } else { b };
+            if adj[o_idx].len() >= 2 {
+                is_ester_co_bond[bi] = true;
+            }
+        }
+    }
+
+    // Hybridization assignment.
+    let mut hyb = vec![Hybridization::Sp3; n_total];
+    for i in 0..n_total {
+        if z_nums[i] == 1 || adj[i].len() <= 1 {
+            hyb[i] = Hybridization::Terminal;
+            continue;
+        }
+        if is_arom_atom[i] {
+            hyb[i] = Hybridization::Aromatic;
+            continue;
+        }
+        let mut n_double = 0usize;
+        let mut n_triple = 0usize;
+        for &(_, bi) in &adj[i] {
+            if !raw_bonds[bi].3 {
+                if raw_bonds[bi].2 == 2 {
+                    n_double += 1;
+                } else if raw_bonds[bi].2 >= 3 {
+                    n_triple += 1;
+                }
+            }
+        }
+        if n_triple > 0 || n_double >= 2 {
+            // Note: S(=O)2 and P(=O) are tetrahedral/hypervalent, not linear sp!
+            if matches!(z_nums[i], 15 | 16) && adj[i].len() >= 3 {
+                hyb[i] = Hybridization::Sp3;
+            } else {
+                hyb[i] = Hybridization::Sp;
+            }
+        } else if n_double == 1 || is_amide_n[i] {
+            if matches!(z_nums[i], 15 | 16) && adj[i].len() >= 4 {
+                hyb[i] = Hybridization::Sp3;
+            } else {
+                hyb[i] = Hybridization::Sp2;
+            }
+        } else if z_nums[i] == 7
+            && adj[i].len() == 3
+            && adj[i].iter().any(|&(nb, _)| is_arom_atom[nb])
+        {
+            // Aniline-like nitrogen partially planarizes.
+            hyb[i] = Hybridization::Sp2;
+        } else {
+            hyb[i] = Hybridization::Sp3;
+        }
+    }
+
+    // Identify aromatic lactam/imide C(=O)-N bonds (e.g. caffeine, uracil, nucleobases),
+    // which are experimentally longer (~1.38 Å) than pyridine C-N (~1.345 Å).
+    let is_arom_lactam_cn = |a: usize, b: usize, arom: bool| -> bool {
+        if !arom {
+            return false;
+        }
+        (is_carbonyl_c(a) && z_nums[b] == 7) || (is_carbonyl_c(b) && z_nums[a] == 7)
+    };
+
+    // Build MolBond list with equilibrium bond lengths and force constants.
+    let mut bonds = Vec::with_capacity(raw_bonds.len());
+    for (bi, &(a, b, order, arom, stereo)) in raw_bonds.iter().enumerate() {
+        let mut r0 = ideal_bond_length(
+            z_nums[a],
+            z_nums[b],
+            hyb[a],
+            hyb[b],
+            order,
+            arom,
+            is_amide_bond[bi],
+            is_ester_co_bond[bi],
+            bond_smallest_ring[bi],
+        );
+        if is_arom_lactam_cn(a, b, arom) {
+            r0 = 1.380;
+        }
+        let k_stretch = match (arom, order) {
+            (_, 3) => 950.0,
+            (false, 2) => 800.0,
+            (true, _) => 720.0,
+            _ => {
+                if z_nums[a] == 1 || z_nums[b] == 1 {
+                    580.0
+                } else {
+                    600.0
+                }
+            }
+        };
+        bonds.push(MolBond {
+            a,
+            b,
+            order,
+            aromatic: arom,
+            stereo,
+            is_amide: is_amide_bond[bi],
+            is_ester_co: is_ester_co_bond[bi],
+            in_ring: bond_smallest_ring[bi].is_some(),
+            smallest_ring: bond_smallest_ring[bi],
+            r0,
+            k_stretch,
+        });
+    }
+
+    // Map aromatic ring membership for fast angle checks.
+    let mut atom_arom_rings: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_total];
+    for (ri, r) in aromatic_rings.iter().enumerate() {
+        let len = r.atoms.len();
+        for &a in &r.atoms {
+            atom_arom_rings[a].push((ri, len));
+        }
+    }
+    let mut atom_sssr_rings: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n_total];
+    for (ri, r) in sssr.iter().enumerate() {
+        let len = r.len();
+        for &a in r {
+            atom_sssr_rings[a].push((ri, len));
+        }
+    }
+
+    // Build AngleTerms.
+    let mut angles = Vec::new();
+    for j in 0..n_total {
+        let deg = adj[j].len();
+        if deg < 2 {
+            continue;
+        }
+        for p in 0..deg {
+            let (i, bi_ij) = adj[j][p];
+            for &(k, bi_jk) in adj[j].iter().skip(p + 1) {
+                let (theta0, k_bend, is_linear) = ideal_bond_angle(
+                    j,
+                    i,
+                    k,
+                    z_nums[j],
+                    hyb[j],
+                    &bonds[bi_ij],
+                    &bonds[bi_jk],
+                    &atom_arom_rings,
+                    &atom_sssr_rings,
+                    &aromatic_rings,
+                    &sssr,
+                );
+                angles.push(AngleTerm {
+                    i,
+                    j,
+                    k,
+                    theta0,
+                    k_bend,
+                    is_linear,
+                });
+            }
+        }
+    }
+
+    // Topological shortest-path distances (capped at 5).
+    let mut topo_dist = vec![5u8; n_total * n_total];
+    let mut queue = Vec::with_capacity(n_total);
+    for src in 0..n_total {
+        topo_dist[src * n_total + src] = 0;
+        queue.clear();
+        queue.push((src, 0u8));
+        let mut head = 0usize;
+        while head < queue.len() {
+            let (u, d) = queue[head];
+            head += 1;
+            if d >= 4 {
+                continue;
+            }
+            for &(v, _) in &adj[u] {
+                let slot = src * n_total + v;
+                if topo_dist[slot] > d + 1 {
+                    topo_dist[slot] = d + 1;
+                    queue.push((v, d + 1));
+                }
+            }
+        }
+    }
+
+    // Extract chiral center constraints.
+    let perceived_stereo = mol.perceive_cip_stereo();
+    let mut chirals = Vec::new();
+    for (h_pos, &old_idx) in heavy_orig.iter().enumerate() {
+        let atom = &mol.atoms[old_idx];
+        if adj[h_pos].len() != 4 {
+            continue;
+        }
+        match atom.stereo_tag {
+            AtomStereoTag::TetrahedralCw | AtomStereoTag::TetrahedralCcw
+                if !atom.smiles_neighbor_order.is_empty() =>
+            {
+                let mut mapped: Vec<usize> = Vec::with_capacity(4);
+                for &lid in &atom.smiles_neighbor_order {
+                    let target = if lid == SMILES_BRACKET_H_SENTINEL {
+                        first_added_h[old_idx].or_else(|| heavy_attached_h[h_pos].first().copied())
+                    } else if lid < n_orig {
+                        Some(orig_to_3d[lid])
+                    } else {
+                        None
+                    };
+                    if let Some(t) = target {
+                        if !mapped.contains(&t) {
+                            mapped.push(t);
+                        }
+                    }
+                }
+                if mapped.len() < 4 {
+                    for &(nb, _) in &adj[h_pos] {
+                        if !mapped.contains(&nb) {
+                            mapped.push(nb);
+                            if mapped.len() == 4 {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if mapped.len() == 4 {
+                    let target_sign = if atom.stereo_tag == AtomStereoTag::TetrahedralCw {
+                        -1.0
+                    } else {
+                        1.0
+                    };
+                    chirals.push(ChiralConstraint {
+                        nbs: [mapped[0], mapped[1], mapped[2], mapped[3]],
+                        target_sign,
+                        min_volume: 1.5,
+                    });
+                }
+            }
+            AtomStereoTag::R | AtomStereoTag::S => {
+                // If R/S tag was set directly without SMILES @/@@, use deterministic neighbor order
+                // ranked by atomic number / substituent count (matching CIP for common stereocenters).
+                let mut nbs: Vec<usize> = adj[h_pos].iter().map(|&(nb, _)| nb).collect();
+                if nbs.len() == 4 {
+                    nbs.sort_by_key(|&x| std::cmp::Reverse((z_nums[x], adj[x].len(), x)));
+                    let is_r = atom.stereo_tag == AtomStereoTag::R;
+                    // For CIP-ordered [0,1,2,3], R => V < 0, S => V > 0.
+                    chirals.push(ChiralConstraint {
+                        nbs: [nbs[0], nbs[1], nbs[2], nbs[3]],
+                        target_sign: if is_r { -1.0 } else { 1.0 },
+                        min_volume: 1.5,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Extract double-bond E/Z stereo constraints (using exact same directional_sign logic as mod.rs).
+    let mut ez_bonds: Vec<DoubleBondStereo> = Vec::new();
+    let mut ez_bond_set: HashSet<usize> = HashSet::new();
+    for (bi, bond) in bonds.iter().enumerate() {
+        if bond.aromatic || bond.order != 2 {
+            continue;
+        }
+        let u = bond.a;
+        let v = bond.b;
+
+        // 1. Directional '/' and '\' bonds from SMILES.
+        let dir_u = directional_sign_from_bond_list(&bonds, &adj, u, v);
+        let dir_v = directional_sign_from_bond_list(&bonds, &adj, v, u);
+        if let (Some((u_ref, u_sign)), Some((v_ref, v_sign))) = (dir_u, dir_v) {
+            ez_bonds.push(DoubleBondStereo {
+                u,
+                v,
+                u_ref,
+                v_ref,
+                is_cis: u_sign == v_sign,
+            });
+            ez_bond_set.insert(bi);
+            continue;
+        }
+
+        // 2. Explicit Cis / Trans tag or perceived E/Z.
+        let ez_char = match bond.stereo {
+            BondStereoTag::Cis => Some('Z'),
+            BondStereoTag::Trans => Some('E'),
+            _ => perceived_stereo.bond_ez.get(&bi).copied(),
+        };
+        if let Some(ez) = ez_char {
+            let u_hi = adj[u]
+                .iter()
+                .map(|&(nb, _)| nb)
+                .filter(|&nb| nb != v)
+                .max_by_key(|&nb| (z_nums[nb], adj[nb].len()));
+            let v_hi = adj[v]
+                .iter()
+                .map(|&(nb, _)| nb)
+                .filter(|&nb| nb != u)
+                .max_by_key(|&nb| (z_nums[nb], adj[nb].len()));
+            if let (Some(ur), Some(vr)) = (u_hi, v_hi) {
+                ez_bonds.push(DoubleBondStereo {
+                    u,
+                    v,
+                    u_ref: ur,
+                    v_ref: vr,
+                    is_cis: ez == 'Z',
+                });
+                ez_bond_set.insert(bi);
+                continue;
+            }
+        }
+
+        // 3. Double bonds inside rings of size <= 7 must be cis.
+        if let Some(rsz) = bond.smallest_ring {
+            if rsz <= 7 {
+                let u_ring = adj[u].iter().map(|&(nb, _)| nb).find(|&nb| {
+                    nb != v
+                        && sssr.iter().any(|r| {
+                            r.len() == rsz && r.contains(&u) && r.contains(&v) && r.contains(&nb)
+                        })
+                });
+                let v_ring = adj[v].iter().map(|&(nb, _)| nb).find(|&nb| {
+                    nb != u
+                        && sssr.iter().any(|r| {
+                            r.len() == rsz && r.contains(&u) && r.contains(&v) && r.contains(&nb)
+                        })
+                });
+                if let (Some(ur), Some(vr)) = (u_ring, v_ring) {
+                    ez_bonds.push(DoubleBondStereo {
+                        u,
+                        v,
+                        u_ref: ur,
+                        v_ref: vr,
+                        is_cis: true,
+                    });
+                    ez_bond_set.insert(bi);
+                }
+            }
+        }
+    }
+
+    // Build ImproperTerm planarity restraints (aromatic atoms, sp2 carbons/N, double bonds).
+    let mut impropers = Vec::new();
+    for c in 0..n_total {
+        if adj[c].len() != 3 {
+            continue;
+        }
+        let is_planar = matches!(hyb[c], Hybridization::Aromatic | Hybridization::Sp2);
+        if !is_planar {
+            continue;
+        }
+        let k_oop = if hyb[c] == Hybridization::Aromatic {
+            240.0
+        } else if is_amide_n[c] {
+            65.0
+        } else if z_nums[c] == 6 {
+            110.0
+        } else {
+            50.0
+        };
+        impropers.push(ImproperTerm {
+            center: c,
+            a: adj[c][0].0,
+            b: adj[c][1].0,
+            c: adj[c][2].0,
+            k_oop,
+        });
+    }
+
+    // Build ETKDG-inspired TorsionTerms.
+    let mut torsions = Vec::new();
+    for (bi, bond) in bonds.iter().enumerate() {
+        let j = bond.a;
+        let k = bond.b;
+        if adj[j].len() < 2 || adj[k].len() < 2 {
+            continue;
+        }
+        if hyb[j] == Hybridization::Sp || hyb[k] == Hybridization::Sp {
+            continue;
+        }
+
+        // Collect neighbors excluding j-k.
+        let nbs_j: Vec<usize> = adj[j].iter().map(|&(x, _)| x).filter(|&x| x != k).collect();
+        let nbs_k: Vec<usize> = adj[k].iter().map(|&(x, _)| x).filter(|&x| x != j).collect();
+        let n_pairs = (nbs_j.len() * nbs_k.len()).max(1) as f64;
+
+        // Check if this bond belongs to an aromatic ring.
+        let in_arom_ring = aromatic_rings.iter().any(|r| {
+            let len = r.atoms.len();
+            (0..len).any(|w| {
+                let a = r.atoms[w];
+                let b = r.atoms[(w + 1) % len];
+                (a == j && b == k) || (a == k && b == j)
+            })
+        });
+
+        for &i in &nbs_j {
+            for &l in &nbs_k {
+                if i == l {
+                    continue;
+                }
+                if bond.aromatic || in_arom_ring {
+                    // Strong 2-fold barrier keeps aromatic rings flat (0° / 180°) even with
+                    // sterically crowded substituents (e.g. caffeine N-Me next to C=O).
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 2.0,
+                        s: -1.0,
+                        v: 68.0 / n_pairs,
+                    });
+                } else if bond.order == 2 {
+                    // Double bond: strong 2-fold barrier keeps substituents strictly coplanar.
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 2.0,
+                        s: -1.0,
+                        v: 85.0 / n_pairs,
+                    });
+                } else if bond.is_amide {
+                    // Conjugated amide bond: planar (0° / 180°).
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 2.0,
+                        s: -1.0,
+                        v: 18.0 / n_pairs,
+                    });
+                } else if bond.is_ester_co {
+                    // Ester C(=O)-O: prefer planar.
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 2.0,
+                        s: -1.0,
+                        v: 8.0 / n_pairs,
+                    });
+                } else if matches!(hyb[j], Hybridization::Sp3)
+                    && matches!(hyb[k], Hybridization::Sp3)
+                {
+                    // Classic 3-fold staggered torsion (e.g., ethane, cyclohexane chair!).
+                    // Minimum at ±60° and 180°: 0.5 * V * (1 + cos(3 * phi)).
+                    let v_tot = if bond.smallest_ring == Some(6) {
+                        3.6
+                    } else if bond.in_ring {
+                        2.0
+                    } else {
+                        2.4
+                    };
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 3.0,
+                        s: 1.0,
+                        v: v_tot / n_pairs,
+                    });
+                } else if matches!(hyb[j], Hybridization::Sp2 | Hybridization::Aromatic)
+                    && matches!(hyb[k], Hybridization::Sp2 | Hybridization::Aromatic)
+                {
+                    // Biaryl / conjugated single bond: mild 2-fold preference allows ortho-H relief.
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 2.0,
+                        s: -1.0,
+                        v: 2.2 / n_pairs,
+                    });
+                } else {
+                    // sp3-sp2 single bond: mild 6-fold / 3-fold preference.
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 3.0,
+                        s: 1.0,
+                        v: 0.9 / n_pairs,
+                    });
+                }
+            }
+        }
+
+        // Enforce explicit cis/trans sign for E/Z double bonds (1-fold barrier).
+        if ez_bond_set.contains(&bi) {
+            for ez in &ez_bonds {
+                if (ez.u == j && ez.v == k) || (ez.u == k && ez.v == j) {
+                    let (i, l) = if ez.u == j {
+                        (ez.u_ref, ez.v_ref)
+                    } else {
+                        (ez.v_ref, ez.u_ref)
+                    };
+                    // If cis (0°): minimize 0.5 * V * (1 - cos(phi))  => s = -1
+                    // If trans (180°): minimize 0.5 * V * (1 + cos(phi)) => s = +1
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 1.0,
+                        s: if ez.is_cis { -1.0 } else { 1.0 },
+                        v: 42.0,
+                    });
+                }
+            }
+        }
+    }
+
+    // Build non-bonded pair list (>= 1-4).
+    let mut nb_pairs = Vec::new();
+    for i in 0..n_total {
+        let (r_i, e_i) = uff_vdw_params(z_nums[i]);
+        for j in (i + 1)..n_total {
+            let td = topo_dist[i * n_total + j];
+            if td < 3 {
+                continue;
+            }
+            let (r_j, e_j) = uff_vdw_params(z_nums[j]);
+            // Mildly softened H-involved r_min preserves realistic 1,3-diaxial repulsion
+            // while avoiding artificial C-H...O=C crowding in planar heterocycles/alkenes.
+            let r_scale = if z_nums[i] == 1 || z_nums[j] == 1 {
+                0.92
+            } else {
+                0.96
+            };
+            let r_min = 0.5 * (r_i + r_j) * r_scale;
+            let eps = (e_i * e_j).sqrt();
+            let scale = if td == 3 { 0.35 } else { 1.0 };
+            nb_pairs.push(NonBondedPair {
+                i,
+                j,
+                r_min,
+                eps,
+                scale,
+            });
+        }
+    }
+
+    // Identify anisotropic group specs (carbonyl C=O, alkyne C#C, non-aromatic alkene C=C).
+    let mut aniso_specs = Vec::new();
+    for bond in &bonds {
+        if bond.aromatic {
+            continue;
+        }
+        let (a, b) = (bond.a, bond.b);
+        if bond.order == 2 {
+            // Carbonyl C=O.
+            if (z_nums[a] == 6 && z_nums[b] == 8 && adj[b].len() == 1)
+                || (z_nums[b] == 6 && z_nums[a] == 8 && adj[a].len() == 1)
+            {
+                let (c_idx, o_idx) = if z_nums[a] == 6 { (a, b) } else { (b, a) };
+                if let Some(&(sub, _)) = adj[c_idx].iter().find(|&&(nb, _)| nb != o_idx) {
+                    aniso_specs.push(AnisoGroupSpec {
+                        kind: AnisotropicGroupKind::Carbonyl,
+                        a: c_idx,
+                        b: o_idx,
+                        c: Some(sub),
+                    });
+                }
+            } else if z_nums[a] == 6 && z_nums[b] == 6 {
+                // Non-aromatic alkene C=C.
+                if let Some(&(sub, _)) = adj[a].iter().find(|&&(nb, _)| nb != b) {
+                    aniso_specs.push(AnisoGroupSpec {
+                        kind: AnisotropicGroupKind::Alkene,
+                        a,
+                        b,
+                        c: Some(sub),
+                    });
+                }
+            }
+        } else if bond.order == 3 && z_nums[a] == 6 && z_nums[b] == 6 {
+            aniso_specs.push(AnisoGroupSpec {
+                kind: AnisotropicGroupKind::Alkyne,
+                a,
+                b,
+                c: None,
+            });
+        }
+    }
+
+    // Build distance bounds matrix [L_ij, U_ij] + Floyd-Warshall triangle smoothing.
+    let (lower_bounds, upper_bounds, bounds_relaxed) = build_and_smooth_bounds(
+        n_total,
+        &z_nums,
+        &bonds,
+        &angles,
+        &adj,
+        &topo_dist,
+        &ez_bonds,
+        &aromatic_rings,
+    );
+
+    let lower_bounds_sq: Vec<f64> = lower_bounds.iter().map(|&v| v * v).collect();
+    let upper_bounds_sq: Vec<f64> = upper_bounds.iter().map(|&v| v * v).collect();
+
+    Ok(ExpandedMol {
+        n_total,
+        elements,
+        formal_charges,
+        bonds,
+        angles,
+        torsions,
+        impropers,
+        chirals,
+        ez_bonds,
+        nb_pairs,
+        aromatic_rings,
+        aniso_specs,
+        heavy_to_3d: (0..n_heavy).collect(),
+        heavy_attached_h,
+        topo_dist,
+        lower_bounds,
+        upper_bounds,
+        lower_bounds_sq,
+        upper_bounds_sq,
+        bounds_relaxed,
+    })
+}
+
+fn directional_sign_from_bond_list(
+    bonds: &[MolBond],
+    adj: &[Vec<(usize, usize)>],
+    center: usize,
+    other_end: usize,
+) -> Option<(usize, i8)> {
+    for &(nb, bi) in &adj[center] {
+        if nb == other_end {
+            continue;
+        }
+        let b = &bonds[bi];
+        let raw = match b.stereo {
+            BondStereoTag::Slash => 1i8,
+            BondStereoTag::Backslash => -1i8,
+            _ => continue,
+        };
+        let sign = if b.a == center { raw } else { -raw };
+        return Some((nb, sign));
+    }
+    None
+}
+
+// ============================================================================
+// 6. Equilibrium Geometry & UFF-Inspired Parameters
+// ============================================================================
+
+fn covalent_radius(z: u8) -> f64 {
+    match z {
+        1 => 0.31,
+        5 => 0.84,
+        6 => 0.76,
+        7 => 0.71,
+        8 => 0.66,
+        9 => 0.57,
+        14 => 1.11,
+        15 => 1.07,
+        16 => 1.05,
+        17 => 1.02,
+        35 => 1.20,
+        53 => 1.39,
+        _ => 0.90,
+    }
+}
+
+/// UFF van der Waals equilibrium distance `x_i` (`Å`, minimum of LJ 12-6) and well depth `D_i` (`kcal/mol`).
+fn uff_vdw_params(z: u8) -> (f64, f64) {
+    match z {
+        1 => (2.886, 0.044),
+        5 => (4.083, 0.180),
+        6 => (3.851, 0.105),
+        7 => (3.660, 0.069),
+        8 => (3.500, 0.060),
+        9 => (3.364, 0.050),
+        14 => (4.295, 0.402),
+        15 => (4.147, 0.305),
+        16 => (4.035, 0.274),
+        17 => (3.947, 0.227),
+        35 => (4.189, 0.251),
+        53 => (4.500, 0.339),
+        _ => (3.800, 0.100),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ideal_bond_length(
+    za: u8,
+    zb: u8,
+    ha: Hybridization,
+    hb: Hybridization,
+    order: u8,
+    aromatic: bool,
+    is_amide: bool,
+    is_ester_co: bool,
+    smallest_ring: Option<usize>,
+) -> f64 {
+    let (z1, z2, h1, h2) = if za <= zb {
+        (za, zb, ha, hb)
+    } else {
+        (zb, za, hb, ha)
+    };
+
+    // Hydrogen bonds.
+    if z1 == 1 {
+        return match z2 {
+            1 => 0.740,
+            5 => 1.190,
+            6 => match h2 {
+                Hybridization::Sp => 1.060,
+                Hybridization::Sp2 | Hybridization::Aromatic => 1.084,
+                _ => 1.090,
+            },
+            7 => match h2 {
+                Hybridization::Sp2 | Hybridization::Aromatic => 1.010,
+                _ => 1.015,
+            },
+            8 => 0.960,
+            9 => 0.920,
+            14 => 1.480,
+            15 => 1.420,
+            16 => 1.336,
+            17 => 1.275,
+            35 => 1.415,
+            53 => 1.610,
+            _ => 1.050,
+        };
+    }
+
+    if aromatic {
+        return match (z1, z2) {
+            (6, 6) => match smallest_ring {
+                Some(5) => 1.405,
+                _ => 1.395,
+            },
+            (6, 7) => 1.345,
+            (6, 8) => 1.365,
+            (6, 16) => 1.720,
+            (7, 7) => 1.335,
+            (7, 8) => 1.350,
+            (7, 16) => 1.650,
+            _ => (covalent_radius(z1) + covalent_radius(z2)) * 0.92,
+        };
+    }
+
+    if order >= 3 {
+        return match (z1, z2) {
+            (6, 6) => 1.205,
+            (6, 7) => 1.158,
+            (7, 7) => 1.100,
+            (6, 8) => 1.130,
+            _ => (covalent_radius(z1) + covalent_radius(z2)) * 0.80,
+        };
+    }
+
+    if order == 2 {
+        return match (z1, z2) {
+            (6, 6) => 1.340,
+            (6, 7) => 1.280,
+            (6, 8) => 1.225,
+            (6, 16) => 1.610,
+            (7, 7) => 1.250,
+            (7, 8) => 1.220,
+            (8, 15) => 1.480,
+            (8, 16) => 1.445,
+            _ => (covalent_radius(z1) + covalent_radius(z2)) * 0.88,
+        };
+    }
+
+    // Single bonds.
+    if is_amide && (z1, z2) == (6, 7) {
+        return 1.350;
+    }
+    if is_ester_co && (z1, z2) == (6, 8) {
+        return 1.355;
+    }
+
+    match (z1, z2) {
+        (5, 6) => 1.560,
+        (5, 7) => 1.430,
+        (5, 8) => 1.370,
+        (5, 9) => 1.310,
+        (6, 6) => {
+            let sp2_1 = matches!(h1, Hybridization::Sp2 | Hybridization::Aromatic);
+            let sp2_2 = matches!(h2, Hybridization::Sp2 | Hybridization::Aromatic);
+            if h1 == Hybridization::Sp || h2 == Hybridization::Sp {
+                1.460
+            } else if sp2_1 && sp2_2 {
+                1.470
+            } else if sp2_1 || sp2_2 {
+                1.505
+            } else {
+                1.530
+            }
+        }
+        (6, 7) => {
+            if h1 == Hybridization::Aromatic || h2 == Hybridization::Aromatic {
+                1.390
+            } else if matches!(h1, Hybridization::Sp2) || matches!(h2, Hybridization::Sp2) {
+                1.415
+            } else {
+                1.470
+            }
+        }
+        (6, 8) => {
+            if matches!(h1, Hybridization::Aromatic | Hybridization::Sp2) {
+                1.365
+            } else {
+                1.425
+            }
+        }
+        (6, 9) => {
+            if matches!(h1, Hybridization::Aromatic | Hybridization::Sp2) {
+                1.345
+            } else {
+                1.355
+            }
+        }
+        (6, 14) => 1.870,
+        (6, 15) => 1.840,
+        (6, 16) => {
+            if matches!(h1, Hybridization::Aromatic | Hybridization::Sp2) {
+                1.765
+            } else {
+                1.815
+            }
+        }
+        (6, 17) => {
+            if matches!(h1, Hybridization::Aromatic | Hybridization::Sp2) {
+                1.735
+            } else {
+                1.770
+            }
+        }
+        (6, 35) => {
+            if matches!(h1, Hybridization::Aromatic | Hybridization::Sp2) {
+                1.895
+            } else {
+                1.940
+            }
+        }
+        (6, 53) => {
+            if matches!(h1, Hybridization::Aromatic | Hybridization::Sp2) {
+                2.095
+            } else {
+                2.140
+            }
+        }
+        (7, 7) => 1.450,
+        (7, 8) => 1.400,
+        (8, 8) => 1.460,
+        (8, 14) => 1.640,
+        (8, 15) => 1.610,
+        (8, 16) => 1.590,
+        (14, 14) => 2.340,
+        (15, 15) => 2.220,
+        (16, 16) => 2.040,
+        _ => covalent_radius(z1) + covalent_radius(z2),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn ideal_bond_angle(
+    j: usize,
+    i: usize,
+    k: usize,
+    zj: u8,
+    hj: Hybridization,
+    b_ij: &MolBond,
+    b_jk: &MolBond,
+    atom_arom_rings: &[Vec<(usize, usize)>],
+    atom_sssr_rings: &[Vec<(usize, usize)>],
+    aromatic_rings: &[AromaticRingInfo],
+    sssr: &[Vec<usize>],
+) -> (f64, f64, bool) {
+    // Linear sp center.
+    if hj == Hybridization::Sp {
+        return (PI, 140.0, true);
+    }
+
+    // Check if i-j-k all lie in a shared aromatic ring.
+    if hj == Hybridization::Aromatic {
+        let mut shared_arom_len = None;
+        for &(ri, rlen) in &atom_arom_rings[j] {
+            let r = &aromatic_rings[ri].atoms;
+            if r.contains(&i) && r.contains(&k) && shared_arom_len.is_none_or(|p| rlen < p) {
+                shared_arom_len = Some(rlen);
+            }
+        }
+        if let Some(rlen) = shared_arom_len {
+            let deg = if rlen == 5 {
+                108.0
+            } else if rlen == 6 {
+                120.0
+            } else {
+                180.0 * (rlen as f64 - 2.0) / (rlen as f64)
+            };
+            return (deg.to_radians(), 180.0, false);
+        }
+        // Exocyclic substituent angle on an aromatic ring atom:
+        // If j is only in a 5-ring, exo angle ~126°; if in a 6-ring or fusion, ~120°.
+        let has_5 = atom_arom_rings[j].iter().any(|&(_, l)| l == 5);
+        let has_6 = atom_arom_rings[j].iter().any(|&(_, l)| l == 6);
+        let deg: f64 = if has_5 && !has_6 {
+            126.0
+        } else if has_5 && has_6 {
+            // Fused 5-6 junction (indole, caffeine/purine): 108° + 120° + 132° = 360° planar!
+            132.0
+        } else {
+            120.0
+        };
+        return (deg.to_radians(), 120.0, false);
+    }
+
+    // Check if i-j-k share a non-aromatic small ring (3, 4, 5).
+    let mut shared_ring_len = None;
+    for &(ri, rlen) in &atom_sssr_rings[j] {
+        if rlen <= 5 {
+            let r = &sssr[ri];
+            if r.contains(&i) && r.contains(&k) && shared_ring_len.is_none_or(|p| rlen < p) {
+                shared_ring_len = Some(rlen);
+            }
+        }
+    }
+    if let Some(rlen) = shared_ring_len {
+        let deg: f64 = match rlen {
+            3 => 60.0,
+            4 => 88.0,
+            5 => {
+                if hj == Hybridization::Sp2 {
+                    108.0
+                } else {
+                    105.0
+                }
+            }
+            _ => 109.4712,
+        };
+        return (deg.to_radians(), 120.0, false);
+    }
+
+    if hj == Hybridization::Sp2 {
+        let k_b = if b_ij.order == 2 || b_jk.order == 2 {
+            120.0
+        } else {
+            100.0
+        };
+        return ((120.0_f64).to_radians(), k_b, false);
+    }
+
+    // Sp3 defaults by element.
+    let deg: f64 = match zj {
+        8 => 108.0,
+        15 => 102.0,
+        16 => 101.0,
+        _ => 109.4712,
+    };
+    let k_b = match zj {
+        6 | 14 => 95.0,
+        7 | 8 => 85.0,
+        _ => 75.0,
+    };
+    (deg.to_radians(), k_b, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_and_smooth_bounds(
+    n: usize,
+    z_nums: &[u8],
+    bonds: &[MolBond],
+    angles: &[AngleTerm],
+    adj: &[Vec<(usize, usize)>],
+    topo_dist: &[u8],
+    ez_bonds: &[DoubleBondStereo],
+    aromatic_rings: &[AromaticRingInfo],
+) -> (Vec<f64>, Vec<f64>, bool) {
+    let mut lower = vec![0.0_f64; n * n];
+    let mut upper = vec![200.0_f64; n * n];
+
+    for i in 0..n {
+        lower[i * n + i] = 0.0;
+        upper[i * n + i] = 0.0;
+        let (r_i, _) = uff_vdw_params(z_nums[i]);
+        for j in (i + 1)..n {
+            let td = topo_dist[i * n + j];
+            if td >= 3 {
+                let (r_j, _) = uff_vdw_params(z_nums[j]);
+                let sum_cov = covalent_radius(z_nums[i]) + covalent_radius(z_nums[j]);
+                // Tight enough to prevent steric clashes, soft enough for H-bonds/crowded cages.
+                let vdw_floor = (0.58 * 0.5 * (r_i + r_j)).max(sum_cov * 1.18).max(1.60);
+                lower[i * n + j] = vdw_floor;
+                lower[j * n + i] = vdw_floor;
+            }
+            if td >= 5 {
+                upper[i * n + j] = 120.0;
+                upper[j * n + i] = 120.0;
+            }
+        }
+    }
+
+    // 1-2 bonded bounds.
+    let mut bond_len_map = HashMap::with_capacity(bonds.len());
+    for b in bonds {
+        let lo = (b.r0 - 0.02).max(0.5);
+        let hi = b.r0 + 0.02;
+        set_bounds(&mut lower, &mut upper, n, b.a, b.b, lo, hi);
+        bond_len_map.insert((b.a.min(b.b), b.a.max(b.b)), b.r0);
+    }
+
+    // 1-3 angle bounds.
+    for ang in angles {
+        let Some(&r1) = bond_len_map.get(&(ang.i.min(ang.j), ang.i.max(ang.j))) else {
+            continue;
+        };
+        let Some(&r2) = bond_len_map.get(&(ang.j.min(ang.k), ang.j.max(ang.k))) else {
+            continue;
+        };
+        let d = (r1 * r1 + r2 * r2 - 2.0 * r1 * r2 * ang.theta0.cos())
+            .max(0.01)
+            .sqrt();
+        let slack = if ang.is_linear { 0.04 } else { 0.08 };
+        let lo = (d - slack).max(0.8);
+        let hi = (d + slack).min(r1 + r2);
+        // If two angles share (i, k) (e.g., 3- or 4-membered ring), tighten smoothly.
+        let cur_lo = lower[ang.i * n + ang.k];
+        let cur_hi = upper[ang.i * n + ang.k];
+        if cur_hi > 100.0 {
+            set_bounds(&mut lower, &mut upper, n, ang.i, ang.k, lo, hi);
+        } else {
+            set_bounds(
+                &mut lower,
+                &mut upper,
+                n,
+                ang.i,
+                ang.k,
+                cur_lo.max(lo),
+                cur_hi.min(hi),
+            );
+        }
+    }
+
+    // Snapshot 1-3 angle cosines so dist14 doesn't borrow lower/upper while mutating them.
+    let mut ang_cos_map = HashMap::with_capacity(angles.len());
+    for ang in angles {
+        let c = ang.theta0.cos().clamp(-0.999, 0.999);
+        ang_cos_map.insert((ang.j, ang.i.min(ang.k), ang.i.max(ang.k)), c);
+    }
+
+    // 1-4 torsion bounds (cis / trans / flexible).
+    let get_r = |u: usize, v: usize| -> f64 {
+        bond_len_map
+            .get(&(u.min(v), u.max(v)))
+            .copied()
+            .unwrap_or(1.45)
+    };
+    let get_ang_cos = |a: usize, b: usize, c: usize| -> f64 {
+        ang_cos_map
+            .get(&(b, a.min(c), a.max(c)))
+            .copied()
+            .unwrap_or(-0.5)
+    };
+
+    let dist14 = |i: usize, j: usize, k: usize, l: usize, phi: f64| -> f64 {
+        let r1 = get_r(i, j);
+        let r2 = get_r(j, k);
+        let r3 = get_r(k, l);
+        let c1 = get_ang_cos(i, j, k);
+        let s1 = (1.0 - c1 * c1).max(0.0).sqrt();
+        let c2 = get_ang_cos(j, k, l);
+        let s2 = (1.0 - c2 * c2).max(0.0).sqrt();
+        // Place j at (0,0,0), k at (r2,0,0), i at (-r1*c1, r1*s1, 0), l at (r2+r3*c2, -r3*s2*cos(phi), ...)?
+        // Wait: internal angle alpha = angle(i,j,k) => cos(alpha) = c1.
+        // Vector j->i = (r1*c1, r1*s1, 0). Vector k->l = (-r3*c2, r3*s2*cos(phi), r3*s2*sin(phi)).
+        let xi = r1 * c1;
+        let yi = r1 * s1;
+        let xl = r2 - r3 * c2;
+        let yl = r3 * s2 * phi.cos();
+        let zl = r3 * s2 * phi.sin();
+        ((xl - xi) * (xl - xi) + (yl - yi) * (yl - yi) + zl * zl).sqrt()
+    };
+
+    // Apply flexible 1-4 bounds for all 1-4 pairs.
+    for b in bonds {
+        let j = b.a;
+        let k = b.b;
+        for &(i, _) in &adj[j] {
+            if i == k {
+                continue;
+            }
+            for &(l, _) in &adj[k] {
+                if l == j || l == i || topo_dist[i * n + l] != 3 {
+                    continue;
+                }
+                let d_cis = dist14(i, j, k, l, 0.0);
+                let d_trans = dist14(i, j, k, l, PI);
+                let (lo_cand, hi_cand) = if b.aromatic || b.order == 2 || b.is_amide {
+                    (d_cis - 0.12, d_trans + 0.12)
+                } else {
+                    (d_cis - 0.15, d_trans + 0.15)
+                };
+                let cur_lo = lower[i * n + l];
+                let cur_hi = upper[i * n + l];
+                set_bounds(
+                    &mut lower,
+                    &mut upper,
+                    n,
+                    i,
+                    l,
+                    cur_lo.max(lo_cand.max(1.4)),
+                    cur_hi.min(hi_cand),
+                );
+            }
+        }
+    }
+
+    // Tighten aromatic rings to exact planar cis distances AND keep 5-6 fused rings flat.
+    for r in aromatic_rings {
+        let len = r.atoms.len();
+        for p in 0..len {
+            let i = r.atoms[p];
+            let j = r.atoms[(p + 1) % len];
+            let k = r.atoms[(p + 2) % len];
+            let l = r.atoms[(p + 3) % len];
+            if i != l && topo_dist[i * n + l] == 3 {
+                let d_cis = dist14(i, j, k, l, 0.0);
+                set_bounds(&mut lower, &mut upper, n, i, l, d_cis - 0.04, d_cis + 0.04);
+            }
+        }
+    }
+
+    // Tighten explicit E/Z double-bond cis/trans legs.
+    for ez in ez_bonds {
+        let d_ref = dist14(
+            ez.u_ref,
+            ez.u,
+            ez.v,
+            ez.v_ref,
+            if ez.is_cis { 0.0 } else { PI },
+        );
+        set_bounds(
+            &mut lower,
+            &mut upper,
+            n,
+            ez.u_ref,
+            ez.v_ref,
+            (d_ref - 0.12).max(1.5),
+            d_ref + 0.12,
+        );
+        // Opposite substituent pairs are flipped!
+        let u_other = adj[ez.u]
+            .iter()
+            .map(|&(x, _)| x)
+            .find(|&x| x != ez.v && x != ez.u_ref);
+        let v_other = adj[ez.v]
+            .iter()
+            .map(|&(x, _)| x)
+            .find(|&x| x != ez.u && x != ez.v_ref);
+        if let Some(uo) = u_other {
+            let d = dist14(uo, ez.u, ez.v, ez.v_ref, if ez.is_cis { PI } else { 0.0 });
+            set_bounds(
+                &mut lower,
+                &mut upper,
+                n,
+                uo,
+                ez.v_ref,
+                (d - 0.12).max(1.5),
+                d + 0.12,
+            );
+        }
+        if let Some(vo) = v_other {
+            let d = dist14(ez.u_ref, ez.u, ez.v, vo, if ez.is_cis { PI } else { 0.0 });
+            set_bounds(
+                &mut lower,
+                &mut upper,
+                n,
+                ez.u_ref,
+                vo,
+                (d - 0.12).max(1.5),
+                d + 0.12,
+            );
+        }
+        if let (Some(uo), Some(vo)) = (u_other, v_other) {
+            let d = dist14(uo, ez.u, ez.v, vo, if ez.is_cis { 0.0 } else { PI });
+            set_bounds(
+                &mut lower,
+                &mut upper,
+                n,
+                uo,
+                vo,
+                (d - 0.12).max(1.5),
+                d + 0.12,
+            );
+        }
+    }
+
+    // Floyd-Warshall triangle smoothing (Crippen & Havel 1988).
+    let mut relaxed = false;
+    for k in 0..n {
+        for i in 0..n {
+            let u_ik = upper[i * n + k];
+            let l_ik = lower[i * n + k];
+            for j in (i + 1)..n {
+                let u_kj = upper[k * n + j];
+                let l_kj = lower[k * n + j];
+                let idx_ij = i * n + j;
+                let idx_ji = j * n + i;
+                let cand_u = u_ik + u_kj;
+                if cand_u < upper[idx_ij] {
+                    upper[idx_ij] = cand_u;
+                    upper[idx_ji] = cand_u;
+                }
+                let cand_l = (l_ik - u_kj).max(l_kj - u_ik);
+                if cand_l > lower[idx_ij] {
+                    lower[idx_ij] = cand_l;
+                    lower[idx_ji] = cand_l;
+                }
+            }
+        }
+    }
+
+    // Graceful relaxation if strained fused/bridged cage caused minor bound inversion.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let idx_ij = i * n + j;
+            let idx_ji = j * n + i;
+            if lower[idx_ij] > upper[idx_ij] {
+                relaxed = true;
+                let mid = 0.5 * (lower[idx_ij] + upper[idx_ij]).max(0.9);
+                lower[idx_ij] = (mid - 0.06).max(0.8);
+                upper[idx_ij] = mid + 0.06;
+                lower[idx_ji] = lower[idx_ij];
+                upper[idx_ji] = upper[idx_ij];
+            }
+        }
+    }
+
+    (lower, upper, relaxed)
+}
+
+#[inline]
+fn set_bounds(
+    lower: &mut [f64],
+    upper: &mut [f64],
+    n: usize,
+    i: usize,
+    j: usize,
+    lo: f64,
+    hi: f64,
+) {
+    let (lo_c, hi_c) = if lo <= hi {
+        (lo, hi)
+    } else {
+        let m = 0.5 * (lo + hi);
+        ((m - 0.02).max(0.5), m + 0.02)
+    };
+    lower[i * n + j] = lo_c;
+    lower[j * n + i] = lo_c;
+    upper[i * n + j] = hi_c;
+    upper[j * n + i] = hi_c;
+}
+
+// ============================================================================
+// 7. Distance Sampling & 4D Metric-Matrix Embedding (Crippen & Havel 1988)
+// ============================================================================
+
+fn sample_and_embed_4d(em: &ExpandedMol, rng: &mut SplitMix64) -> Vec<f64> {
+    let n = em.n_total;
+    let mut lo = em.lower_bounds.clone();
+    let mut hi = em.upper_bounds.clone();
+    let mut d2 = vec![0.0_f64; n * n];
+
+    // Metrized distance sampling on first few pivots for cleaner Euclidean metric matrices.
+    let metrize_limit = n.min(20);
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let l = lo[i * n + j];
+            let u = hi[i * n + j].max(l);
+            let t = rng.next_f64();
+            let d = l + t * (u - l);
+            d2[i * n + j] = d * d;
+            d2[j * n + i] = d * d;
+            if i < metrize_limit {
+                lo[i * n + j] = d;
+                lo[j * n + i] = d;
+                hi[i * n + j] = d;
+                hi[j * n + i] = d;
+                // Partial triangle update from fixed edge (i, j).
+                for k in (j + 1)..n {
+                    let u_ik = hi[i * n + k];
+                    let l_ik = lo[i * n + k];
+                    let u_jk = hi[j * n + k];
+                    let l_jk = lo[j * n + k];
+                    let new_u = (d + u_jk).min(u_ik);
+                    let new_l = (d - u_jk).max(l_jk - d).max(l_ik);
+                    if new_l <= new_u {
+                        hi[i * n + k] = new_u;
+                        hi[k * n + i] = new_u;
+                        lo[i * n + k] = new_l;
+                        lo[k * n + i] = new_l;
+                    }
+                }
+            }
+        }
+    }
+
+    // Center the distance matrix into the Gram matrix G = -0.5 * J * D^2 * J.
+    let inv_n = 1.0 / (n as f64);
+    let mut row_mean = vec![0.0_f64; n];
+    let mut total_mean = 0.0_f64;
+    for i in 0..n {
+        let mut s = 0.0;
+        for j in 0..n {
+            s += d2[i * n + j];
+        }
+        row_mean[i] = s * inv_n;
+        total_mean += row_mean[i];
+    }
+    total_mean *= inv_n;
+
+    let mut gram = vec![0.0_f64; n * n];
+    for i in 0..n {
+        for j in i..n {
+            let g = -0.5 * (d2[i * n + j] - row_mean[i] - row_mean[j] + total_mean);
+            gram[i * n + j] = g;
+            gram[j * n + i] = g;
+        }
+    }
+
+    // Extract top 4 eigenpairs via deterministic power iteration with Hotelling deflation.
+    let dims = 4usize.min(n);
+    let mut coords4 = vec![0.0_f64; 4 * n];
+    let mut v = vec![0.0_f64; n];
+    let mut w = vec![0.0_f64; n];
+
+    for d in 0..dims {
+        let mut norm_sq = 0.0;
+        for val in &mut v {
+            let r = rng.next_signed();
+            *val = r;
+            norm_sq += r * r;
+        }
+        let inv = 1.0 / norm_sq.max(1e-18).sqrt();
+        for val in &mut v {
+            *val *= inv;
+        }
+
+        let mut lambda = 0.0;
+        let mut prev_lambda = f64::NEG_INFINITY;
+        for iter in 0..32 {
+            // w = gram * v
+            for (i, wi) in w.iter_mut().enumerate().take(n) {
+                let row = i * n;
+                let mut acc = 0.0;
+                for (j, &vj) in v.iter().enumerate().take(n) {
+                    acc += gram[row + j] * vj;
+                }
+                *wi = acc;
+            }
+            let mut n2 = 0.0;
+            let mut ray = 0.0;
+            for i in 0..n {
+                n2 += w[i] * w[i];
+                ray += v[i] * w[i];
+            }
+            lambda = ray;
+            if n2 < 1e-24 {
+                break;
+            }
+            let inv_norm = 1.0 / n2.sqrt();
+            for i in 0..n {
+                v[i] = w[i] * inv_norm;
+            }
+            if iter >= 6 && (lambda - prev_lambda).abs() < 1e-4 * lambda.abs().max(1.0) {
+                break;
+            }
+            prev_lambda = lambda;
+        }
+
+        if lambda > 1e-8 {
+            let scale = lambda.sqrt();
+            for i in 0..n {
+                coords4[4 * i + d] = scale * v[i];
+            }
+            // Deflate gram -= lambda * v * v^T.
+            for i in 0..n {
+                let lv = lambda * v[i];
+                let row = i * n;
+                for j in i..n {
+                    let g = gram[row + j] - lv * v[j];
+                    gram[row + j] = g;
+                    gram[j * n + i] = g;
+                }
+            }
+        } else {
+            // Small deterministic jitter keeps rank non-degenerate for tiny/planar molecules.
+            for i in 0..n {
+                coords4[4 * i + d] = 0.05 * rng.next_signed();
+            }
+        }
+    }
+
+    coords4
+}
+
+// ============================================================================
+// 8. Stage 1: 4D -> 3D Bounds + Chirality + Planarity Optimization (L-BFGS)
+// ============================================================================
+
+#[inline]
+fn chiral_signed_volume_4d(c: &[f64], nbs: [usize; 4]) -> f64 {
+    let [p0, p1, p2, p3] = nbs;
+    let a = [
+        c[4 * p2] - c[4 * p1],
+        c[4 * p2 + 1] - c[4 * p1 + 1],
+        c[4 * p2 + 2] - c[4 * p1 + 2],
+    ];
+    let b = [
+        c[4 * p3] - c[4 * p1],
+        c[4 * p3 + 1] - c[4 * p1 + 1],
+        c[4 * p3 + 2] - c[4 * p1 + 2],
+    ];
+    let d = [
+        c[4 * p0] - c[4 * p1],
+        c[4 * p0 + 1] - c[4 * p1 + 1],
+        c[4 * p0 + 2] - c[4 * p1 + 2],
+    ];
+    v3_dot(v3_cross(a, b), d)
+}
+
+fn eval_stage1(em: &ExpandedMol, c: &[f64], grad: &mut [f64], w4_weight: f64) -> f64 {
+    let n = em.n_total;
+    grad.fill(0.0);
+    let mut energy = 0.0_f64;
+
+    // 1. Distance bounds violations (4D).
+    for i in 0..n {
+        let xi = c[4 * i];
+        let yi = c[4 * i + 1];
+        let zi = c[4 * i + 2];
+        let wi = c[4 * i + 3];
+        for j in (i + 1)..n {
+            let slot = i * n + j;
+            let lo2 = em.lower_bounds_sq[slot];
+            let hi2 = em.upper_bounds_sq[slot];
+            let dx = xi - c[4 * j];
+            let dy = yi - c[4 * j + 1];
+            let dz = zi - c[4 * j + 2];
+            let dw = wi - c[4 * j + 3];
+            let r2 = dx * dx + dy * dy + dz * dz + dw * dw;
+            if r2 > hi2 {
+                let k = match em.topo_dist[slot] {
+                    1 => 4.0,
+                    2 => 2.5,
+                    3 => 1.5,
+                    _ => 0.8,
+                };
+                let diff = r2 - hi2;
+                let denom = hi2.max(1.0);
+                energy += k * diff * diff / denom;
+                let g = 4.0 * k * diff / denom;
+                grad[4 * i] += g * dx;
+                grad[4 * i + 1] += g * dy;
+                grad[4 * i + 2] += g * dz;
+                grad[4 * i + 3] += g * dw;
+                grad[4 * j] -= g * dx;
+                grad[4 * j + 1] -= g * dy;
+                grad[4 * j + 2] -= g * dz;
+                grad[4 * j + 3] -= g * dw;
+            } else if r2 < lo2 {
+                let k = match em.topo_dist[slot] {
+                    1 => 4.0,
+                    2 => 2.5,
+                    3 => 1.5,
+                    _ => 0.8,
+                };
+                let diff = lo2 - r2;
+                let denom = lo2.max(1.0);
+                energy += k * diff * diff / denom;
+                let g = -4.0 * k * diff / denom;
+                grad[4 * i] += g * dx;
+                grad[4 * i + 1] += g * dy;
+                grad[4 * i + 2] += g * dz;
+                grad[4 * i + 3] += g * dw;
+                grad[4 * j] -= g * dx;
+                grad[4 * j + 1] -= g * dy;
+                grad[4 * j + 2] -= g * dz;
+                grad[4 * j + 3] -= g * dw;
+            }
+        }
+    }
+
+    // 2. Chiral signed-volume lock (on xyz).
+    for ch in &em.chirals {
+        energy += accum_chiral_penalty(c, grad, 4, ch, 8.0);
+    }
+
+    // 3. Out-of-plane planarity for aromatic/sp2 centers (on xyz).
+    for imp in &em.impropers {
+        energy += accum_improper_oop(c, grad, 4, imp, imp.k_oop * 0.30);
+    }
+
+    // 4. Fourth-coordinate collapse term.
+    for i in 0..n {
+        let wi = c[4 * i + 3];
+        energy += w4_weight * wi * wi;
+        grad[4 * i + 3] += 2.0 * w4_weight * wi;
+    }
+
+    energy
+}
+
+fn run_lbfgs_stage1(em: &ExpandedMol, coords: &mut [f64], max_iters: usize, w4_weight: f64) {
+    lbfgs_minimize(coords, max_iters, 6, 1e-2, 1e-3, |x, g| {
+        eval_stage1(em, x, g, w4_weight)
+    });
+}
+
+// ============================================================================
+// 9. Stage 2: UFF-Inspired 3D Force Field with Exact Analytic Gradients
+// ============================================================================
+
+fn eval_stage2(
+    em: &ExpandedMol,
+    c: &[f64],
+    grad: &mut [f64],
+    chiral_weight: f64,
+    vdw_scale: f64,
+    include_chiral_and_ez: bool,
+) -> f64 {
+    grad.fill(0.0);
+    let mut energy = 0.0_f64;
+
+    // 1. Harmonic bond stretching.
+    for b in &em.bonds {
+        let i = b.a;
+        let j = b.b;
+        let dx = c[3 * i] - c[3 * j];
+        let dy = c[3 * i + 1] - c[3 * j + 1];
+        let dz = c[3 * i + 2] - c[3 * j + 2];
+        let r2 = dx * dx + dy * dy + dz * dz;
+        let r = r2.max(1e-12).sqrt();
+        let diff = r - b.r0;
+        energy += 0.5 * b.k_stretch * diff * diff;
+        let coeff = b.k_stretch * diff / r;
+        grad[3 * i] += coeff * dx;
+        grad[3 * i + 1] += coeff * dy;
+        grad[3 * i + 2] += coeff * dz;
+        grad[3 * j] -= coeff * dx;
+        grad[3 * j + 1] -= coeff * dy;
+        grad[3 * j + 2] -= coeff * dz;
+    }
+
+    // 2. Angle bending (cosine-harmonic avoids 1/sin(theta) singularity!).
+    for ang in &em.angles {
+        let i = ang.i;
+        let j = ang.j;
+        let k = ang.k;
+        let u = [
+            c[3 * i] - c[3 * j],
+            c[3 * i + 1] - c[3 * j + 1],
+            c[3 * i + 2] - c[3 * j + 2],
+        ];
+        let v = [
+            c[3 * k] - c[3 * j],
+            c[3 * k + 1] - c[3 * j + 1],
+            c[3 * k + 2] - c[3 * j + 2],
+        ];
+        let ru2 = v3_dot(u, u).max(1e-12);
+        let rv2 = v3_dot(v, v).max(1e-12);
+        let ru = ru2.sqrt();
+        let rv = rv2.sqrt();
+        let uv = v3_dot(u, v);
+        let cos_t = (uv / (ru * rv)).clamp(-1.0, 1.0);
+
+        let d_e_dcos = if ang.is_linear {
+            // E = k * (1 + cos(theta)) -> minimum at theta = 180°.
+            energy += ang.k_bend * (1.0 + cos_t);
+            ang.k_bend
+        } else {
+            // E = 0.5 * (k / sin^2(theta0)) * (cos(theta) - cos(theta0))^2.
+            let c0 = ang.theta0.cos();
+            let s0_sq = (1.0 - c0 * c0).max(0.25);
+            let k_eff = ang.k_bend / s0_sq;
+            let dc = cos_t - c0;
+            energy += 0.5 * k_eff * dc * dc;
+            k_eff * dc
+        };
+
+        // d(cos_t)/du = (v / (ru * rv)) - (cos_t / ru2) * u
+        let inv_rurv = 1.0 / (ru * rv);
+        let gi = [
+            d_e_dcos * (v[0] * inv_rurv - (cos_t / ru2) * u[0]),
+            d_e_dcos * (v[1] * inv_rurv - (cos_t / ru2) * u[1]),
+            d_e_dcos * (v[2] * inv_rurv - (cos_t / ru2) * u[2]),
+        ];
+        let gk = [
+            d_e_dcos * (u[0] * inv_rurv - (cos_t / rv2) * v[0]),
+            d_e_dcos * (u[1] * inv_rurv - (cos_t / rv2) * v[1]),
+            d_e_dcos * (u[2] * inv_rurv - (cos_t / rv2) * v[2]),
+        ];
+        for d in 0..3 {
+            grad[3 * i + d] += gi[d];
+            grad[3 * k + d] += gk[d];
+            grad[3 * j + d] -= gi[d] + gk[d];
+        }
+    }
+
+    // 3. Fourier torsions (exact analytic gradient via cross products).
+    for tor in &em.torsions {
+        energy += accum_torsion(c, grad, tor);
+    }
+
+    // 4. Out-of-plane planarity impropers (aromatic rings, sp2 carbonyls/alkenes, amide N).
+    for imp in &em.impropers {
+        energy += accum_improper_oop(c, grad, 3, imp, imp.k_oop);
+    }
+
+    // 5. Soft-core Lennard-Jones 12-6 vdW (>= 1-4 pairs), sqrt-free on the common r >= r_soft branch.
+    if vdw_scale > 0.0 {
+        for nb in &em.nb_pairs {
+            let i = nb.i;
+            let j = nb.j;
+            let dx = c[3 * i] - c[3 * j];
+            let dy = c[3 * i + 1] - c[3 * j + 1];
+            let dz = c[3 * i + 2] - c[3 * j + 2];
+            let r2 = dx * dx + dy * dy + dz * dz;
+            if r2 > 64.0 {
+                continue;
+            }
+            let r_min = nb.r_min;
+            let r_min2 = r_min * r_min;
+            let r_soft2 = 0.3844 * r_min2; // (0.62 * r_min)^2
+            let eps_eff = nb.eps * nb.scale * vdw_scale;
+            if r2 >= r_soft2 {
+                let inv_r2 = 1.0 / r2;
+                let x2 = r_min2 * inv_r2;
+                let x6 = x2 * x2 * x2;
+                let x12 = x6 * x6;
+                energy += eps_eff * (x12 - 2.0 * x6);
+                let d_e_dr_over_r = -12.0 * eps_eff * (x12 - x6) * inv_r2;
+                grad[3 * i] += d_e_dr_over_r * dx;
+                grad[3 * i + 1] += d_e_dr_over_r * dy;
+                grad[3 * i + 2] += d_e_dr_over_r * dz;
+                grad[3 * j] -= d_e_dr_over_r * dx;
+                grad[3 * j + 1] -= d_e_dr_over_r * dy;
+                grad[3 * j + 2] -= d_e_dr_over_r * dz;
+            } else {
+                // C^1 continuation capped at gentle slope to push clashes apart cleanly.
+                let r = r2.max(1e-8).sqrt();
+                let r_soft = 0.62 * r_min;
+                let x = r_min / r_soft;
+                let x2 = x * x;
+                let x6 = x2 * x2 * x2;
+                let x12 = x6 * x6;
+                let e0 = eps_eff * (x12 - 2.0 * x6);
+                let g0 = (-12.0 * eps_eff * (x12 - x6) / r_soft).max(-180.0);
+                let dr = r - r_soft;
+                energy += e0 + g0 * dr + 90.0 * dr * dr;
+                let d_e_dr_over_r = (g0 + 180.0 * dr) / r;
+                grad[3 * i] += d_e_dr_over_r * dx;
+                grad[3 * i + 1] += d_e_dr_over_r * dy;
+                grad[3 * i + 2] += d_e_dr_over_r * dz;
+                grad[3 * j] -= d_e_dr_over_r * dx;
+                grad[3 * j + 1] -= d_e_dr_over_r * dy;
+                grad[3 * j + 2] -= d_e_dr_over_r * dz;
+            }
+        }
+    }
+
+    // 6. Chiral signed-volume lock (strong penalty against inversion).
+    if include_chiral_and_ez {
+        for ch in &em.chirals {
+            energy += accum_chiral_penalty(c, grad, 3, ch, chiral_weight);
+        }
+    }
+
+    energy
+}
+
+fn accum_torsion(c: &[f64], grad: &mut [f64], tor: &TorsionTerm) -> f64 {
+    let i = tor.i;
+    let j = tor.j;
+    let k = tor.k;
+    let l = tor.l;
+
+    let pi = [c[3 * i], c[3 * i + 1], c[3 * i + 2]];
+    let pj = [c[3 * j], c[3 * j + 1], c[3 * j + 2]];
+    let pk = [c[3 * k], c[3 * k + 1], c[3 * k + 2]];
+    let pl = [c[3 * l], c[3 * l + 1], c[3 * l + 2]];
+
+    let b1 = v3_sub(pj, pi);
+    let b2 = v3_sub(pk, pj);
+    let b3 = v3_sub(pl, pk);
+
+    let c1 = v3_cross(b1, b2);
+    let c2 = v3_cross(b2, b3);
+    let c1_sq = v3_dot(c1, c1);
+    let c2_sq = v3_dot(c2, c2);
+    let b2_sq = v3_dot(b2, b2);
+    if c1_sq < 1e-10 || c2_sq < 1e-10 || b2_sq < 1e-10 {
+        return 0.0;
+    }
+    let b2_len = b2_sq.sqrt();
+    let c1_len = c1_sq.sqrt();
+    let c2_len = c2_sq.sqrt();
+
+    let cos_phi = (v3_dot(c1, c2) / (c1_len * c2_len)).clamp(-1.0, 1.0);
+    let sin_phi = (v3_dot(v3_cross(c1, c2), b2) / (c1_len * c2_len * b2_len)).clamp(-1.0, 1.0);
+
+    // Exact Chebyshev identities eliminate atan2/cos/sin for n = 1, 2, 3.
+    let (cos_n, sin_n) = match tor.n as i32 {
+        1 => (cos_phi, sin_phi),
+        2 => (2.0 * cos_phi * cos_phi - 1.0, 2.0 * sin_phi * cos_phi),
+        3 => (
+            cos_phi * (4.0 * cos_phi * cos_phi - 3.0),
+            sin_phi * (4.0 * cos_phi * cos_phi - 1.0),
+        ),
+        _ => {
+            let phi = sin_phi.atan2(cos_phi);
+            ((tor.n * phi).cos(), (tor.n * phi).sin())
+        }
+    };
+
+    // E = 0.5 * v * (1 + s * cos(n * phi))
+    // dE/dphi = -0.5 * v * s * n * sin(n * phi)
+    let energy = 0.5 * tor.v * (1.0 + tor.s * cos_n);
+    let d_e_dphi = -0.5 * tor.v * tor.s * tor.n * sin_n;
+
+    // Exact Blondel & Karplus (1996) analytic torsion gradients (b1 = pj-pi, b2 = pk-pj, b3 = pl-pk).
+    // Verified: sum of forces == 0 and total torque == 0 for arbitrary bond angles.
+    let gi = v3_scale(c1, -d_e_dphi * b2_len / c1_sq);
+    let gl = v3_scale(c2, d_e_dphi * b2_len / c2_sq);
+    let f1 = -v3_dot(b1, b2) / b2_sq;
+    let f2 = -v3_dot(b3, b2) / b2_sq;
+    let gj = v3_add(v3_scale(gi, f1 - 1.0), v3_scale(gl, -f2));
+    let gk = v3_add(v3_scale(gl, f2 - 1.0), v3_scale(gi, -f1));
+
+    for d in 0..3 {
+        grad[3 * i + d] += gi[d];
+        grad[3 * j + d] += gj[d];
+        grad[3 * k + d] += gk[d];
+        grad[3 * l + d] += gl[d];
+    }
+    energy
+}
+
+fn accum_improper_oop(
+    c: &[f64],
+    grad: &mut [f64],
+    stride: usize,
+    imp: &ImproperTerm,
+    k_oop: f64,
+) -> f64 {
+    let pc = [
+        c[stride * imp.center],
+        c[stride * imp.center + 1],
+        c[stride * imp.center + 2],
+    ];
+    let pa = [
+        c[stride * imp.a],
+        c[stride * imp.a + 1],
+        c[stride * imp.a + 2],
+    ];
+    let pb = [
+        c[stride * imp.b],
+        c[stride * imp.b + 1],
+        c[stride * imp.b + 2],
+    ];
+    let pd = [
+        c[stride * imp.c],
+        c[stride * imp.c + 1],
+        c[stride * imp.c + 2],
+    ];
+
+    // Use volume-based planarity with normalized area denominator so units are Å^2 (height^2):
+    // h = ((pb - pa) x (pd - pa)) . (pc - pa) / |(pb - pa) x (pd - pa)|
+    // Exact gradient of h^2 treated with smooth area normalization.
+    let u = v3_sub(pb, pa);
+    let v = v3_sub(pd, pa);
+    let w = v3_sub(pc, pa);
+    let cr = v3_cross(u, v);
+    let area2 = v3_dot(cr, cr);
+    if area2 < 1e-8 {
+        return 0.0;
+    }
+    let area = area2.sqrt();
+    let n_hat = v3_scale(cr, 1.0 / area);
+    let h = v3_dot(n_hat, w);
+    let energy = k_oop * h * h;
+
+    // Gradient of h = (cr . w) / |cr|
+    let d_e_dh = 2.0 * k_oop * h;
+    let inv_area = 1.0 / area;
+    let w_perp = v3_sub(w, v3_scale(n_hat, h));
+    let d_h_dcr = v3_scale(w_perp, inv_area);
+
+    let gc = v3_scale(n_hat, d_e_dh);
+    let gu = v3_scale(v3_cross(v, d_h_dcr), d_e_dh); // d((u x v) . p)/du = v x p
+    let gv = v3_scale(v3_cross(d_h_dcr, u), d_e_dh); // d((u x v) . p)/dv = p x u
+    let ga = v3_scale(v3_add(v3_add(gc, gu), gv), -1.0);
+
+    for d in 0..3 {
+        grad[stride * imp.center + d] += gc[d];
+        grad[stride * imp.b + d] += gu[d];
+        grad[stride * imp.c + d] += gv[d];
+        grad[stride * imp.a + d] += ga[d];
+    }
+    energy
+}
+
+fn accum_chiral_penalty(
+    c: &[f64],
+    grad: &mut [f64],
+    stride: usize,
+    ch: &ChiralConstraint,
+    weight: f64,
+) -> f64 {
+    let [p0, p1, p2, p3] = ch.nbs;
+    let r0 = [c[stride * p0], c[stride * p0 + 1], c[stride * p0 + 2]];
+    let r1 = [c[stride * p1], c[stride * p1 + 1], c[stride * p1 + 2]];
+    let r2 = [c[stride * p2], c[stride * p2 + 1], c[stride * p2 + 2]];
+    let r3 = [c[stride * p3], c[stride * p3 + 1], c[stride * p3 + 2]];
+
+    let a = v3_sub(r2, r1);
+    let b = v3_sub(r3, r1);
+    let d = v3_sub(r0, r1);
+    let ab = v3_cross(a, b);
+    let vol = v3_dot(ab, d);
+    let signed_v = ch.target_sign * vol;
+    if signed_v >= ch.min_volume {
+        return 0.0;
+    }
+
+    let diff = ch.min_volume - signed_v;
+    let energy = weight * diff * diff;
+    let coeff = -2.0 * weight * diff * ch.target_sign;
+
+    // V = (a x b) . d where a = r2 - r1, b = r3 - r1, d = r0 - r1
+    let g0 = v3_scale(ab, coeff);
+    let g2 = v3_scale(v3_cross(b, d), coeff);
+    let g3 = v3_scale(v3_cross(d, a), coeff);
+    let g1 = v3_scale(v3_add(v3_add(g0, g2), g3), -1.0);
+
+    for k in 0..3 {
+        grad[stride * p0 + k] += g0[k];
+        grad[stride * p1 + k] += g1[k];
+        grad[stride * p2 + k] += g2[k];
+        grad[stride * p3 + k] += g3[k];
+    }
+    energy
+}
+
+fn evaluate_ff_energy_only(em: &ExpandedMol, c: &[f64]) -> f64 {
+    let mut dummy = vec![0.0_f64; c.len()];
+    eval_stage2(em, c, &mut dummy, 0.0, 1.0, false)
+}
+
+fn run_lbfgs_stage2(
+    em: &ExpandedMol,
+    coords: &mut [f64],
+    max_iters: usize,
+    chiral_weight: f64,
+    vdw_scale: f64,
+) -> f64 {
+    lbfgs_minimize(coords, max_iters, 10, 0.30, 2.5e-3, |x, g| {
+        eval_stage2(em, x, g, chiral_weight, vdw_scale, true)
+    })
+}
+
+// ============================================================================
+// 10. Generic Compact L-BFGS (m = 12, Armijo Backtracking Line Search)
+// ============================================================================
+
+fn lbfgs_minimize<F>(
+    x: &mut [f64],
+    max_iters: usize,
+    m: usize,
+    grad_tol: f64,
+    df_tol: f64,
+    mut eval: F,
+) -> f64
+where
+    F: FnMut(&[f64], &mut [f64]) -> f64,
+{
+    let dim = x.len();
+    let mut g = vec![0.0_f64; dim];
+    let mut g_new = vec![0.0_f64; dim];
+    let mut x_new = vec![0.0_f64; dim];
+    let mut q = vec![0.0_f64; dim];
+    let mut dir = vec![0.0_f64; dim];
+
+    // Pre-allocated flat ring buffer avoids per-iteration heap allocations.
+    let mut s_buf = vec![0.0_f64; m * dim];
+    let mut y_buf = vec![0.0_f64; m * dim];
+    let mut rho_buf = vec![0.0_f64; m];
+    let mut alpha = vec![0.0_f64; m];
+    let mut hist_len = 0usize;
+    let mut hist_head = 0usize; // oldest slot when full; next write slot = (head + len) % m
+
+    let mut f = eval(x, &mut g);
+    if !f.is_finite() {
+        return f64::INFINITY;
+    }
+
+    let mut g_norm = dot(&g, &g).sqrt();
+    for _ in 0..max_iters {
+        g_norm = dot(&g, &g).sqrt();
+        if !g_norm.is_finite() || g_norm < grad_tol {
+            break;
+        }
+
+        // Two-loop L-BFGS recursion (ordered oldest 0 .. newest hist_len-1).
+        q.copy_from_slice(&g);
+        for offset in (0..hist_len).rev() {
+            let slot = (hist_head + offset) % m;
+            let s_slice = &s_buf[slot * dim..(slot + 1) * dim];
+            let y_slice = &y_buf[slot * dim..(slot + 1) * dim];
+            let a = rho_buf[slot] * dot(s_slice, &q);
+            alpha[offset] = a;
+            for i in 0..dim {
+                q[i] -= a * y_slice[i];
+            }
+        }
+        let gamma = if hist_len > 0 {
+            let newest = (hist_head + hist_len - 1) % m;
+            let s_slice = &s_buf[newest * dim..(newest + 1) * dim];
+            let y_slice = &y_buf[newest * dim..(newest + 1) * dim];
+            let sy = dot(s_slice, y_slice);
+            let yy = dot(y_slice, y_slice);
+            if yy > 1e-18 && sy > 1e-18 {
+                sy / yy
+            } else {
+                1.0 / g_norm.max(1.0)
+            }
+        } else {
+            1.0 / g_norm.max(1.0)
+        };
+        for i in 0..dim {
+            dir[i] = -gamma * q[i];
+        }
+        for (offset, &a_val) in alpha.iter().enumerate().take(hist_len) {
+            let slot = (hist_head + offset) % m;
+            let s_slice = &s_buf[slot * dim..(slot + 1) * dim];
+            let y_slice = &y_buf[slot * dim..(slot + 1) * dim];
+            let beta = rho_buf[slot] * dot(y_slice, &dir);
+            let diff = a_val - beta;
+            for i in 0..dim {
+                dir[i] += diff * s_slice[i];
+            }
+        }
+
+        // Ensure descent direction; fall back to negative gradient if history went stale.
+        let mut dg = dot(&dir, &g);
+        if !dg.is_finite() || dg >= 0.0 {
+            hist_len = 0;
+            hist_head = 0;
+            let scale = 1.0 / g_norm.max(1.0);
+            for i in 0..dim {
+                dir[i] = -scale * g[i];
+            }
+            dg = dot(&dir, &g);
+        }
+
+        // Cap maximum single-atom step size to prevent explosions on stiff bonds.
+        let mut max_step = 0.0_f64;
+        for &d in &dir {
+            max_step = max_step.max(d.abs());
+        }
+        let mut step = if max_step > 0.35 {
+            0.35 / max_step
+        } else {
+            1.0
+        };
+
+        let mut accepted = false;
+        let mut f_new = f;
+        for _ in 0..16 {
+            for i in 0..dim {
+                x_new[i] = x[i] + step * dir[i];
+            }
+            f_new = eval(&x_new, &mut g_new);
+            if f_new.is_finite() && f_new <= f + 1e-4 * step * dg {
+                accepted = true;
+                break;
+            }
+            step *= 0.5;
+        }
+        if !accepted {
+            if hist_len > 0 {
+                hist_len = 0;
+                hist_head = 0;
+                continue;
+            }
+            break;
+        }
+
+        let write_slot = if hist_len < m {
+            (hist_head + hist_len) % m
+        } else {
+            hist_head
+        };
+        let mut sy = 0.0_f64;
+        let s_off = write_slot * dim;
+        for i in 0..dim {
+            let si = x_new[i] - x[i];
+            let yi = g_new[i] - g[i];
+            s_buf[s_off + i] = si;
+            y_buf[s_off + i] = yi;
+            sy += si * yi;
+        }
+        if sy > 1e-12 {
+            rho_buf[write_slot] = 1.0 / sy;
+            if hist_len < m {
+                hist_len += 1;
+            } else {
+                hist_head = (hist_head + 1) % m;
+            }
+        }
+
+        let df = (f - f_new).abs();
+        x.copy_from_slice(&x_new);
+        g.copy_from_slice(&g_new);
+        f = f_new;
+        if df < df_tol && step * max_step < 1e-3 {
+            g_norm = dot(&g, &g).sqrt();
+            break;
+        }
+    }
+    g_norm
+}
+
+// ============================================================================
+// 11. Stereochemical & Geometric Validation Helpers
+// ============================================================================
+
+fn verify_chirality(em: &ExpandedMol, c: &[f64]) -> bool {
+    for ch in &em.chirals {
+        let [p0, p1, p2, p3] = ch.nbs;
+        let r0 = [c[3 * p0], c[3 * p0 + 1], c[3 * p0 + 2]];
+        let r1 = [c[3 * p1], c[3 * p1 + 1], c[3 * p1 + 2]];
+        let r2 = [c[3 * p2], c[3 * p2 + 1], c[3 * p2 + 2]];
+        let r3 = [c[3 * p3], c[3 * p3 + 1], c[3 * p3 + 2]];
+        let vol = v3_dot(v3_cross(v3_sub(r2, r1), v3_sub(r3, r1)), v3_sub(r0, r1));
+        if !vol.is_finite() || vol * ch.target_sign <= 0.2 {
+            return false;
+        }
+    }
+    true
+}
+
+fn verify_ez(em: &ExpandedMol, c: &[f64]) -> bool {
+    for ez in &em.ez_bonds {
+        let phi = dihedral_deg_slice(c, ez.u_ref, ez.u, ez.v, ez.v_ref);
+        if !phi.is_finite() {
+            return false;
+        }
+        let abs_phi = phi.abs();
+        if ez.is_cis && abs_phi > 35.0 {
+            return false;
+        }
+        if !ez.is_cis && abs_phi < 145.0 {
+            return false;
+        }
+    }
+    true
+}
+
+fn min_nonbonded_dist(em: &ExpandedMol, c: &[f64]) -> f64 {
+    let mut min_d = f64::INFINITY;
+    for nb in &em.nb_pairs {
+        let i = nb.i;
+        let j = nb.j;
+        let dx = c[3 * i] - c[3 * j];
+        let dy = c[3 * i + 1] - c[3 * j + 1];
+        let dz = c[3 * i + 2] - c[3 * j + 2];
+        let d = (dx * dx + dy * dy + dz * dz).sqrt();
+        if d < min_d {
+            min_d = d;
+        }
+    }
+    min_d
+}
+
+fn dihedral_deg_slice(c: &[f64], i: usize, j: usize, k: usize, l: usize) -> f64 {
+    let pi = [c[3 * i], c[3 * i + 1], c[3 * i + 2]];
+    let pj = [c[3 * j], c[3 * j + 1], c[3 * j + 2]];
+    let pk = [c[3 * k], c[3 * k + 1], c[3 * k + 2]];
+    let pl = [c[3 * l], c[3 * l + 1], c[3 * l + 2]];
+    let b0 = v3_sub(pi, pj);
+    let b1 = v3_sub(pk, pj);
+    let b2 = v3_sub(pl, pk);
+    let b1_norm = v3_norm(b1);
+    if b1_norm < 1e-12 {
+        return f64::NAN;
+    }
+    let b1_u = v3_scale(b1, 1.0 / b1_norm);
+    let v = v3_sub(b0, v3_scale(b1_u, v3_dot(b0, b1_u)));
+    let w = v3_sub(b2, v3_scale(b1_u, v3_dot(b2, b1_u)));
+    let x = v3_dot(v, w);
+    let y = v3_dot(v3_cross(b1_u, v), w);
+    y.atan2(x).to_degrees()
+}
+
+// ============================================================================
+// 12. Horn (1987) 4×4 Quaternion Kabsch Alignment
+// ============================================================================
+
+fn center_coords_on_subset(coords: &[f64], subset: &[usize]) -> Vec<f64> {
+    let n = coords.len() / 3;
+    let m = subset.len().max(1) as f64;
+    let mut cen = [0.0_f64; 3];
+    for &i in subset {
+        cen[0] += coords[3 * i];
+        cen[1] += coords[3 * i + 1];
+        cen[2] += coords[3 * i + 2];
+    }
+    cen[0] /= m;
+    cen[1] /= m;
+    cen[2] /= m;
+    let mut out = vec![0.0_f64; coords.len()];
+    for i in 0..n {
+        out[3 * i] = coords[3 * i] - cen[0];
+        out[3 * i + 1] = coords[3 * i + 1] - cen[1];
+        out[3 * i + 2] = coords[3 * i + 2] - cen[2];
+    }
+    out
+}
+
+fn kabsch_align_coords(mobile: &[f64], target: &[f64], heavy_indices: &[usize]) -> (f64, Vec<f64>) {
+    let (rmsd, rot, cm, ct) = horn_kabsch_rmsd_and_transform(mobile, target, heavy_indices);
+    let n = mobile.len() / 3;
+    let mut out = vec![0.0_f64; mobile.len()];
+    for i in 0..n {
+        let p = [
+            mobile[3 * i] - cm[0],
+            mobile[3 * i + 1] - cm[1],
+            mobile[3 * i + 2] - cm[2],
+        ];
+        out[3 * i] = rot[0][0] * p[0] + rot[0][1] * p[1] + rot[0][2] * p[2] + ct[0];
+        out[3 * i + 1] = rot[1][0] * p[0] + rot[1][1] * p[1] + rot[1][2] * p[2] + ct[1];
+        out[3 * i + 2] = rot[2][0] * p[0] + rot[2][1] * p[1] + rot[2][2] * p[2] + ct[2];
+    }
+    (rmsd, out)
+}
+
+/// Returns `(rmsd, rotation_3x3, centroid_mobile, centroid_target)` aligning `mobile -> target`.
+fn horn_kabsch_rmsd_and_transform(
+    mobile: &[f64],
+    target: &[f64],
+    indices: &[usize],
+) -> (f64, [[f64; 3]; 3], [f64; 3], [f64; 3]) {
+    let m = indices.len();
+    if m == 0 {
+        return (
+            0.0,
+            [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            [0.0; 3],
+            [0.0; 3],
+        );
+    }
+    let inv_m = 1.0 / (m as f64);
+    let mut cm = [0.0_f64; 3];
+    let mut ct = [0.0_f64; 3];
+    for &i in indices {
+        cm[0] += mobile[3 * i];
+        cm[1] += mobile[3 * i + 1];
+        cm[2] += mobile[3 * i + 2];
+        ct[0] += target[3 * i];
+        ct[1] += target[3 * i + 1];
+        ct[2] += target[3 * i + 2];
+    }
+    for d in 0..3 {
+        cm[d] *= inv_m;
+        ct[d] *= inv_m;
+    }
+
+    // Covariance S = sum_k p_k q_k^T (mobile x target) and sum of squared norms.
+    let mut s = [[0.0_f64; 3]; 3];
+    let mut norm_sum = 0.0_f64;
+    for &i in indices {
+        let p = [
+            mobile[3 * i] - cm[0],
+            mobile[3 * i + 1] - cm[1],
+            mobile[3 * i + 2] - cm[2],
+        ];
+        let q = [
+            target[3 * i] - ct[0],
+            target[3 * i + 1] - ct[1],
+            target[3 * i + 2] - ct[2],
+        ];
+        norm_sum += v3_dot(p, p) + v3_dot(q, q);
+        for r in 0..3 {
+            for c in 0..3 {
+                s[r][c] += p[r] * q[c];
+            }
+        }
+    }
+
+    let sxx = s[0][0];
+    let sxy = s[0][1];
+    let sxz = s[0][2];
+    let syx = s[1][0];
+    let syy = s[1][1];
+    let syz = s[1][2];
+    let szx = s[2][0];
+    let szy = s[2][1];
+    let szz = s[2][2];
+
+    // Horn (1987) symmetric 4x4 quaternion matrix N.
+    let n_mat = [
+        [sxx + syy + szz, syz - szy, szx - sxz, sxy - syx],
+        [syz - szy, sxx - syy - szz, sxy + syx, szx + sxz],
+        [szx - sxz, sxy + syx, -sxx + syy - szz, syz + szy],
+        [sxy - syx, szx + sxz, syz + szy, -sxx - syy + szz],
+    ];
+
+    let (_lambda_max, q_best) = jacobi_max_eigen_4x4(n_mat);
+    let rot = quaternion_to_rot3(q_best);
+    // Compute RMSD directly from rotated coordinates to avoid catastrophic cancellation
+    // when two conformers are nearly identical (rigid rotation -> ~1e-15 Å).
+    let mut sq_err = 0.0_f64;
+    for &i in indices {
+        let p = [
+            mobile[3 * i] - cm[0],
+            mobile[3 * i + 1] - cm[1],
+            mobile[3 * i + 2] - cm[2],
+        ];
+        let q = [
+            target[3 * i] - ct[0],
+            target[3 * i + 1] - ct[1],
+            target[3 * i + 2] - ct[2],
+        ];
+        let rx = rot[0][0] * p[0] + rot[0][1] * p[1] + rot[0][2] * p[2] - q[0];
+        let ry = rot[1][0] * p[0] + rot[1][1] * p[1] + rot[1][2] * p[2] - q[1];
+        let rz = rot[2][0] * p[0] + rot[2][1] * p[1] + rot[2][2] * p[2] - q[2];
+        sq_err += rx * rx + ry * ry + rz * rz;
+    }
+    let _ = norm_sum;
+    let rmsd = (sq_err * inv_m).sqrt();
+    (rmsd, rot, cm, ct)
+}
+
+/// Exact symmetric 4×4 Jacobi eigensolver returning `(max_eigenvalue, unit_eigenvector)`.
+fn jacobi_max_eigen_4x4(mut a: [[f64; 4]; 4]) -> (f64, [f64; 4]) {
+    let mut v = [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [0.0, 0.0, 1.0, 0.0],
+        [0.0, 0.0, 0.0, 1.0],
+    ];
+
+    for _ in 0..32 {
+        let mut p = 0usize;
+        let mut q = 1usize;
+        let mut max_off = 0.0_f64;
+        for (i, row) in a.iter().enumerate() {
+            for (j, &entry) in row.iter().enumerate().skip(i + 1) {
+                let val = entry.abs();
+                if val > max_off {
+                    max_off = val;
+                    p = i;
+                    q = j;
+                }
+            }
+        }
+        if max_off < 1e-14 {
+            break;
+        }
+        let app = a[p][p];
+        let aqq = a[q][q];
+        let apq = a[p][q];
+        let phi = 0.5 * (2.0 * apq).atan2(aqq - app);
+        let c = phi.cos();
+        let s = phi.sin();
+
+        // Update matrix A = J^T A J.
+        a[p][p] = c * c * app - 2.0 * s * c * apq + s * s * aqq;
+        a[q][q] = s * s * app + 2.0 * s * c * apq + c * c * aqq;
+        a[p][q] = 0.0;
+        a[q][p] = 0.0;
+        #[allow(clippy::needless_range_loop)]
+        for k in 0..4 {
+            if k != p && k != q {
+                let akp = a[k][p];
+                let akq = a[k][q];
+                a[k][p] = c * akp - s * akq;
+                a[p][k] = a[k][p];
+                a[k][q] = s * akp + c * akq;
+                a[q][k] = a[k][q];
+            }
+        }
+        for row in &mut v {
+            let vrp = row[p];
+            let vrq = row[q];
+            row[p] = c * vrp - s * vrq;
+            row[q] = s * vrp + c * vrq;
+        }
+    }
+
+    let mut best = 0usize;
+    for i in 1..4 {
+        if a[i][i] > a[best][best] {
+            best = i;
+        }
+    }
+    let mut quat = [v[0][best], v[1][best], v[2][best], v[3][best]];
+    let norm = (quat[0] * quat[0] + quat[1] * quat[1] + quat[2] * quat[2] + quat[3] * quat[3])
+        .sqrt()
+        .max(1e-18);
+    for x in &mut quat {
+        *x /= norm;
+    }
+    (a[best][best], quat)
+}
+
+#[inline]
+fn quaternion_to_rot3(q: [f64; 4]) -> [[f64; 3]; 3] {
+    let [q0, qx, qy, qz] = q;
+    [
+        [
+            q0 * q0 + qx * qx - qy * qy - qz * qz,
+            2.0 * (qx * qy - q0 * qz),
+            2.0 * (qx * qz + q0 * qy),
+        ],
+        [
+            2.0 * (qy * qx + q0 * qz),
+            q0 * q0 - qx * qx + qy * qy - qz * qz,
+            2.0 * (qy * qz - q0 * qx),
+        ],
+        [
+            2.0 * (qz * qx - q0 * qy),
+            2.0 * (qz * qy + q0 * qx),
+            q0 * q0 - qx * qx - qy * qy + qz * qz,
+        ],
+    ]
+}
+
+// ============================================================================
+// 13. Vector Algebra Utilities
+// ============================================================================
+
+#[inline]
+fn dot(a: &[f64], b: &[f64]) -> f64 {
+    a.iter().zip(b.iter()).map(|(&x, &y)| x * y).sum()
+}
+
+#[inline]
+fn v3_add(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
+}
+
+#[inline]
+fn v3_sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
+}
+
+#[inline]
+fn v3_scale(a: [f64; 3], s: f64) -> [f64; 3] {
+    [a[0] * s, a[1] * s, a[2] * s]
+}
+
+#[inline]
+fn v3_dot(a: [f64; 3], b: [f64; 3]) -> f64 {
+    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
+}
+
+#[inline]
+fn v3_cross(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
+    [
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ]
+}
+
+#[inline]
+fn v3_norm(a: [f64; 3]) -> f64 {
+    v3_dot(a, a).sqrt()
+}
+
+// ============================================================================
+// 14. Unit & Validation Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::chem_analyt::conformer_shifts::{
+        compute_dihedral_deg, compute_ensemble_noe_contacts, predict_conformer_ensemble_shifts,
+        EnsembleShiftConfig,
+    };
+
+    fn dist(c: &Conformer3D, i: usize, j: usize) -> f64 {
+        v3_norm(v3_sub(
+            c.atoms[i].coords_angstrom,
+            c.atoms[j].coords_angstrom,
+        ))
+    }
+
+    fn plane_rmsd(pts: &[[f64; 3]]) -> f64 {
+        let m = pts.len() as f64;
+        let mut cen = [0.0; 3];
+        for p in pts {
+            cen[0] += p[0] / m;
+            cen[1] += p[1] / m;
+            cen[2] += p[2] / m;
+        }
+        // Best plane normal via Newell's method on ordered ring perimeter.
+        let mut nrm = [0.0; 3];
+        for i in 0..pts.len() {
+            let a = pts[i];
+            let b = pts[(i + 1) % pts.len()];
+            nrm[0] += (a[1] - b[1]) * (a[2] + b[2]);
+            nrm[1] += (a[2] - b[2]) * (a[0] + b[0]);
+            nrm[2] += (a[0] - b[0]) * (a[1] + b[1]);
+        }
+        let len = v3_norm(nrm);
+        if len < 1e-12 {
+            return 0.0;
+        }
+        let u = v3_scale(nrm, 1.0 / len);
+        let sq_sum: f64 = pts
+            .iter()
+            .map(|&p| {
+                let d = v3_dot(v3_sub(p, cen), u);
+                d * d
+            })
+            .sum();
+        (sq_sum / m).sqrt()
+    }
+
+    fn min_nonbonded_in_conf(mol: &AnalytMol, conf: &Conformer3D) -> f64 {
+        let em = build_expanded_mol(mol).unwrap();
+        let mut coords = vec![0.0; conf.atoms.len() * 3];
+        for (i, a) in conf.atoms.iter().enumerate() {
+            coords[3 * i] = a.coords_angstrom[0];
+            coords[3 * i + 1] = a.coords_angstrom[1];
+            coords[3 * i + 2] = a.coords_angstrom[2];
+        }
+        min_nonbonded_dist(&em, &coords)
+    }
+
+    #[test]
+    fn bond_length_accuracy_diverse_panel() {
+        let panel = [
+            ("ethane", "CC"),
+            ("ethene", "C=C"),
+            ("ethyne", "C#C"),
+            ("benzene", "c1ccccc1"),
+            ("ethanol", "CCO"),
+            ("acetic_acid", "CC(=O)O"),
+            ("acetone", "CC(=O)C"),
+            ("nma", "CC(=O)NC"),
+            ("fluorobenzene", "Fc1ccccc1"),
+            ("trimethylphosphine", "CP(C)C"),
+            ("tetramethylsilane", "C[Si](C)(C)C"),
+            ("chlorobenzene", "Clc1ccccc1"),
+            ("pyridine", "c1ccncc1"),
+            ("indole", "c1ccc2[nH]ccc2c1"),
+            ("caffeine", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
+        ];
+        let cfg = ConformerGenConfig {
+            n_conformers: 2,
+            max_attempts: 8,
+            seed: 42,
+            ..Default::default()
+        };
+        let mut worst_err = 0.0_f64;
+        for (name, smi) in panel {
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg)
+                .unwrap_or_else(|e| panic!("{name} ({smi}) failed: {e}"));
+            let em = build_expanded_mol(&mol).unwrap();
+            let conf = &res.ensemble.conformers[0];
+            for b in &em.bonds {
+                let d = dist(conf, b.a, b.b);
+                let err = (d - b.r0).abs();
+                worst_err = worst_err.max(err);
+                assert!(
+                    err <= 0.03,
+                    "{name}: bond {}-{} ({}-{}) len={d:.4}, expected={:.4}, err={err:.4}",
+                    em.elements[b.a],
+                    em.elements[b.b],
+                    b.a,
+                    b.b,
+                    b.r0
+                );
+            }
+        }
+        eprintln!("bond_length worst_err = {worst_err:.4} Å");
+        assert!(worst_err <= 0.03);
+    }
+
+    #[test]
+    fn aromatic_ring_planarity_under_0_02a() {
+        let panel = [
+            ("benzene", "c1ccccc1"),
+            ("naphthalene", "c1ccc2ccccc2c1"),
+            ("indole", "c1ccc2[nH]ccc2c1"),
+            ("caffeine", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
+        ];
+        let cfg = ConformerGenConfig {
+            n_conformers: 4,
+            max_attempts: 12,
+            seed: 7,
+            ..Default::default()
+        };
+        for (name, smi) in panel {
+            let (_, res) = generate_conformers_from_smiles(smi, &cfg)
+                .unwrap_or_else(|e| panic!("{name} failed: {e}"));
+            let conf = &res.ensemble.conformers[0];
+            assert!(
+                !conf.aromatic_rings.is_empty(),
+                "{name} should have populated AromaticRing3D entries"
+            );
+            for (ri, ring) in conf.aromatic_rings.iter().enumerate() {
+                let rmsd = plane_rmsd(&ring.vertices);
+                eprintln!("{name} ring {ri} planarity RMSD = {rmsd:.5} Å");
+                assert!(
+                    rmsd < 0.02,
+                    "{name} ring {ri} planarity RMSD = {rmsd:.5} Å (>= 0.02 Å)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cyclohexane_converges_to_chair() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 4,
+            max_attempts: 24,
+            seed: 123,
+            ..Default::default()
+        };
+        let (_, res) = generate_conformers_from_smiles("C1CCCCC1", &cfg).unwrap();
+        let conf = &res.ensemble.conformers[0];
+        let mut torsions = Vec::with_capacity(6);
+        for i in 0..6 {
+            let d = compute_dihedral_deg(
+                conf.atoms[i].coords_angstrom,
+                conf.atoms[(i + 1) % 6].coords_angstrom,
+                conf.atoms[(i + 2) % 6].coords_angstrom,
+                conf.atoms[(i + 3) % 6].coords_angstrom,
+            )
+            .unwrap();
+            torsions.push(d);
+        }
+        eprintln!("cyclohexane chair torsions (deg) = {torsions:.2?}");
+        for (i, &t) in torsions.iter().enumerate() {
+            assert!(
+                (45.0..=65.0).contains(&t.abs()),
+                "cyclohexane torsion {i} = {t:.2}° outside chair range [45°, 65°]; all={torsions:?}"
+            );
+            let next = torsions[(i + 1) % 6];
+            assert!(
+                t * next < 0.0,
+                "cyclohexane torsions must alternate signs: {torsions:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn double_bond_ez_butene_and_stilbene() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 4,
+            max_attempts: 16,
+            seed: 11,
+            ..Default::default()
+        };
+
+        // (E)-2-butene: C/C=C/C
+        let (_, e_but) = generate_conformers_from_smiles("C/C=C/C", &cfg).unwrap();
+        for conf in &e_but.ensemble.conformers {
+            let d = compute_dihedral_deg(
+                conf.atoms[0].coords_angstrom,
+                conf.atoms[1].coords_angstrom,
+                conf.atoms[2].coords_angstrom,
+                conf.atoms[3].coords_angstrom,
+            )
+            .unwrap();
+            assert!(d.abs() > 165.0, "(E)-2-butene dihedral={d:.2}°");
+        }
+
+        // (Z)-2-butene: C/C=C\C
+        let (_, z_but) = generate_conformers_from_smiles("C/C=C\\C", &cfg).unwrap();
+        for conf in &z_but.ensemble.conformers {
+            let d = compute_dihedral_deg(
+                conf.atoms[0].coords_angstrom,
+                conf.atoms[1].coords_angstrom,
+                conf.atoms[2].coords_angstrom,
+                conf.atoms[3].coords_angstrom,
+            )
+            .unwrap();
+            assert!(d.abs() < 15.0, "(Z)-2-butene dihedral={d:.2}°");
+        }
+
+        // (E)-stilbene: c1ccccc1/C=C/c2ccccc2
+        let (e_mol, e_stil) =
+            generate_conformers_from_smiles("c1ccccc1/C=C/c2ccccc2", &cfg).unwrap();
+        let e_em = build_expanded_mol(&e_mol).unwrap();
+        assert_eq!(e_em.ez_bonds.len(), 1);
+        let ez_e = &e_em.ez_bonds[0];
+        for (ci, conf) in e_stil.ensemble.conformers.iter().enumerate() {
+            let d = compute_dihedral_deg(
+                conf.atoms[ez_e.u_ref].coords_angstrom,
+                conf.atoms[ez_e.u].coords_angstrom,
+                conf.atoms[ez_e.v].coords_angstrom,
+                conf.atoms[ez_e.v_ref].coords_angstrom,
+            )
+            .unwrap();
+            eprintln!(
+                "  (E)-stilbene conf {ci}: E={:.3}, dihedral={d:.2}°, gnorm={:.3}",
+                conf.energy_kcal_mol,
+                {
+                    let mut x = vec![0.0; conf.atoms.len() * 3];
+                    for (ai, a) in conf.atoms.iter().enumerate() {
+                        x[3 * ai] = a.coords_angstrom[0];
+                        x[3 * ai + 1] = a.coords_angstrom[1];
+                        x[3 * ai + 2] = a.coords_angstrom[2];
+                    }
+                    let mut g = vec![0.0; x.len()];
+                    eval_stage2(&e_em, &x, &mut g, 350.0, 1.0, true);
+                    dot(&g, &g).sqrt()
+                }
+            );
+            assert!(d.abs() > 165.0, "(E)-stilbene dihedral={d:.2}°");
+        }
+
+        // (Z)-stilbene: c1ccccc1/C=C\c2ccccc2
+        let (z_mol, z_stil) =
+            generate_conformers_from_smiles("c1ccccc1/C=C\\c2ccccc2", &cfg).unwrap();
+        let z_em = build_expanded_mol(&z_mol).unwrap();
+        assert_eq!(z_em.ez_bonds.len(), 1);
+        let ez_z = &z_em.ez_bonds[0];
+        eprintln!(
+            "E/Z dihedrals: (E)-butene={:.2}°, (Z)-butene={:.2}°, (E)-stilbene={:.2}°, (Z)-stilbene={:.2}°",
+            compute_dihedral_deg(
+                e_but.ensemble.conformers[0].atoms[0].coords_angstrom,
+                e_but.ensemble.conformers[0].atoms[1].coords_angstrom,
+                e_but.ensemble.conformers[0].atoms[2].coords_angstrom,
+                e_but.ensemble.conformers[0].atoms[3].coords_angstrom,
+            )
+            .unwrap(),
+            compute_dihedral_deg(
+                z_but.ensemble.conformers[0].atoms[0].coords_angstrom,
+                z_but.ensemble.conformers[0].atoms[1].coords_angstrom,
+                z_but.ensemble.conformers[0].atoms[2].coords_angstrom,
+                z_but.ensemble.conformers[0].atoms[3].coords_angstrom,
+            )
+            .unwrap(),
+            compute_dihedral_deg(
+                e_stil.ensemble.conformers[0].atoms[ez_e.u_ref].coords_angstrom,
+                e_stil.ensemble.conformers[0].atoms[ez_e.u].coords_angstrom,
+                e_stil.ensemble.conformers[0].atoms[ez_e.v].coords_angstrom,
+                e_stil.ensemble.conformers[0].atoms[ez_e.v_ref].coords_angstrom,
+            )
+            .unwrap(),
+            compute_dihedral_deg(
+                z_stil.ensemble.conformers[0].atoms[ez_z.u_ref].coords_angstrom,
+                z_stil.ensemble.conformers[0].atoms[ez_z.u].coords_angstrom,
+                z_stil.ensemble.conformers[0].atoms[ez_z.v].coords_angstrom,
+                z_stil.ensemble.conformers[0].atoms[ez_z.v_ref].coords_angstrom,
+            )
+            .unwrap(),
+        );
+        for conf in &z_stil.ensemble.conformers {
+            let d = compute_dihedral_deg(
+                conf.atoms[ez_z.u_ref].coords_angstrom,
+                conf.atoms[ez_z.u].coords_angstrom,
+                conf.atoms[ez_z.v].coords_angstrom,
+                conf.atoms[ez_z.v_ref].coords_angstrom,
+            )
+            .unwrap();
+            assert!(d.abs() < 15.0, "(Z)-stilbene dihedral={d:.2}°");
+        }
+    }
+
+    #[test]
+    fn chirality_preserved_alanine_and_ibuprofen() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 8,
+            max_attempts: 24,
+            seed: 99,
+            ..Default::default()
+        };
+        let pairs = [
+            ("ala_s", "C[C@H](N)C(=O)O", "ala_r", "C[C@@H](N)C(=O)O"),
+            (
+                "ibu_s",
+                "CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1",
+                "ibu_r",
+                "CC(C)Cc1ccc([C@H](C)C(=O)O)cc1",
+            ),
+        ];
+
+        for (n1, s1, n2, s2) in pairs {
+            let (m1, r1) = generate_conformers_from_smiles(s1, &cfg).unwrap();
+            let (m2, r2) = generate_conformers_from_smiles(s2, &cfg).unwrap();
+            let em1 = build_expanded_mol(&m1).unwrap();
+            let em2 = build_expanded_mol(&m2).unwrap();
+            assert_eq!(em1.chirals.len(), 1, "{n1} chiral count");
+            assert_eq!(em2.chirals.len(), 1, "{n2} chiral count");
+            let c1 = &em1.chirals[0];
+            let c2 = &em2.chirals[0];
+            assert!(
+                c1.target_sign * c2.target_sign < 0.0,
+                "{n1} and {n2} must have opposite chiral target signs"
+            );
+
+            for conf in &r1.ensemble.conformers {
+                let [p0, p1, p2, p3] = c1.nbs;
+                let vol = v3_dot(
+                    v3_cross(
+                        v3_sub(
+                            conf.atoms[p2].coords_angstrom,
+                            conf.atoms[p1].coords_angstrom,
+                        ),
+                        v3_sub(
+                            conf.atoms[p3].coords_angstrom,
+                            conf.atoms[p1].coords_angstrom,
+                        ),
+                    ),
+                    v3_sub(
+                        conf.atoms[p0].coords_angstrom,
+                        conf.atoms[p1].coords_angstrom,
+                    ),
+                );
+                assert!(vol * c1.target_sign > 0.2, "{n1} inverted volume={vol:.3}");
+            }
+            for conf in &r2.ensemble.conformers {
+                let [p0, p1, p2, p3] = c2.nbs;
+                let vol = v3_dot(
+                    v3_cross(
+                        v3_sub(
+                            conf.atoms[p2].coords_angstrom,
+                            conf.atoms[p1].coords_angstrom,
+                        ),
+                        v3_sub(
+                            conf.atoms[p3].coords_angstrom,
+                            conf.atoms[p1].coords_angstrom,
+                        ),
+                    ),
+                    v3_sub(
+                        conf.atoms[p0].coords_angstrom,
+                        conf.atoms[p1].coords_angstrom,
+                    ),
+                );
+                assert!(vol * c2.target_sign > 0.2, "{n2} inverted volume={vol:.3}");
+            }
+        }
+    }
+
+    #[test]
+    fn diastereomers_and_bridged_terpene_valid_clash_free() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 6,
+            max_attempts: 24,
+            seed: 2025,
+            ..Default::default()
+        };
+
+        // trans vs cis 1,4-dimethylcyclohexane:
+        // In SMILES traversal order, C[C@H]1CC[C@H](C)CC1 is trans (diequatorial ~5.8 Å)
+        // and C[C@H]1CC[C@@H](C)CC1 is cis (axial-equatorial ~5.1 Å).
+        let (trans_m, trans_r) =
+            generate_conformers_from_smiles("C[C@H]1CC[C@H](C)CC1", &cfg).unwrap();
+        let (cis_m, cis_r) =
+            generate_conformers_from_smiles("C[C@H]1CC[C@@H](C)CC1", &cfg).unwrap();
+
+        let cis_min_d = min_nonbonded_in_conf(&cis_m, &cis_r.ensemble.conformers[0]);
+        let trans_min_d = min_nonbonded_in_conf(&trans_m, &trans_r.ensemble.conformers[0]);
+        assert!(cis_min_d > 1.2, "cis clash: {cis_min_d:.3}");
+        assert!(trans_min_d > 1.2, "trans clash: {trans_min_d:.3}");
+
+        // Methyl-to-methyl distance distinguishes trans (dieq) vs cis (ax-eq) chairs.
+        let cis_me_d = dist(&cis_r.ensemble.conformers[0], 0, 5);
+        let trans_me_d = dist(&trans_r.ensemble.conformers[0], 0, 5);
+        assert!(
+            trans_me_d > cis_me_d + 0.2,
+            "trans ({trans_me_d:.2} Å) should be farther apart than cis ({cis_me_d:.2} Å)"
+        );
+
+        // Strained bridged ent-kaurane-like tetracyclic carboxylic acid with exocyclic alkene & carbonyl.
+        let ent_kaurane_smi = "C=C1C[C@@]23CC[C@H]4[C@](C)(CCC[C@@]4(C)C(=O)O)[C@H]2CC[C@H]1C3";
+        let (k_mol, k_res) = generate_conformers_from_smiles(ent_kaurane_smi, &cfg).unwrap();
+        assert!(!k_res.ensemble.conformers.is_empty());
+        let k_conf = &k_res.ensemble.conformers[0];
+        let k_min_d = min_nonbonded_in_conf(&k_mol, k_conf);
+        eprintln!(
+            "diastereomers: cis_me_d={cis_me_d:.3} Å (min_nb={cis_min_d:.3}), trans_me_d={trans_me_d:.3} Å (min_nb={trans_min_d:.3}), ent-kaurane min_nb={k_min_d:.3} Å"
+        );
+        assert!(k_min_d > 1.2, "ent-kaurane min nonbonded={k_min_d:.3} Å");
+        assert!(
+            k_conf
+                .anisotropic_groups
+                .iter()
+                .any(|g| g.kind == AnisotropicGroupKind::Carbonyl),
+            "expected populated carbonyl AnisotropicGroup3D"
+        );
+        assert!(
+            k_conf
+                .anisotropic_groups
+                .iter()
+                .any(|g| g.kind == AnisotropicGroupKind::Alkene),
+            "expected populated alkene AnisotropicGroup3D"
+        );
+    }
+
+    #[test]
+    fn determinism_and_ibuprofen_latency() {
+        let smi = "CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1";
+        let cfg = ConformerGenConfig {
+            n_conformers: 8,
+            max_attempts: 24,
+            seed: 314159,
+            ..Default::default()
+        };
+        let (_, r1) = generate_conformers_from_smiles(smi, &cfg).unwrap();
+        let t0 = std::time::Instant::now();
+        let (_, r2) = generate_conformers_from_smiles(smi, &cfg).unwrap();
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        assert_eq!(r1.ensemble.conformers.len(), r2.ensemble.conformers.len());
+        for (c1, c2) in r1
+            .ensemble
+            .conformers
+            .iter()
+            .zip(r2.ensemble.conformers.iter())
+        {
+            assert_eq!(c1.energy_kcal_mol.to_bits(), c2.energy_kcal_mol.to_bits());
+            for (a1, a2) in c1.atoms.iter().zip(c2.atoms.iter()) {
+                for d in 0..3 {
+                    assert_eq!(
+                        a1.coords_angstrom[d].to_bits(),
+                        a2.coords_angstrom[d].to_bits()
+                    );
+                }
+            }
+        }
+        eprintln!(
+            "ibuprofen 8-conf latency: {elapsed_ms:.2} ms (kept={}, converged={}, pruned={})",
+            r2.ensemble.conformers.len(),
+            r2.converged_count,
+            r2.pruned_duplicates
+        );
+        #[cfg(not(debug_assertions))]
+        assert!(
+            elapsed_ms < 50.0,
+            "ibuprofen 8-conf took {elapsed_ms:.2} ms (budget < 50 ms)"
+        );
+    }
+
+    #[test]
+    fn integration_with_conformer_shifts_and_io_formats() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 4,
+            max_attempts: 12,
+            seed: 77,
+            ..Default::default()
+        };
+        let (_, res) =
+            generate_conformers_from_smiles("CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1", &cfg).unwrap();
+        let n_atoms = res.ensemble.conformers[0].atoms.len();
+        let base_shifts: Vec<f64> = res.ensemble.conformers[0]
+            .atoms
+            .iter()
+            .map(|a| {
+                if a.is_hydrogen() {
+                    2.5
+                } else if a.is_carbon() {
+                    40.0
+                } else {
+                    0.0
+                }
+            })
+            .collect();
+        let pred = predict_conformer_ensemble_shifts(
+            &res.ensemble,
+            &base_shifts,
+            &EnsembleShiftConfig::default(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(pred.atom_shifts.len(), n_atoms);
+        for s in &pred.atom_shifts {
+            assert!(s.mean_shift_ppm.is_finite());
+        }
+        let noes =
+            compute_ensemble_noe_contacts(&res.ensemble, DEFAULT_TEMPERATURE_K, 4.5).unwrap();
+        assert!(!noes.is_empty(), "expected interproton NOE contacts");
+
+        // Validate SDF and XYZ outputs.
+        let conf = &res.ensemble.conformers[0];
+        let sdf = conformer_to_sdf_block("ibuprofen", conf);
+        assert!(sdf.starts_with("ibuprofen\n"));
+        assert!(sdf.contains("V2000"));
+        assert!(sdf.contains("M  END"));
+        assert!(sdf.trim_end().ends_with("$$$$"));
+
+        let xyz = conformer_to_xyz(conf);
+        let lines: Vec<&str> = xyz.lines().collect();
+        assert_eq!(lines[0].trim(), n_atoms.to_string());
+        assert_eq!(lines.len(), n_atoms + 2);
+    }
+
+    #[test]
+    fn kabsch_rmsd_zero_for_rigid_rotation() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 1,
+            max_attempts: 4,
+            seed: 5,
+            ..Default::default()
+        };
+        let (_, res) = generate_conformers_from_smiles("CC(=O)Nc1ccccc1", &cfg).unwrap();
+        let a = res.ensemble.conformers[0].clone();
+        let mut b = a.clone();
+        let th = 1.23_f64;
+        let (s, c) = th.sin_cos();
+        for atom in &mut b.atoms {
+            let [x, y, z] = atom.coords_angstrom;
+            atom.coords_angstrom = [c * x - s * y + 3.7, s * x + c * y - 1.2, z + 5.4];
+        }
+        let rmsd = kabsch_rmsd_heavy(&a, &b, &res.heavy_to_3d);
+        assert!(rmsd < 1e-10, "rigid rotation RMSD should be ~0, got {rmsd}");
+    }
+
+    #[test]
+    fn stage2_analytic_gradient_matches_finite_diff() {
+        let mol = AnalytMol::from_smiles("C[C@H](N)C(=O)O").unwrap();
+        let em = build_expanded_mol(&mol).unwrap();
+        let mut rng = SplitMix64::new(42);
+        let c4 = sample_and_embed_4d(&em, &mut rng);
+        let mut x = vec![0.0_f64; 3 * em.n_total];
+        for i in 0..em.n_total {
+            x[3 * i] = c4[4 * i] + 0.08 * rng.next_signed();
+            x[3 * i + 1] = c4[4 * i + 1] + 0.08 * rng.next_signed();
+            x[3 * i + 2] = c4[4 * i + 2] + 0.08 * rng.next_signed();
+        }
+        let mut g = vec![0.0_f64; x.len()];
+        let _ = eval_stage2(&em, &x, &mut g, 200.0, 1.0, true);
+        let eps = 1e-6;
+        let mut g_dummy = vec![0.0_f64; x.len()];
+        let mut max_rel_err = 0.0_f64;
+        for idx in 0..x.len() {
+            let orig = x[idx];
+            x[idx] = orig + eps;
+            let ep = eval_stage2(&em, &x, &mut g_dummy, 200.0, 1.0, true);
+            x[idx] = orig - eps;
+            let em_val = eval_stage2(&em, &x, &mut g_dummy, 200.0, 1.0, true);
+            x[idx] = orig;
+            let fd = (ep - em_val) / (2.0 * eps);
+            let denom = g[idx].abs().max(fd.abs()).max(1.0);
+            let rel = (g[idx] - fd).abs() / denom;
+            max_rel_err = max_rel_err.max(rel);
+        }
+        eprintln!("stage2 analytic gradient max_rel_err = {max_rel_err:.2e}");
+        assert!(
+            max_rel_err < 1e-4,
+            "gradient mismatch: max_rel_err={max_rel_err:.2e}"
+        );
+    }
+}
