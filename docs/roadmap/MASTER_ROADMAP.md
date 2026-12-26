@@ -920,3 +920,60 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 - **User/CLI/GUI Contract**: Add a thin, MIT/Apache-2.0-licensed `PyO3` + `maturin` Python extension exposing `nmr-core`'s high-leverage engines with zero-copy/NumPy-friendly interfaces: 1D/2D/3D FID & spectrum processing, classical/neural peak picking, backbone resonance assignment (`standard` / `evo-graph` / `idp-joint`), 1D multiplet/QM & `DOSY` fitting, and small-molecule/protein chemical-shift prediction. Include wheel-building CI (`manylinux`, macOS `arm64`/`x86_64`, Windows) and PyPI release publishing.
 - **Quantitative Done Gate**: Python `pytest` suite verifies numerical parity (`< 1e-12` on deterministic `f64` APIs) with `nmr-core`, zero-copy NumPy array round-trips, clean `maturin build` across CI wheel matrix, and all new dependencies recorded in `THIRD_PARTY.md`. `[ ]`
 
+---
+
+## Phase 37: Pure-Rust 3D Conformer Generator & Trained 3D Spatial NMR GNN (`v0.25.0`, `specs/30`)
+
+### T37.1: Pure-Rust Clean-Room 3D Conformer Generator (`v0.25.0`, in progress) `[ ]`
+- **Task ID**: `T37.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/conformer_gen.rs`, `crates/nmr-core/examples/export_3d_conformers.rs`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: Crippen & Havel (*Distance Geometry and Molecular Conformation*, 1988); Riniker & Landrum (*J. Chem. Inf. Model.* 2015, 55, 2562–2574, ETKDG); Rappé et al. (*J. Am. Chem. Soc.* 1992, 114, 10024–10035, UFF); Horn (*J. Opt. Soc. Am. A* 1987, 4, 629–642, quaternion Kabsch RMSD). Zero RDKit/OpenBabel source consulted.
+- **User/CLI/GUI Contract**: Pure-Rust, `wasm32`-clean distance-geometry conformer generator with Floyd–Warshall triangle bounds smoothing, 4D→3D metric embedding, chiral/planar/UFF+ETKDG torsion L-BFGS minimization, Horn quaternion RMSD pruning, automatic `AromaticRing3D`/`AnisotropicGroup3D` detection, SDF/XYZ export, and multi-core parallel dataset exporter (`export_3d_conformers`).
+- **Quantitative Done Gate**: Bond-length/angle geometry, ring planarity, chair cyclohexane, stereocenter retention, and latency benchmarked against RDKit ETKDGv3+MMFF94 on 50 diverse molecules; compiles cleanly on native and `wasm32-unknown-unknown`. `[ ]`
+
+### T37.2: SE(3)-Invariant 3D Spatial-Edge Residual NMR GNN & MPS Trainer (`v0.25.0`, in progress) `[ ]`
+- **Task ID**: `T37.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/conformer_gnn_3d.rs`, `scripts/train_conformer_gnn_3d.py`, `crates/nmr-core/data/nmr_gnn_3d_v1.bin`
+- **Clean-Room Literature Citations**: Hu et al. (*ICLR* 2020, GINE edge-conditioned message passing); Zhou et al. (*ICLR* 2023, 3D distance-RBF spatial molecular representations); Grant & Cheney (1967, steric H–H shielding); McConnell (1957, bond magnetic anisotropy); open `NMRShiftDB2` (`CC0`) + `NMRexp` (`CC-BY-4.0`).
+- **User/CLI/GUI Contract**: Pure-Rust `FNMR3D01` int8 codec (`<= 4.0 MB`) implementing `ConformerShiftPlugin` with `5.5 Å` spatial edges + 12 RBF + smooth cosine envelope, 16-dim heavy 3D block, per-explicit-proton `1H` readout head resolving diastereotopic `CH2`s, and Boltzmann ensemble averaging with calibrated heteroscedastic uncertainty. Trained on Apple M5 Pro MPS GPU over strictly firewalled `NMRShiftDB2` (`CC0`) + `NMRexp` (`CC-BY-4.0`).
+- **Quantitative Done Gate**: Verified `0` `InChIKey-14` overlap with Holdout C, `google_nmr_20`, and `test_300_checked.csv`; SE(3) invariance `< 1e-6`; PyTorch↔Rust parity `< 1e-4 ppm`; bundle size `<= 4.0 MB`. `[ ]`
+
+### T37.3: CLI, Python, MCP & GUI/WASM Lazy-Load Wiring (`v0.25.0`, depends on `T37.1`-`T37.2`) `[ ]`
+- **Task ID**: `T37.3`
+- **Owned Files/Modules**: `crates/nmr-cli/`, `crates/nmr-py/`, `crates/nmr-core/src/mcp.rs`, `crates/nmr-gui/`, `scripts/build_web_demo.sh`
+- **Clean-Room Literature Citations**: Original clean-room integration over `T37.1`–`T37.2` and `T34.2` lazy-loading architecture.
+- **User/CLI/GUI Contract**: Exposes `ferric conformers`, `ferric chem info --3d`, `ferric elucidate --3d`, Python `ferric-nmr` (`generate_conformers`, `predict_shifts(..., use_3d=True)`), MCP (`generate_3d_conformers`, `elucidate_structure_loop(use_3d=True)`), and GUI `"3D Conformers (Pure Rust)"` toggle with lazy on-demand `nmr_gnn_3d_v1.bin` loading (`web_models.rs`, `build_web_demo.sh`).
+- **Quantitative Done Gate**: Zero default startup or WASM gzip bloat when 3D mode is unused; `egui_kittest` UI tests, Python wheel/sdist tests, `check_docs_cli_flags.py --check`, and `wasm32` build all pass. `[ ]`
+
+### T37.4: Spec 30, Manual Docs & Honest Holdout Validation (`v0.25.0`, depends on `T37.1`-`T37.3`) `[ ]`
+- **Task ID**: `T37.4`
+- **Owned Files/Modules**: `docs/specs/30-3d-conformer-gnn.md`, `docs/manual/`, `crates/nmr-core/tests/`
+- **Clean-Room Literature Citations**: All peer-reviewed citations from `T37.1`–`T37.3`.
+- **User/CLI/GUI Contract**: Author clean-room Spec 30 and Manual documentation covering 3D conformer generation, `FNMR3D01` training/firewall provenance, and honest single-shot benchmarks on Holdout C (`250` mols), `DP4+` stereoisomer discrimination, and Google-20 (`Eval 1A` + `Eval 1B`, esp. `T3` & `T4`).
+- **Quantitative Done Gate**: Promote as default/opt-in strictly per measured improvement over `v0.24.1` 2D; `build_docs_manual.py --check`, `AGENTS.md` release gates (Ubiquitin + `CISD3` + `nmr-gpu` alone), and `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
+
+---
+
+## Phase 38: Regioisomer/Linker-Swap Enumeration, Residual-Triggered Scaffold Restart & Multi-Round CASE Search *(queued right after Phase 37)*
+
+### T38.1: Pure-Rust Regioisomer & Linker-Swap Enumerator `[ ]`
+- **Task ID**: `T38.1`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/isomer_search.rs`, `crates/nmr-core/tests/isomer_search_tests.rs`
+- **Clean-Room Literature Citations**: Elyashberg, Williams & Blinov (*Contemporary CASE*, RSC 2012); Weininger, Weininger & Weininger (*J. Chem. Inf. Comput. Sci.* 1989, canonical SMILES); Faulon (*J. Chem. Inf. Comput. Sci.* 1996, 36, 731–740, deterministic isomer enumeration).
+- **User/CLI/GUI Contract**: Pure-Rust `wasm32`-clean `enumerate_regioisomers` and `expand_and_rank_regioisomers` generating ring-position shifts, cross-ring two-substituent swaps, bivalent linker reversals (`-C(=O)-NH-`, `-C(=O)-O-`, `-CH2-O-`, `-CH2-NH-`, `-SO2-NH-`), and functional-group swaps (`-C(=O)NH2`+`-OR` ↔ `-NH2`+`-C(=O)OR`, `-C(=O)R`+`-NH2` ↔ `-C(=O)NH-`+`-R`), strictly validated for formula, RDBE, valence, neutrality, connectivity, and canonical SMILES deduplication.
+- **Quantitative Done Gate**: 100% formula/RDBE/valence/determinism invariants across aromatic, bicyclic, amide/ester, and multi-ring templates; recovers planted regioisomer/swap/linker-flip truths at rank `#1` against simulated NMR spectra. `[ ]`
+
+### T38.2: Residual-Triggered Scaffold-Restart Critique Engine `[ ]`
+- **Task ID**: `T38.2`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/isomer_search.rs`, `crates/nmr-core/tests/isomer_search_tests.rs`
+- **Clean-Room Literature Citations**: Bemis & Murcko (*J. Med. Chem.* 1996, 39, 2887–2893, molecular frameworks/scaffolds); Elyashberg et al. (2012, residual-driven CASE search control).
+- **User/CLI/GUI Contract**: Implements `extract_murcko_scaffold_smiles` (iterative terminal pruning to canonical ring+linker signature or `"ACYCLIC"`) and `diagnose_elucidation_residuals` returning `CritiqueVerdict::{Converged, RefineConnectivity, ScaffoldRestartRequired}`, `should_ban_scaffold`, unexplained chemical-shift region hints, and worst per-atom outlier diagnostics.
+- **Quantitative Done Gate**: True candidates classify `Converged` (`should_ban_scaffold == false`), mild connectivity swaps classify `RefineConnectivity`, and trapped wrong scaffolds with high MAE / `>= 2` unexplained peaks classify `ScaffoldRestartRequired` with deterministic canonical scaffold signatures. `[ ]`
+
+### T38.3: CLI, Python, MCP, GUI Integration & Multi-Round Blind Benchmark `[ ]`
+- **Task ID**: `T38.3`
+- **Owned Files/Modules**: `crates/nmr-cli/`, `crates/nmr-py/`, `crates/nmr-core/src/mcp.rs`, `crates/nmr-gui/`, `docs/manual/`
+- **Clean-Room Literature Citations**: Original clean-room workflow integration over `T38.1`–`T38.2` and `T35.2`.
+- **User/CLI/GUI Contract**: Wire `ferric elucidate --expand-regioisomers --critique`, Python `ferric-nmr`, MCP (`elucidate_expand_regioisomers`, `elucidate_diagnose_residuals`), and GUI controls; evaluate with generalizable unseen-molecule tests (zero hardcoding to Google-20) and re-run the 20-molecule Google blind benchmark using dedicated per-molecule multi-round critic loops.
+- **Quantitative Done Gate**: Zero hardcoding to benchmark targets; `wasm32`, `check_docs_cli_flags.py --check`, `build_docs_manual.py --check`, and `AGENTS.md` gates pass; honest before/after Top-1 exact-`IK14` and Tanimoto reported vs `v0.24.1` (`13/20`). `[ ]`
+
