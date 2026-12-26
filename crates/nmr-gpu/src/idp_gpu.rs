@@ -15,12 +15,12 @@
 use bytemuck::{Pod, Zeroable};
 use nmr_core::c13_detected::C13PickedDataset;
 use nmr_core::idp_solver::{
-    build_idp_initial_replicas, build_idp_valid_slots, check_idp_matrix_bounds,
+    assign_idp_13c_cpu, build_idp_initial_replicas, build_idp_valid_slots, check_idp_matrix_bounds,
     consensus_and_calibrate_idp, crossover_idp_states, estimate_idp_reference_offsets,
-    evaluate_idp_total_score, polish_idp_state, predict_ncidp_shifts,
-    register_and_build_con_dipeptide_systems, ConDipeptideSystem, IdpAssignResult, IdpReplicaState,
-    IdpShiftOffsets, IdpSolverConfig, IDP_BG_CA_MUS, IDP_BG_CB_MUS, IDP_BG_C_MUS, IDP_BG_N_MUS,
-    IDP_BG_SC_MUS, MAX_IDP_CANDS, MAX_IDP_SC_CANDS,
+    evaluate_idp_total_score, idp_pair_matrix, idp_unary_matrix, polish_idp_state,
+    predict_ncidp_shifts, register_and_build_con_dipeptide_systems, ConDipeptideSystem,
+    IdpAssignResult, IdpReplicaState, IdpShiftOffsets, IdpSolverConfig, IDP_BG_CA_MUS,
+    IDP_BG_CB_MUS, IDP_BG_C_MUS, IDP_BG_N_MUS, IDP_BG_SC_MUS, MAX_IDP_CANDS, MAX_IDP_SC_CANDS,
 };
 use nmr_core::rng::Rng;
 use nmr_core::solver::{Matrix2D, FORBID};
@@ -836,7 +836,16 @@ impl<'a> IdpGpuSolver<'a> {
     }
 }
 
+#[inline]
+fn has_seq_gaps(cfg: &IdpSolverConfig, k_len: usize) -> bool {
+    cfg.seq_ids.as_deref().is_some_and(|ids| {
+        ids.len() == k_len && ids.windows(2).any(|w| w[1] != w[0].saturating_add(1))
+    })
+}
+
 /// Compute continuous through-Proline IDP `(U, P)` scoring matrices on WebGPU.
+/// When `cfg.seq_ids` contains sequence gaps, falls back cleanly to the gap-aware CPU
+/// scoring path so cross-gap `CON` slots remain `FORBID`.
 pub fn score_idp_matrices_gpu(
     engine: &GpuEngine,
     systems: &[ConDipeptideSystem],
@@ -844,16 +853,27 @@ pub fn score_idp_matrices_gpu(
     cfg: &IdpSolverConfig,
     offsets: &IdpShiftOffsets,
 ) -> Result<(Matrix2D, Matrix2D), String> {
+    if has_seq_gaps(cfg, sequence.len()) {
+        return Ok((
+            idp_unary_matrix(systems, sequence, cfg, offsets),
+            idp_pair_matrix(systems, cfg),
+        ));
+    }
     IdpGpuSolver::new(engine).score_matrices(systems, sequence, cfg, offsets)
 }
 
 /// Run continuous through-Proline `13C`-detected IDP backbone assignment on WebGPU (`T11.2`).
+/// When `cfg.seq_ids` contains sequence gaps, falls back cleanly to the gap-aware CPU
+/// solver so cross-gap slots are never treated as bonded.
 pub fn assign_idp_13c_gpu(
     engine: &GpuEngine,
     systems: &[ConDipeptideSystem],
     sequence: &[String],
     cfg: &IdpSolverConfig,
 ) -> Result<IdpAssignResult, String> {
+    if has_seq_gaps(cfg, sequence.len()) {
+        return Ok(assign_idp_13c_cpu(systems, sequence, cfg));
+    }
     IdpGpuSolver::new(engine).assign(systems, sequence, cfg)
 }
 

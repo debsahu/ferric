@@ -1305,7 +1305,15 @@ fn open_regular_file_nofollow(
             target_os = "dragonfly"
         ))]
         const O_NOFOLLOW_FLAG: i32 = 0x0100;
-        #[cfg(any(target_os = "linux", target_os = "android"))]
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            any(target_arch = "aarch64", target_arch = "arm")
+        ))]
+        const O_NOFOLLOW_FLAG: i32 = 0x8000;
+        #[cfg(all(
+            any(target_os = "linux", target_os = "android"),
+            not(any(target_arch = "aarch64", target_arch = "arm"))
+        ))]
         const O_NOFOLLOW_FLAG: i32 = 0x0002_0000;
         #[cfg(not(any(
             target_os = "macos",

@@ -2637,6 +2637,7 @@ pub(crate) fn execute_idp_13c_workflow_with_extras(
         seed,
         cas_spectra: bundle.cas_spectra.clone(),
         reciprocal_nn_pairs: bundle.reciprocal_nn_pairs.clone(),
+        seq_ids: (seq_ids.len() == sequence.len() && !seq_ids.is_empty()).then(|| seq_ids.to_vec()),
         ..IdpSolverConfig::default()
     };
     if let Some(r) = runs {
@@ -2675,7 +2676,12 @@ pub(crate) fn execute_idp_13c_workflow_with_extras(
         eprintln!("[idp-13c] Warning: {w}");
     }
 
-    let requires_cpu_extensions = !idp_cfg.cas_spectra.is_empty()
+    let has_seq_gaps = idp_cfg
+        .seq_ids
+        .as_deref()
+        .is_some_and(|ids| ids.windows(2).any(|w| w[1] != w[0].saturating_add(1)));
+    let requires_cpu_extensions = has_seq_gaps
+        || !idp_cfg.cas_spectra.is_empty()
         || !idp_cfg.reciprocal_nn_pairs.is_empty()
         || systems
             .iter()
@@ -2684,7 +2690,7 @@ pub(crate) fn execute_idp_13c_workflow_with_extras(
     let (result, engine_label) = match engine_req {
         EngineRequest::Gpu if requires_cpu_extensions => {
             return Err(
-                "--engine gpu is not supported with CPU-only --regime idp-13c extensions (CAS, (H)N(CA)CON, HN(CA)CONH, or HNCO->HNCACB); use --engine cpu or --engine auto (no silent CPU fallback per docs/specs/14-regime-solvers.md)".to_string(),
+                "--engine gpu is not supported with CPU-only --regime idp-13c extensions (gapped seq_ids, CAS, (H)N(CA)CON, HN(CA)CONH, or HNCO->HNCACB); use --engine cpu or --engine auto (no silent CPU fallback per docs/specs/14-regime-solvers.md)".to_string(),
             );
         }
         EngineRequest::Gpu => {
@@ -2698,7 +2704,7 @@ pub(crate) fn execute_idp_13c_workflow_with_extras(
         }
         EngineRequest::Auto if requires_cpu_extensions => {
             eprintln!(
-                "Warning: --regime idp-13c with CPU-only extensions (CAS / (H)N(CA)CON / HN(CA)CONH / HNCO->HNCACB) is not supported on WebGPU; falling back to CPU (f64) IDP solver under --engine auto."
+                "Warning: --regime idp-13c with CPU-only extensions (gapped seq_ids / CAS / (H)N(CA)CON / HN(CA)CONH / HNCO->HNCACB) is not supported on WebGPU; falling back to CPU (f64) IDP solver under --engine auto."
             );
             (
                 assign_idp_13c_cpu(&systems, sequence, &idp_cfg),
@@ -3091,6 +3097,7 @@ pub(crate) fn execute_idp_joint_workflow(
         hncacb_polarity,
         auto_reference_offset: auto_reference,
         seed,
+        seq_ids: (seq_ids.len() == sequence.len() && !seq_ids.is_empty()).then(|| seq_ids.to_vec()),
         ..JointIdpConfig::default()
     };
     if let Some(r) = runs {
@@ -11993,6 +12000,238 @@ seq#\tresidue\tH\tN\tC\tCA\tsidechains
             .filter(|p| p.exp == "HNCAHA" || p.exp == "HBHACONH")
             .filter_map(|p| p.c.or(p.h2))
             .all(|v| (-0.5..=6.8).contains(&v)));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r3_b1_gapped_star_breaks_idp_13c_and_idp_joint_across_gap() {
+        let dir = std::env::temp_dir().join(format!("ferric_r3_b1_gap_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Two 12-residue fragments separated by a gap (1..=12, 30..=41) with PRO at residue 30.
+        let seg1 = [
+            "MET", "ALA", "SER", "THR", "VAL", "ASP", "GLU", "ALA", "LEU", "LYS", "ASN", "GLY",
+        ];
+        let seg2 = [
+            "PRO", "SER", "ALA", "GLU", "GLN", "ASP", "THR", "VAL", "LYS", "ARG", "SER", "ALA",
+        ];
+        let mut seq: Vec<String> = Vec::new();
+        let mut seq_ids: Vec<i32> = Vec::new();
+        for (i, r) in seg1.iter().enumerate() {
+            seq.push((*r).to_string());
+            seq_ids.push(1 + i as i32);
+        }
+        for (i, r) in seg2.iter().enumerate() {
+            seq.push((*r).to_string());
+            seq_ids.push(30 + i as i32);
+        }
+
+        // Compute gap-aware ncIDP shifts for each isolated fragment.
+        let cfg_gap = IdpSolverConfig {
+            seq_ids: Some(seq_ids.clone()),
+            ..IdpSolverConfig::default()
+        };
+        let preds = nmr_core::idp_solver::predict_ncidp_shifts(&seq, &cfg_gap);
+
+        let mut star = String::from(
+            "data_gapped_idp\n\nsave_assigned_chem_shift_list_1\n\
+             _Assigned_chem_shift_list.Sf_category assigned_chemical_shifts\n\
+             loop_\n\
+             _Atom_chem_shift.ID\n\
+             _Atom_chem_shift.Entity_ID\n\
+             _Atom_chem_shift.Seq_ID\n\
+             _Atom_chem_shift.Comp_ID\n\
+             _Atom_chem_shift.Atom_ID\n\
+             _Atom_chem_shift.Atom_type\n\
+             _Atom_chem_shift.Val\n\
+             _Atom_chem_shift.Ambiguity_code\n\
+             _Atom_chem_shift.Details\n",
+        );
+        for (k, &sid) in seq_ids.iter().enumerate() {
+            let atom_id = k + 1;
+            star.push_str(&format!(
+                "{atom_id} 1 {sid} {} CA C {:.3} 1 .\n",
+                seq[k], preds[k].ca_ppm
+            ));
+        }
+        star.push_str("stop_\nsave_\n");
+        let star_path = dir.join("gap.str");
+        fs::write(&star_path, &star).unwrap();
+
+        // Build CON, CANCO, CBCACON, CACO peak list in canonical 13C-detected TSV column order
+        // (CON: C_prev N_curr; CANCO/CBCACON: C_prev N_curr C_ind; CACO: C_curr CA_curr),
+        // including an impossible cross-gap CON peak C'(12)->N(30).
+        let mut tsv = String::from("exp\tf1\tf2\tf3\tsign\theight\tvolume\n");
+        for k in 1..seq.len() {
+            let cp = preds[k - 1].c_ppm;
+            let nc = preds[k].n_ppm;
+            let ca_cur = preds[k].ca_ppm;
+            let ca_prv = preds[k - 1].ca_ppm;
+            let c_cur = preds[k].c_ppm;
+            tsv.push_str(&format!("CON\t{cp:.3}\t{nc:.3}\t.\t1\t100.0\t100.0\n"));
+            tsv.push_str(&format!(
+                "CANCO\t{cp:.3}\t{nc:.3}\t{ca_cur:.3}\t1\t80.0\t80.0\n"
+            ));
+            tsv.push_str(&format!(
+                "CBCACON\t{cp:.3}\t{nc:.3}\t{ca_prv:.3}\t1\t70.0\t70.0\n"
+            ));
+            if let Some(cb_prv) = preds[k - 1].cb_ppm {
+                tsv.push_str(&format!(
+                    "CBCACON\t{cp:.3}\t{nc:.3}\t{cb_prv:.3}\t-1\t65.0\t65.0\n"
+                ));
+            }
+            tsv.push_str(&format!(
+                "CACO\t{c_cur:.3}\t{ca_cur:.3}\t.\t1\t90.0\t90.0\n"
+            ));
+        }
+        let peaks_path = dir.join("pk.tsv");
+        fs::write(&peaks_path, &tsv).unwrap();
+
+        // 1. `--regime idp-13c --engine cpu` must NOT emit N of PRO 30 or C' of GLY 12 from the cross-gap CON peak.
+        let out_13c = dir.join("out_13c");
+        cmd_assign(&[
+            "--regime".into(),
+            "idp-13c".into(),
+            "--star".into(),
+            star_path.to_string_lossy().into_owned(),
+            "--peaks".into(),
+            peaks_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            out_13c.to_string_lossy().into_owned(),
+            "--engine".into(),
+            "cpu".into(),
+            "--runs".into(),
+            "8".into(),
+            "--steps".into(),
+            "400".into(),
+        ])
+        .unwrap();
+        let str_13c_text = fs::read_to_string(out_13c.with_extension("str")).unwrap();
+        let pred_13c = read_star(out_13c.with_extension("str"), None).ok();
+        if let Some(ref p13) = pred_13c {
+            if let Some(idx_30_13c) = p13.seq_ids.iter().position(|&s| s == 30) {
+                assert!(
+                    !p13.shifts.contains_key(&(idx_30_13c, "N".to_string())),
+                    "idp-13c must NOT assign N(30) across gap from impossible C'(12)->N(30) CON peak; str=\n{str_13c_text}"
+                );
+            }
+        } else {
+            assert!(
+                str_13c_text.contains("# qc_verdict: ABSTAIN"),
+                "expected idp-13c empty STAR output to report qc_verdict: ABSTAIN, got:\n{str_13c_text}"
+            );
+        }
+
+        // 2. `--regime idp-13c --engine gpu` must fail closed loudly on gapped seq_ids (no silent GPU gap violation).
+        let gpu_err = cmd_assign(&[
+            "--regime".into(),
+            "idp-13c".into(),
+            "--star".into(),
+            star_path.to_string_lossy().into_owned(),
+            "--peaks".into(),
+            peaks_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            dir.join("out_gpu").to_string_lossy().into_owned(),
+            "--engine".into(),
+            "gpu".into(),
+        ]);
+        assert!(
+            gpu_err.is_err(),
+            "idp-13c --engine gpu must reject gapped seq_ids loudly"
+        );
+
+        // 3. `--regime idp-13c --engine auto` must fall back cleanly to CPU and still honor the gap.
+        let out_13c_auto = dir.join("out_13c_auto");
+        cmd_assign(&[
+            "--regime".into(),
+            "idp-13c".into(),
+            "--star".into(),
+            star_path.to_string_lossy().into_owned(),
+            "--peaks".into(),
+            peaks_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            out_13c_auto.to_string_lossy().into_owned(),
+            "--engine".into(),
+            "auto".into(),
+            "--runs".into(),
+            "8".into(),
+            "--steps".into(),
+            "400".into(),
+        ])
+        .unwrap();
+        let str_13c_auto_text = fs::read_to_string(out_13c_auto.with_extension("str")).unwrap();
+        if let Ok(p_auto) = read_star(out_13c_auto.with_extension("str"), None) {
+            if let Some(idx_30_auto) = p_auto.seq_ids.iter().position(|&s| s == 30) {
+                assert!(
+                    !p_auto.shifts.contains_key(&(idx_30_auto, "N".to_string())),
+                    "idp-13c --engine auto must NOT assign N(30) across gap"
+                );
+            }
+        } else {
+            assert!(
+                str_13c_auto_text.contains("# qc_verdict: ABSTAIN"),
+                "expected idp-13c --engine auto empty STAR output to report qc_verdict: ABSTAIN, got:\n{str_13c_auto_text}"
+            );
+        }
+
+        // 4. `--regime idp-joint --engine cpu` must ingest all 23 CON nodes and NOT assign N of PRO 30 across the gap with high confidence.
+        let out_joint = dir.join("out_joint");
+        let json_joint = dir.join("out_joint.json");
+        cmd_assign(&[
+            "--regime".into(),
+            "idp-joint".into(),
+            "--star".into(),
+            star_path.to_string_lossy().into_owned(),
+            "--peaks".into(),
+            peaks_path.to_string_lossy().into_owned(),
+            "--out".into(),
+            out_joint.to_string_lossy().into_owned(),
+            "--json-out".into(),
+            json_joint.to_string_lossy().into_owned(),
+            "--engine".into(),
+            "cpu".into(),
+            "--runs".into(),
+            "8".into(),
+            "--steps".into(),
+            "400".into(),
+        ])
+        .unwrap();
+        let joint_json: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&json_joint).unwrap()).unwrap();
+        let n_nodes = joint_json
+            .get("n_nodes")
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0);
+        assert!(
+            n_nodes >= 20,
+            "idp-joint test must actually ingest real CON nodes (got n_nodes={n_nodes})"
+        );
+        let res30_conf = joint_json
+            .get("residue_assignments")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|e| e.get("seq_id").and_then(|s| s.as_i64()) == Some(30))
+            })
+            .and_then(|e| e.get("confidence").and_then(|c| c.as_f64()))
+            .unwrap_or(0.0);
+        assert!(
+            res30_conf < 0.8,
+            "idp-joint must NOT assign PRO 30 N across gap with high confidence (conf={res30_conf}, json={joint_json})"
+        );
+        if let Ok(pred_joint) = read_star(out_joint.with_extension("str"), None) {
+            if let Some(idx_30_joint) = pred_joint.seq_ids.iter().position(|&s| s == 30) {
+                assert!(
+                    !pred_joint
+                        .shifts
+                        .contains_key(&(idx_30_joint, "N".to_string()))
+                        || res30_conf < 0.8,
+                    "idp-joint must NOT assign PRO 30 N across gap with high confidence"
+                );
+            }
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

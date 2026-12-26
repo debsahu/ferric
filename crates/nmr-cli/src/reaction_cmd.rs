@@ -439,8 +439,8 @@ fn build_fit_rois(
         rois.push(RoiSpec {
             name: "IS".to_string(),
             role: SpeciesRole::InternalStandard,
-            lo_ppm: is_ppm - 0.20,
-            hi_ppm: is_ppm + 0.20,
+            lo_ppm: is_ppm - 0.25,
+            hi_ppm: is_ppm + 0.25,
             proton_count: 1.0,
         });
         return Ok(FitRoiPlan {

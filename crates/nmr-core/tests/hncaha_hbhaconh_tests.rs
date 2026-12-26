@@ -740,6 +740,28 @@ fn build_spin_systems_normalizes_15n_hsqc_and_trosy_roots() {
     }
     let got_trosy = build_spin_systems(&with_trosy, &tol, 3, false).expect("HSQC + shifted TROSY");
     assert_eq!(got_trosy.len(), 3, "HSQC + shifted TROSY must yield 3");
+
+    // S1: Intra-family duplicates must also select one canonical raw label (yield 3, never 6).
+    for (primary, secondary, h_off, n_off) in [
+        ("15N-HSQC", "[15N,1H]-HSQC", 0.0, 0.0),
+        ("TROSY", "15N-TROSY", 0.0, 0.0),
+        ("HSQC-TROSY", "TROSY", 0.056, 0.56),
+        ("hsqc", "HSQC", 0.0, 0.0),
+    ] {
+        let mut peaks = make(primary);
+        for (h, n) in [(8.15, 118.4), (8.45, 121.2), (7.92, 115.6)] {
+            let mut r = Peak::hsqc(h + h_off, n + n_off);
+            r.exp = secondary.to_string();
+            peaks.push(r);
+        }
+        let got = build_spin_systems(&peaks, &tol, 3, false).expect(primary);
+        assert_eq!(
+            got.len(),
+            3,
+            "intra-family pair {primary} + {secondary} must yield 3, got {}",
+            got.len()
+        );
+    }
 }
 
 #[test]

@@ -1575,6 +1575,7 @@ impl IdpJointPanelState {
         let n_res = seq.len();
 
         let mut cfg = self.build_joint_config(42);
+        cfg.seq_ids = Some(seq_ids.clone());
         cfg.replicas = 12;
         cfg.generations = 2;
         cfg.steps_per_system = 300;

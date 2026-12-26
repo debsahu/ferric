@@ -979,27 +979,46 @@ pub fn preprocess_peaks_with_options(
     tol: &Tolerances,
     options: SpinSystemBuildOptions,
 ) -> Result<PreprocessedPeaks, String> {
-    // Select a single root experiment list so e.g. `HSQC` + `15N-HSQC` or `HSQC` + `TROSY`
-    // never duplicate spin systems; prefer plain `HSQC`, then `15N-HSQC` aliases, then `TROSY`.
+    // Select a single canonical raw root experiment list so neither cross-family aliases
+    // (`HSQC` + `15N-HSQC` / `TROSY`) nor intra-family duplicates (`15N-HSQC` + `[15N,1H]-HSQC`,
+    // `TROSY` + `15N-TROSY`, `HSQC-TROSY` + `TROSY`, `hsqc` + `HSQC`) double the spin systems.
+    // Prefer plain `HSQC`, then `15N-HSQC` aliases, then `TROSY`; within the winning family,
+    // pick one exact trimmed raw label (preferring exact `"HSQC"` if present, else lexicographically first).
     let best_root_prio = raw_peaks
         .iter()
         .filter_map(|p| root_hsqc_priority(&p.exp))
         .min();
-    let normalized_raw: Vec<Peak> = match best_root_prio {
-        Some(chosen_prio) => raw_peaks
+    let chosen_raw_label: Option<&str> = best_root_prio.and_then(|prio| {
+        let mut labels: Vec<&str> = raw_peaks
             .iter()
-            .filter_map(|p| match root_hsqc_priority(&p.exp) {
-                Some(prio) if prio == chosen_prio => {
-                    if p.exp != "HSQC" {
-                        let mut cloned = p.clone();
-                        cloned.exp = "HSQC".to_string();
-                        Some(cloned)
+            .filter(|p| root_hsqc_priority(&p.exp) == Some(prio))
+            .map(|p| p.exp.trim())
+            .collect();
+        if labels.contains(&"HSQC") {
+            return Some("HSQC");
+        }
+        labels.sort_unstable();
+        labels.first().copied()
+    });
+    let normalized_raw: Vec<Peak> = match chosen_raw_label {
+        Some(chosen_label) => raw_peaks
+            .iter()
+            .filter_map(|p| {
+                if root_hsqc_priority(&p.exp).is_some() {
+                    if p.exp.trim() == chosen_label {
+                        if p.exp != "HSQC" {
+                            let mut cloned = p.clone();
+                            cloned.exp = "HSQC".to_string();
+                            Some(cloned)
+                        } else {
+                            Some(p.clone())
+                        }
                     } else {
-                        Some(p.clone())
+                        None
                     }
+                } else {
+                    Some(p.clone())
                 }
-                Some(_) => None,
-                None => Some(p.clone()),
             })
             .collect(),
         None => Vec::new(),
