@@ -1314,13 +1314,10 @@ fn r2_probe_regressions_validate_tuple_order_solvents_j_reagents_additivity() {
         .signals
         .iter()
         .any(|s| s.broad && s.group_label == "OH"));
-    assert!(h_cdcl3.signals.iter().all(|s| {
-        let base_sd = match s.familiarity {
-            Some(ref f) if !f.is_familiar => s.sd_ppm / f.sigma_multiplier,
-            _ => s.sd_ppm,
-        };
-        (0.25..=0.45).contains(&base_sd)
-    }));
+    assert!(h_cdcl3
+        .signals
+        .iter()
+        .all(|s| (0.25..=0.45).contains(&s.sd_ppm)));
 
     // 3. predict_nmr_both returns (c13, h1) matching single-pass identically
     let (bc, bh) =
@@ -1996,15 +1993,8 @@ fn r2_probe_293_20_textbook_compounds_additivity() {
             .map(|s| s.shift_ppm)
             .collect();
         for s in &h1.signals {
-            let base_sd = match s.familiarity {
-                Some(ref f) if !f.is_familiar => s.sd_ppm / f.sigma_multiplier,
-                _ => s.sd_ppm,
-            };
-            if !(0.25..=0.45).contains(&base_sd) {
-                fails.push(format!(
-                    "{name} 1H base sd out of [0.25, 0.45]: {base_sd} (raw {})",
-                    s.sd_ppm
-                ));
+            if !(0.25..=0.45).contains(&s.sd_ppm) {
+                fails.push(format!("{name} 1H sd out of [0.25, 0.45]: {}", s.sd_ppm));
             }
         }
         if got_h.len() != exp_h.len() {

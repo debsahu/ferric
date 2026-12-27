@@ -32,6 +32,7 @@ use nmr_core::chem_analyt::AnalytMol;
 #[derive(Deserialize)]
 struct CorpusRow {
     #[allow(dead_code)]
+    #[serde(default)]
     id: String,
     inchikey14: String,
     #[serde(default)]
@@ -43,6 +44,19 @@ struct CorpusRow {
     c13_by_heavy: BTreeMap<String, f64>,
     #[serde(default)]
     h1_by_heavy: BTreeMap<String, Vec<f64>>,
+}
+
+#[derive(Deserialize)]
+struct NmrexpFeatLabel {
+    heavy_idx: usize,
+}
+
+#[derive(Deserialize)]
+struct NmrexpFeatRow {
+    inchikey14: String,
+    smiles: String,
+    #[serde(default)]
+    labels: Vec<NmrexpFeatLabel>,
 }
 
 #[derive(Deserialize)]
@@ -119,6 +133,7 @@ fn split_key_for_scaffold<'a>(scaffold: &'a str, inchikey14: &'a str) -> &'a str
     }
 }
 
+#[allow(dead_code)]
 fn process_c13_h1(out_dir: &Path) {
     let base = Path::new("/Users/debsahu/Workspace/nmr_software/data/private");
     let forbidden =
@@ -425,6 +440,500 @@ fn process_c13_h1(out_dir: &Path) {
     println!("[13C/1H] evaluated={count_eval} (uniform={uniform_cnt}, rare={rare_cnt}, skipped={skipped_feat})");
 }
 
+fn load_counts_tsv(path: &Path) -> (HashMap<u32, u32>, HashMap<u32, u32>, HashMap<u32, u32>) {
+    let mut r0 = HashMap::new();
+    let mut r1 = HashMap::new();
+    let mut r2 = HashMap::new();
+    for line in BufReader::new(File::open(path).expect("open counts tsv"))
+        .lines()
+        .skip(1)
+    {
+        let Ok(line) = line else { continue };
+        let mut it = line.split('\t');
+        let (Some(lv), Some(h), Some(c)) = (it.next(), it.next(), it.next()) else {
+            continue;
+        };
+        let (Ok(lv), Ok(h), Ok(c)) = (lv.parse::<u8>(), h.parse::<u32>(), c.parse::<u32>()) else {
+            continue;
+        };
+        match lv {
+            0 => {
+                r0.insert(h, c);
+            }
+            1 => {
+                r1.insert(h, c);
+            }
+            2 => {
+                r2.insert(h, c);
+            }
+            _ => {}
+        }
+    }
+    (r0, r1, r2)
+}
+
+fn eval_dev_unseen_from_saved_counts(out_dir: &Path) {
+    let base = Path::new("/Users/debsahu/Workspace/nmr_software/data/private");
+    let (c_r0, c_r1, c_r2) = load_counts_tsv(&out_dir.join("counts_v0241_13C.tsv"));
+    let (h_r0, h_r1, h_r2) = load_counts_tsv(&out_dir.join("counts_v0241_1H.tsv"));
+    let (cf_r0, cf_r1, cf_r2) = load_counts_tsv(&out_dir.join("counts_full_13C.tsv"));
+    let (hf_r0, hf_r1, hf_r2) = load_counts_tsv(&out_dir.join("counts_full_1H.tsv"));
+    let v0241_iks =
+        load_ik14_set(&base.join("p37_eval/ik14_lists/v0241_2d_train_and_hose_ik14.txt"));
+
+    let gnn = embedded_gnn_ensemble().expect("embedded gnn v0.24.1");
+    let dev_path = base.join("p37_eval/dev_unseen_v2.jsonl");
+    let mut wc = BufWriter::new(File::create(out_dir.join("eval_dev_unseen_13C.tsv")).unwrap());
+    let mut wh = BufWriter::new(File::create(out_dir.join("eval_dev_unseen_1H.tsv")).unwrap());
+    let hdr = "ik14\tscaffold\tatom_idx\ty_true\tmu\tsd\taleatoric\tepistemic\tr0\tr1\tr2\tsup_r0\tsup_r1\tsup_r2\tsup_fw_r0\tsup_fw_r1\tsup_fw_r2\tdesc\tin_ring\tis_arom\tcharge";
+    writeln!(wc, "{hdr}").unwrap();
+    writeln!(wh, "{hdr}").unwrap();
+
+    let mut n_eval_mols = 0usize;
+    let mut n_eval_c = 0usize;
+    let mut n_eval_h = 0usize;
+    let mut n_skip = 0usize;
+    for line in BufReader::new(File::open(&dev_path).expect("open dev_unseen_v2")).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(row) = serde_json::from_str::<CorpusRow>(&line) else {
+            n_skip += 1;
+            continue;
+        };
+        if v0241_iks.contains(&row.inchikey14) {
+            panic!("LEAKAGE detected on dev_unseen_v2: {}", row.inchikey14);
+        }
+        let Ok(mol) = AnalytMol::from_smiles(&row.smiles) else {
+            n_skip += 1;
+            continue;
+        };
+        let sol = if row.solvent.is_empty() || row.solvent.eq_ignore_ascii_case("Unreported") {
+            Some("CDCl3")
+        } else {
+            Some(row.solvent.as_str())
+        };
+        let Ok(feat) = try_extract_nmr_graph_features_t25_1(&mol, sol) else {
+            n_skip += 1;
+            continue;
+        };
+        let Ok((c_preds, h_preds)) = gnn.forward_both_heavy_atoms(&feat, false) else {
+            n_skip += 1;
+            continue;
+        };
+        let env = perceive_topological_env(&mol);
+        let hashes = compute_env_hashes_all(&env);
+        let scaf = sanitize_tsv(&row.scaffold);
+
+        for (k_str, &y) in &row.c13_by_heavy {
+            let Ok(hi) = k_str.parse::<usize>() else {
+                continue;
+            };
+            let Some(p) = c_preds.get(hi) else { continue };
+            let Some(eh) = hashes.get(hi) else { continue };
+            let s0 = c_r0.get(&eh.r0).copied().unwrap_or(0);
+            let s1 = c_r1.get(&eh.r1).copied().unwrap_or(0);
+            let s2 = c_r2.get(&eh.r2).copied().unwrap_or(0);
+            let f0 = cf_r0.get(&eh.r0).copied().unwrap_or(0);
+            let f1 = cf_r1.get(&eh.r1).copied().unwrap_or(0);
+            let f2 = cf_r2.get(&eh.r2).copied().unwrap_or(0);
+            let desc = sanitize_tsv(&describe_bond_environment(&env, hi));
+            let is_arom = u8::from(env.aromatic[hi]);
+            let q = mol
+                .atoms
+                .get(env.from_mol[hi])
+                .map_or(0, |a| a.formal_charge);
+            writeln!(
+                wc,
+                "{}\t{scaf}\t{hi}\t{y:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{s0}\t{s1}\t{s2}\t{f0}\t{f1}\t{f2}\t{desc}\t0\t{is_arom}\t{q}",
+                row.inchikey14, p.mu_ppm, p.sd_ppm, p.aleatoric_sd_ppm, p.epistemic_sd_ppm, eh.r0, eh.r1, eh.r2
+            )
+            .unwrap();
+            n_eval_c += 1;
+        }
+        for (k_str, ys) in &row.h1_by_heavy {
+            if ys.is_empty() {
+                continue;
+            }
+            let y = ys.iter().copied().sum::<f64>() / ys.len() as f64;
+            let Ok(hi) = k_str.parse::<usize>() else {
+                continue;
+            };
+            let Some(p) = h_preds.get(hi) else { continue };
+            let Some(eh) = hashes.get(hi) else { continue };
+            let s0 = h_r0.get(&eh.r0).copied().unwrap_or(0);
+            let s1 = h_r1.get(&eh.r1).copied().unwrap_or(0);
+            let s2 = h_r2.get(&eh.r2).copied().unwrap_or(0);
+            let f0 = hf_r0.get(&eh.r0).copied().unwrap_or(0);
+            let f1 = hf_r1.get(&eh.r1).copied().unwrap_or(0);
+            let f2 = hf_r2.get(&eh.r2).copied().unwrap_or(0);
+            let desc = sanitize_tsv(&describe_bond_environment(&env, hi));
+            let is_arom = u8::from(env.aromatic[hi]);
+            let q = mol
+                .atoms
+                .get(env.from_mol[hi])
+                .map_or(0, |a| a.formal_charge);
+            writeln!(
+                wh,
+                "{}\t{scaf}\t{hi}\t{y:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{s0}\t{s1}\t{s2}\t{f0}\t{f1}\t{f2}\t{desc}\t0\t{is_arom}\t{q}",
+                row.inchikey14, p.mu_ppm, p.sd_ppm, p.aleatoric_sd_ppm, p.epistemic_sd_ppm, eh.r0, eh.r1, eh.r2
+            )
+            .unwrap();
+            n_eval_h += 1;
+        }
+        n_eval_mols += 1;
+    }
+    wc.flush().unwrap();
+    wh.flush().unwrap();
+    println!(
+        "[dev_unseen_v2] evaluated mols={n_eval_mols}, 13C_atoms={n_eval_c}, 1H_heavy_atoms={n_eval_h}, skipped={n_skip} (ZERO leakage vs v0241)"
+    );
+}
+
+fn process_v0241_and_dev_unseen(out_dir: &Path) {
+    let base = Path::new("/Users/debsahu/Workspace/nmr_software/data/private");
+    let forbidden =
+        load_ik14_set(&base.join("p37_eval/ik14_lists_v2/all_eval_forbidden_r5_ik14.txt"));
+    let dev_unseen_iks = load_ik14_set(&base.join("p37_eval/ik14_lists_v2/dev_unseen_ik14.txt"));
+
+    let mut c_r0: HashMap<u32, u32> = HashMap::new();
+    let mut c_r1: HashMap<u32, u32> = HashMap::new();
+    let mut c_r2: HashMap<u32, u32> = HashMap::new();
+    let mut c_r0_d: HashMap<u32, String> = HashMap::new();
+    let mut c_r1_d: HashMap<u32, String> = HashMap::new();
+
+    let mut h_r0: HashMap<u32, u32> = HashMap::new();
+    let mut h_r1: HashMap<u32, u32> = HashMap::new();
+    let mut h_r2: HashMap<u32, u32> = HashMap::new();
+    let mut h_r0_d: HashMap<u32, String> = HashMap::new();
+    let mut h_r1_d: HashMap<u32, String> = HashMap::new();
+
+    let mut seen_c13_ik: HashSet<String> = HashSet::new();
+    let mut seen_h1_ik: HashSet<String> = HashSet::new();
+    let mut n_forbidden_skip = 0usize;
+    let mut n_c13_mols = 0usize;
+    let mut n_h1_mols = 0usize;
+
+    // 1. corpus_firewalled.jsonl (all 67.8k are in v0241; exclude all_eval_forbidden_r5)
+    let corpus_path = base.join("p37_3d_training/corpus_firewalled.jsonl");
+    for line in BufReader::new(File::open(&corpus_path).expect("open corpus")).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(row) = serde_json::from_str::<CorpusRow>(&line) else {
+            continue;
+        };
+        if forbidden.contains(&row.inchikey14) || dev_unseen_iks.contains(&row.inchikey14) {
+            n_forbidden_skip += 1;
+            continue;
+        }
+        let Ok(mol) = AnalytMol::from_smiles(&row.smiles) else {
+            continue;
+        };
+        let env = perceive_topological_env(&mol);
+        let hashes = compute_env_hashes_all(&env);
+        if !row.c13_by_heavy.is_empty() && seen_c13_ik.insert(row.inchikey14.clone()) {
+            n_c13_mols += 1;
+            for k_str in row.c13_by_heavy.keys() {
+                if let Ok(hi) = k_str.parse::<usize>() {
+                    if let Some(eh) = hashes.get(hi) {
+                        *c_r0.entry(eh.r0).or_insert(0) += 1;
+                        *c_r1.entry(eh.r1).or_insert(0) += 1;
+                        *c_r2.entry(eh.r2).or_insert(0) += 1;
+                        c_r0_d
+                            .entry(eh.r0)
+                            .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                        c_r1_d
+                            .entry(eh.r1)
+                            .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                    }
+                }
+            }
+        }
+        if !row.h1_by_heavy.is_empty() && seen_h1_ik.insert(row.inchikey14.clone()) {
+            n_h1_mols += 1;
+            for k_str in row.h1_by_heavy.keys() {
+                if let Ok(hi) = k_str.parse::<usize>() {
+                    if let Some(eh) = hashes.get(hi) {
+                        *h_r0.entry(eh.r0).or_insert(0) += 1;
+                        *h_r1.entry(eh.r1).or_insert(0) += 1;
+                        *h_r2.entry(eh.r2).or_insert(0) += 1;
+                        h_r0_d
+                            .entry(eh.r0)
+                            .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                        h_r1_d
+                            .entry(eh.r1)
+                            .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. nmrexp_v0221_h1c13/features/{13C,1H}/records.jsonl (100% in v0241; exclude all_eval_forbidden_r5)
+    let c_feat_path = base.join("nmrexp_v0221_h1c13/features/13C/records.jsonl");
+    for line in BufReader::new(File::open(&c_feat_path).expect("open nmrexp 13C")).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(row) = serde_json::from_str::<NmrexpFeatRow>(&line) else {
+            continue;
+        };
+        if forbidden.contains(&row.inchikey14) || dev_unseen_iks.contains(&row.inchikey14) {
+            n_forbidden_skip += 1;
+            continue;
+        }
+        if row.labels.is_empty() || !seen_c13_ik.insert(row.inchikey14.clone()) {
+            continue;
+        }
+        let Ok(mol) = AnalytMol::from_smiles(&row.smiles) else {
+            continue;
+        };
+        let env = perceive_topological_env(&mol);
+        let hashes = compute_env_hashes_all(&env);
+        n_c13_mols += 1;
+        for lbl in &row.labels {
+            let hi = lbl.heavy_idx;
+            if let Some(&mi) = env.from_mol.get(hi) {
+                if mol.atoms[mi].element != "C" {
+                    continue;
+                }
+                if let Some(eh) = hashes.get(hi) {
+                    *c_r0.entry(eh.r0).or_insert(0) += 1;
+                    *c_r1.entry(eh.r1).or_insert(0) += 1;
+                    *c_r2.entry(eh.r2).or_insert(0) += 1;
+                    c_r0_d
+                        .entry(eh.r0)
+                        .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                    c_r1_d
+                        .entry(eh.r1)
+                        .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                }
+            }
+        }
+    }
+
+    let h_feat_path = base.join("nmrexp_v0221_h1c13/features/1H/records.jsonl");
+    for line in BufReader::new(File::open(&h_feat_path).expect("open nmrexp 1H")).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(row) = serde_json::from_str::<NmrexpFeatRow>(&line) else {
+            continue;
+        };
+        if forbidden.contains(&row.inchikey14) || dev_unseen_iks.contains(&row.inchikey14) {
+            n_forbidden_skip += 1;
+            continue;
+        }
+        if row.labels.is_empty() || !seen_h1_ik.insert(row.inchikey14.clone()) {
+            continue;
+        }
+        let Ok(mol) = AnalytMol::from_smiles(&row.smiles) else {
+            continue;
+        };
+        let env = perceive_topological_env(&mol);
+        let hashes = compute_env_hashes_all(&env);
+        n_h1_mols += 1;
+        for lbl in &row.labels {
+            let hi = lbl.heavy_idx;
+            if let Some(&mi) = env.from_mol.get(hi) {
+                if mol.total_h_count(mi) == 0 {
+                    continue;
+                }
+                if let Some(eh) = hashes.get(hi) {
+                    *h_r0.entry(eh.r0).or_insert(0) += 1;
+                    *h_r1.entry(eh.r1).or_insert(0) += 1;
+                    *h_r2.entry(eh.r2).or_insert(0) += 1;
+                    h_r0_d
+                        .entry(eh.r0)
+                        .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                    h_r1_d
+                        .entry(eh.r1)
+                        .or_insert_with(|| sanitize_tsv(&describe_bond_environment(&env, hi)));
+                }
+            }
+        }
+    }
+
+    write_counts(
+        &out_dir.join("counts_v0241_13C.tsv"),
+        &c_r0,
+        &c_r1,
+        &c_r2,
+        &c_r0_d,
+        &c_r1_d,
+    );
+    write_counts(
+        &out_dir.join("counts_v0241_1H.tsv"),
+        &h_r0,
+        &h_r1,
+        &h_r2,
+        &h_r0_d,
+        &h_r1_d,
+    );
+    println!(
+        "[v0241] c13_mols={n_c13_mols}, h1_mols={n_h1_mols}, forbidden_skipped={n_forbidden_skip}; r0/r1/r2: 13C=({}/{}/{}), 1H=({}/{}/{})",
+        c_r0.len(),
+        c_r1.len(),
+        c_r2.len(),
+        h_r0.len(),
+        h_r1.len(),
+        h_r2.len()
+    );
+
+    // Probe ordinary common molecules against v0241 support counts
+    let probes = [
+        ("ethanol", "CCO"),
+        ("methanol", "CO"),
+        ("alanine", "CC(N)C(=O)O"),
+        ("toluene", "Cc1ccccc1"),
+        ("fluconazole", "OC(Cn1cncn1)(Cn1cncn1)c1ccc(F)cc1F"),
+        ("omeprazole", "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1"),
+    ];
+    println!("--- 1H/13C probe support counts (v0241 2D train, firewalled) ---");
+    for (name, smi) in probes {
+        let Ok(mol) = AnalytMol::from_smiles(smi) else {
+            continue;
+        };
+        let env = perceive_topological_env(&mol);
+        let hashes = compute_env_hashes_all(&env);
+        let mut c_min = (u32::MAX, u32::MAX, u32::MAX);
+        let mut c_zero_r1 = 0usize;
+        let mut c_lt5_r1 = 0usize;
+        let mut c_n = 0usize;
+        let mut h_min = (u32::MAX, u32::MAX, u32::MAX);
+        let mut h_zero_r1 = 0usize;
+        let mut h_lt5_r1 = 0usize;
+        let mut h_n = 0usize;
+        for (hi, &mi) in env.from_mol.iter().enumerate() {
+            let eh = hashes[hi];
+            if mol.atoms[mi].element == "C" {
+                c_n += 1;
+                let s0 = c_r0.get(&eh.r0).copied().unwrap_or(0);
+                let s1 = c_r1.get(&eh.r1).copied().unwrap_or(0);
+                let s2 = c_r2.get(&eh.r2).copied().unwrap_or(0);
+                c_min = (c_min.0.min(s0), c_min.1.min(s1), c_min.2.min(s2));
+                if s1 == 0 {
+                    c_zero_r1 += 1;
+                }
+                if s1 < 5 {
+                    c_lt5_r1 += 1;
+                }
+            }
+            if mol.total_h_count(mi) > 0 {
+                h_n += 1;
+                let s0 = h_r0.get(&eh.r0).copied().unwrap_or(0);
+                let s1 = h_r1.get(&eh.r1).copied().unwrap_or(0);
+                let s2 = h_r2.get(&eh.r2).copied().unwrap_or(0);
+                h_min = (h_min.0.min(s0), h_min.1.min(s1), h_min.2.min(s2));
+                if s1 == 0 {
+                    h_zero_r1 += 1;
+                }
+                if s1 < 5 {
+                    h_lt5_r1 += 1;
+                }
+            }
+        }
+        println!(
+            "  {name:12} | 13C(n={c_n:2}): min_r0/r1/r2=({}/{}/{}) r1==0:{c_zero_r1} r1<5:{c_lt5_r1} | 1H(n={h_n:2}): min_r0/r1/r2=({}/{}/{}) r1==0:{h_zero_r1} r1<5:{h_lt5_r1}",
+            c_min.0, c_min.1, c_min.2, h_min.0, h_min.1, h_min.2
+        );
+    }
+
+    // 3. Evaluate v0.24.1 8-member 2D GNN strictly on dev_unseen_v2.jsonl (521 mols, zero leakage!)
+    let gnn = embedded_gnn_ensemble().expect("embedded gnn v0.24.1");
+    let dev_path = base.join("p37_eval/dev_unseen_v2.jsonl");
+    let mut wc = BufWriter::new(File::create(out_dir.join("eval_dev_unseen_13C.tsv")).unwrap());
+    let mut wh = BufWriter::new(File::create(out_dir.join("eval_dev_unseen_1H.tsv")).unwrap());
+    let hdr = "ik14\tscaffold\tatom_idx\ty_true\tmu\tsd\taleatoric\tepistemic\tr0\tr1\tr2\tsup_r0\tsup_r1\tsup_r2\tdesc\tin_ring\tis_arom\tcharge";
+    writeln!(wc, "{hdr}").unwrap();
+    writeln!(wh, "{hdr}").unwrap();
+
+    let mut n_eval_mols = 0usize;
+    let mut n_eval_c = 0usize;
+    let mut n_eval_h = 0usize;
+    let mut n_skip = 0usize;
+    for line in BufReader::new(File::open(&dev_path).expect("open dev_unseen_v2")).lines() {
+        let Ok(line) = line else { continue };
+        let Ok(row) = serde_json::from_str::<CorpusRow>(&line) else {
+            n_skip += 1;
+            continue;
+        };
+        if seen_c13_ik.contains(&row.inchikey14) || seen_h1_ik.contains(&row.inchikey14) {
+            panic!("LEAKAGE detected on dev_unseen_v2: {}", row.inchikey14);
+        }
+        let Ok(mol) = AnalytMol::from_smiles(&row.smiles) else {
+            n_skip += 1;
+            continue;
+        };
+        let sol = if row.solvent.is_empty() || row.solvent.eq_ignore_ascii_case("Unreported") {
+            Some("CDCl3")
+        } else {
+            Some(row.solvent.as_str())
+        };
+        let Ok(feat) = try_extract_nmr_graph_features_t25_1(&mol, sol) else {
+            n_skip += 1;
+            continue;
+        };
+        let Ok((c_preds, h_preds)) = gnn.forward_both_heavy_atoms(&feat, false) else {
+            n_skip += 1;
+            continue;
+        };
+        let env = perceive_topological_env(&mol);
+        let hashes = compute_env_hashes_all(&env);
+        let scaf = sanitize_tsv(&row.scaffold);
+
+        for (k_str, &y) in &row.c13_by_heavy {
+            let Ok(hi) = k_str.parse::<usize>() else {
+                continue;
+            };
+            let Some(p) = c_preds.get(hi) else { continue };
+            let Some(eh) = hashes.get(hi) else { continue };
+            let s0 = c_r0.get(&eh.r0).copied().unwrap_or(0);
+            let s1 = c_r1.get(&eh.r1).copied().unwrap_or(0);
+            let s2 = c_r2.get(&eh.r2).copied().unwrap_or(0);
+            let desc = sanitize_tsv(&describe_bond_environment(&env, hi));
+            let is_arom = u8::from(env.aromatic[hi]);
+            let q = mol
+                .atoms
+                .get(env.from_mol[hi])
+                .map_or(0, |a| a.formal_charge);
+            writeln!(
+                wc,
+                "{}\t{scaf}\t{hi}\t{y:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{s0}\t{s1}\t{s2}\t{desc}\t0\t{is_arom}\t{q}",
+                row.inchikey14, p.mu_ppm, p.sd_ppm, p.aleatoric_sd_ppm, p.epistemic_sd_ppm, eh.r0, eh.r1, eh.r2
+            )
+            .unwrap();
+            n_eval_c += 1;
+        }
+        for (k_str, ys) in &row.h1_by_heavy {
+            if ys.is_empty() {
+                continue;
+            }
+            let y = ys.iter().copied().sum::<f64>() / ys.len() as f64;
+            let Ok(hi) = k_str.parse::<usize>() else {
+                continue;
+            };
+            let Some(p) = h_preds.get(hi) else { continue };
+            let Some(eh) = hashes.get(hi) else { continue };
+            let s0 = h_r0.get(&eh.r0).copied().unwrap_or(0);
+            let s1 = h_r1.get(&eh.r1).copied().unwrap_or(0);
+            let s2 = h_r2.get(&eh.r2).copied().unwrap_or(0);
+            let desc = sanitize_tsv(&describe_bond_environment(&env, hi));
+            let is_arom = u8::from(env.aromatic[hi]);
+            let q = mol
+                .atoms
+                .get(env.from_mol[hi])
+                .map_or(0, |a| a.formal_charge);
+            writeln!(
+                wh,
+                "{}\t{scaf}\t{hi}\t{y:.4}\t{:.4}\t{:.4}\t{:.4}\t{:.4}\t{}\t{}\t{}\t{s0}\t{s1}\t{s2}\t{desc}\t0\t{is_arom}\t{q}",
+                row.inchikey14, p.mu_ppm, p.sd_ppm, p.aleatoric_sd_ppm, p.epistemic_sd_ppm, eh.r0, eh.r1, eh.r2
+            )
+            .unwrap();
+            n_eval_h += 1;
+        }
+        n_eval_mols += 1;
+    }
+    wc.flush().unwrap();
+    wh.flush().unwrap();
+    println!(
+        "[dev_unseen_v2] evaluated mols={n_eval_mols}, 13C_atoms={n_eval_c}, 1H_heavy_atoms={n_eval_h}, skipped={n_skip} (ZERO leakage asserted)"
+    );
+}
+
 fn process_hetero(
     out_dir: &Path,
     hnuc: HeteroNucleus,
@@ -647,7 +1156,24 @@ fn main() {
         Path::new("/Users/debsahu/Workspace/nmr_software/data/private/p37_eval/familiarity_dev");
     fs::create_dir_all(out_dir).expect("create out dir");
 
-    process_c13_h1(out_dir);
+    let only_dev_unseen = std::env::var("ONLY_DEV_UNSEEN").is_ok();
+    if only_dev_unseen {
+        eval_dev_unseen_from_saved_counts(out_dir);
+        return;
+    }
+    if std::env::var("ONLY_31P").is_ok() {
+        process_hetero(
+            out_dir,
+            HeteroNucleus::P31,
+            FamiliarityNucleus::P31,
+            "train_31P.jsonl",
+            "P",
+            4000,
+            2000,
+        );
+        return;
+    }
+    process_v0241_and_dev_unseen(out_dir);
     process_hetero(
         out_dir,
         HeteroNucleus::F19,
