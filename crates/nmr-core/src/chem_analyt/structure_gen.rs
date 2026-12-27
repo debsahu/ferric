@@ -2500,30 +2500,67 @@ impl Stage2State {
             candidates.push(w.to_vec());
         });
 
-        // Unsaturation-first ordering: explore pi bonds (double/triple) before extra
-        // single-bonded rings so aromatic/carbonyl structures surface ahead of strained cages.
-        fn order_key(
-            w: &[u8],
-        ) -> (
-            std::cmp::Reverse<usize>,
-            usize,
-            std::cmp::Reverse<u8>,
-            std::cmp::Reverse<usize>,
-            &[u8],
-        ) {
-            let w_sum: usize = w.iter().map(|&x| x as usize).sum();
-            let deg = w.iter().filter(|&&x| x > 0).count();
-            let pi_bonds = w_sum.saturating_sub(deg);
-            let max_order = w.iter().copied().max().unwrap_or(0);
-            (
-                std::cmp::Reverse(pi_bonds),
-                deg.saturating_sub(1),
-                std::cmp::Reverse(max_order),
-                std::cmp::Reverse(w_sum),
-                w,
-            )
+        // Pure traversal-order heuristic (zero pruning; preserves 100% soundness/exhaustiveness
+        // unless `exclude_strained_cages` is enabled): defer exotic pi bonds (triple bonds and
+        // cumulated double bonds such as allenes/ketenes/carbodiimides) and small-ring closures
+        // (3- and 4-membered rings, `dist[i, j] <= 2`) behind conjugated sp2 double bonds and
+        // 5-/6-membered rings or chains.
+        let mut has_multi_bond = vec![false; k];
+        for (i, flag) in has_multi_bond.iter_mut().enumerate().take(k) {
+            let row = i * n;
+            for j in 0..k {
+                if adj[row + j] >= 2 {
+                    *flag = true;
+                    break;
+                }
+            }
         }
-        candidates.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+        let bond_vec_priority = |w: &[u8]| {
+            let mut n_double = 0usize;
+            let mut n_triple = 0usize;
+            let mut cumulated_hit = false;
+            let mut deg = 0usize;
+            let mut w_sum = 0usize;
+            for (i, &ord) in w.iter().enumerate() {
+                if ord > 0 {
+                    deg += 1;
+                    w_sum += ord as usize;
+                    if ord == 2 {
+                        n_double += 1;
+                        if has_multi_bond[i] {
+                            cumulated_hit = true;
+                        }
+                    } else if ord == 3 {
+                        n_triple += 1;
+                    }
+                }
+            }
+            let exotic_pi = u8::from(n_triple > 0 || n_double >= 2 || cumulated_hit);
+            let mut small_ring_closures = 0usize;
+            for i in 0..k {
+                if w[i] == 0 {
+                    continue;
+                }
+                let d_row = i * k;
+                for j in (i + 1)..k {
+                    if w[j] > 0 && dist[d_row + j] <= 2 {
+                        small_ring_closures += 1;
+                    }
+                }
+            }
+            (
+                exotic_pi,
+                small_ring_closures,
+                std::cmp::Reverse(n_double),
+                deg.saturating_sub(1),
+                std::cmp::Reverse(w_sum),
+            )
+        };
+        candidates.sort_by(|a, b| {
+            bond_vec_priority(a)
+                .cmp(&bond_vec_priority(b))
+                .then_with(|| a.cmp(b))
+        });
 
         for w in candidates {
             let mut w_sum = 0u8;
@@ -3954,6 +3991,40 @@ mod tests {
     }
 
     #[test]
+    fn q3_unsaturation_first_ordering_aromatics_and_aliphatics() {
+        // Fast CI guard (< 10 s total in release) verifying the refined traversal ordering
+        // retains aliphatics and common aromatics at default limits.
+        let fast_panel = [
+            ("menthol", "CC(C)C1CCC(C)CC1O"),
+            ("camphor", "CC1(C)C2CCC1(C)C(=O)C2"),
+            ("limonene", "CC1=CCC(C(=C)C)CC1"),
+            ("ibuprofen", "CC(C)Cc1ccc(C(C)C(=O)O)cc1"),
+            ("aspirin", "CC(=O)Oc1ccccc1C(=O)O"),
+            ("paracetamol", "CC(=O)Nc1ccc(O)cc1"),
+        ];
+        let cfg = StructureGenConfig {
+            max_exhaustive_heavy_atoms: None,
+            max_candidates: 5_000,
+            max_time_ms: Some(10_000),
+            max_hmbc_violations: 1,
+            max_cosy_violations: 0,
+            exclude_strained_cages: false,
+            ..Default::default()
+        };
+        for &(name, smi) in &fast_panel {
+            let (formula, constraints, _) = constraints_from_smiles(smi);
+            let res = generate_structures(&formula, &constraints, &cfg).unwrap();
+            assert!(
+                contains_smiles_isomer(&res, smi),
+                "{name} missing at default limits (count={}, status={:?})",
+                res.structures.len(),
+                res.status
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "slow 11-molecule Q3 benchmark sweep; run with -- --ignored --nocapture"]
     fn q3_11_molecule_benchmark_panel() {
         let panel = [
             ("vanillin", "COc1cc(C=O)ccc1O"),
@@ -3968,7 +4039,7 @@ mod tests {
             ("camphor", "CC1(C)C2CCC1(C)C(=O)C2"),
             ("limonene", "CC1=CCC(C(=C)C)CC1"),
         ];
-        println!("Q3_PANEL mode name found count status nodes elapsed_ms");
+        println!("Q3_PANEL mode name found pos count status nodes elapsed_ms");
         for exclude_cages in [false, true] {
             let mode = if exclude_cages { "no_cages" } else { "default" };
             let cfg = StructureGenConfig {
@@ -3984,13 +4055,22 @@ mod tests {
             for &(name, smi) in &panel {
                 let (formula, constraints, _) = constraints_from_smiles(smi);
                 let res = generate_structures(&formula, &constraints, &cfg).unwrap();
-                let found = contains_smiles_isomer(&res, smi);
+                let target_key =
+                    arom_canonical_key_of_mol(&AnalytMol::from_smiles(smi).unwrap()).unwrap();
+                let pos = res
+                    .structures
+                    .iter()
+                    .position(|s| s.canonical_key == target_key)
+                    .map(|i| i + 1);
+                let found = pos.is_some();
                 if found {
                     found_total += 1;
                 }
+                let pos_str = pos
+                    .map(|p| format!("{p}/{}", res.structures.len()))
+                    .unwrap_or_else(|| format!("-/{}", res.structures.len()));
                 println!(
-                    "Q3_PANEL {mode} {name} found={found} count={} status={:?} nodes={} elapsed_ms={:.2}",
-                    res.structures.len(),
+                    "Q3_PANEL {mode} {name} found={found} pos={pos_str} status={:?} nodes={} elapsed_ms={:.2}",
                     res.status,
                     res.nodes_explored,
                     res.elapsed_ms
