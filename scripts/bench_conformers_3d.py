@@ -1078,7 +1078,124 @@ def bench_u1_u2(ferric_bin: str) -> dict:
         u2_ok = u2_ok and ok
         u2_rows.append({"name": name, "errors": errs, "wrong": wrong, "seeds": 6, "ok": ok})
 
-    return {"all_ok": u1_ok and u2_ok, "u1_ok": u1_ok, "u2_ok": u2_ok, "u1": u1_rows, "u2": u2_rows}
+    # V1: substituted spiropentane stereoisomers + perpendicular inter-ring angles.
+    v1_spiro_families = [
+        ("1,4-dimethylspiropentane", [
+            "C[C@H]1C[C@]12C[C@H]2C",
+            "C[C@H]1C[C@]12C[C@@H]2C",
+            "C[C@@H]1C[C@]12C[C@H]2C",
+            "C[C@@H]1C[C@]12C[C@@H]2C",
+        ]),
+        ("1-fluoro-4-methylspiropentane", [
+            "C[C@H]1C[C@]12C[C@H]2F",
+            "C[C@H]1C[C@]12C[C@@H]2F",
+            "C[C@@H]1C[C@]12C[C@H]2F",
+            "C[C@@H]1C[C@]12C[C@@H]2F",
+            "C[C@H]1C[C@@]12C[C@H]2F",
+            "C[C@H]1C[C@@]12C[C@@H]2F",
+            "C[C@@H]1C[C@@]12C[C@H]2F",
+            "C[C@@H]1C[C@@]12C[C@@H]2F",
+        ]),
+        ("4-methyl-1-carboxylic_spiropentane", [
+            "C[C@H]1C[C@]12C[C@H]2C(=O)O",
+            "C[C@H]1C[C@]12C[C@@H]2C(=O)O",
+            "C[C@@H]1C[C@]12C[C@H]2C(=O)O",
+            "C[C@@H]1C[C@]12C[C@@H]2C(=O)O",
+            "C[C@H]1C[C@@]12C[C@H]2C(=O)O",
+            "C[C@H]1C[C@@]12C[C@@H]2C(=O)O",
+            "C[C@@H]1C[C@@]12C[C@H]2C(=O)O",
+            "C[C@@H]1C[C@@]12C[C@@H]2C(=O)O",
+        ]),
+    ]
+    v1_ok = True
+    v1_iso_rows = []
+    for fam_name, smis in v1_spiro_families:
+        wrong = 0
+        errs = 0
+        for smi in smis:
+            exp = Chem.MolToSmiles(Chem.MolFromSmiles(smi), isomericSmiles=True)
+            proc = subprocess.run(
+                [ferric_bin, "conformers", "--smiles", smi, "--n-conformers", "1", "--seed", "42", "--format", "sdf"],
+                capture_output=True, text=True,
+            )
+            if proc.returncode != 0:
+                errs += 1
+                continue
+            mols = load_sdf_mols(proc.stdout)
+            if len(mols) != 1:
+                errs += 1
+                continue
+            m = mols[0]
+            Chem.AssignStereochemistryFrom3D(m)
+            got = Chem.MolToSmiles(Chem.RemoveHs(m), isomericSmiles=True)
+            if got != exp:
+                wrong += 1
+        ok = errs == 0 and wrong == 0
+        v1_ok = v1_ok and ok
+        v1_iso_rows.append({"family": fam_name, "wrong": wrong, "errors": errs, "total": len(smis), "ok": ok})
+
+    def _spiro_angles_deg(mol: Chem.Mol) -> list[float]:
+        conf = mol.GetConformer()
+        m_nh = Chem.RemoveHs(Chem.Mol(mol))
+        conf_nh = m_nh.GetConformer()
+        edges = {(min(b.GetBeginAtomIdx(), b.GetEndAtomIdx()), max(b.GetBeginAtomIdx(), b.GetEndAtomIdx())) for b in m_nh.GetBonds()}
+        angs = []
+        for a in m_nh.GetAtoms():
+            nbs = [x.GetIdx() for x in a.GetNeighbors()]
+            if len(nbs) != 4:
+                continue
+            tris = [(nbs[i], nbs[j]) for i in range(4) for j in range(i + 1, 4) if (min(nbs[i], nbs[j]), max(nbs[i], nbs[j])) in edges]
+            if len(tris) != 2:
+                continue
+            (u1, v1), (u2, v2) = tris
+            if {u1, v1} & {u2, v2}:
+                continue
+            ps = np.array(conf_nh.GetAtomPosition(a.GetIdx()))
+            n1 = np.cross(np.array(conf_nh.GetAtomPosition(u1)) - ps, np.array(conf_nh.GetAtomPosition(v1)) - ps)
+            n2 = np.cross(np.array(conf_nh.GetAtomPosition(u2)) - ps, np.array(conf_nh.GetAtomPosition(v2)) - ps)
+            c = abs(float(np.dot(n1, n2) / (np.linalg.norm(n1) * np.linalg.norm(n2))))
+            angs.append(round(math.degrees(math.acos(min(1.0, c))), 1))
+        return angs
+
+    v1_geom_rows = []
+    for name, smi, expect_n in [
+        ("spiropentane", "C1CC12CC2", 1),
+        ("spiropentylamine", "NC1CC12CC2", 1),
+        ("dispiro[2.0.2.1]heptane", "C1CC12CC21CC1", 2),
+    ]:
+        errs = 0
+        min_ang = 999.0
+        for seed in (42, 1, 2, 3, 4, 5):
+            proc = subprocess.run(
+                [ferric_bin, "conformers", "--smiles", smi, "--n-conformers", "1", "--seed", str(seed), "--format", "sdf"],
+                capture_output=True, text=True,
+            )
+            if proc.returncode != 0:
+                errs += 1
+                continue
+            mols = load_sdf_mols(proc.stdout)
+            if len(mols) != 1:
+                errs += 1
+                continue
+            angs = _spiro_angles_deg(mols[0])
+            if len(angs) != expect_n:
+                errs += 1
+                continue
+            min_ang = min(min_ang, *angs)
+        ok = errs == 0 and min_ang > 80.0
+        v1_ok = v1_ok and ok
+        v1_geom_rows.append({"name": name, "errors": errs, "min_inter_ring_deg": min_ang, "ok": ok})
+
+    return {
+        "all_ok": u1_ok and u2_ok and v1_ok,
+        "u1_ok": u1_ok,
+        "u2_ok": u2_ok,
+        "v1_ok": v1_ok,
+        "u1": u1_rows,
+        "u2": u2_rows,
+        "v1_spiro_isomers": v1_iso_rows,
+        "v1_spiro_angles": v1_geom_rows,
+    }
 
 
 def main() -> int:

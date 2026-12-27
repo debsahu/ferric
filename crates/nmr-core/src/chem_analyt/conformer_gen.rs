@@ -962,21 +962,44 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         bond_map.insert((a.min(b), a.max(b)), bi);
     }
 
-    // Basis-independent count of distinct 3-membered rings containing each atom.
-    let mut three_ring_count = vec![0usize; n_total];
+    // Basis-independent 3-membered ring topology per atom:
+    // - `in_3ring[i]`: atom belongs to >= 1 triangle.
+    // - `fused_3ring[i]`: two distinct triangles containing `i` share a bond incident on `i`
+    //   (bicyclobutane, benzvalene, tetrahedrane, [1.1.1]propellane).
+    // - `spiro_22[i]`: 4-coord center whose 4 neighbors split into two disjoint triangles
+    //   (spiropentane, dispiro[2.0.2.1]heptane) — keeps strict stereo and containment checks.
+    let mut in_3ring = vec![false; n_total];
+    let mut fused_3ring = vec![false; n_total];
+    let mut spiro_22 = vec![false; n_total];
     for (i, nbs) in adj.iter().enumerate() {
+        let mut tris: Vec<(usize, usize)> = Vec::new();
         for a in 0..nbs.len() {
-            for b in (a + 1)..nbs.len() {
-                let u = nbs[a].0;
-                let v = nbs[b].0;
+            let u = nbs[a].0;
+            for &(v, _) in nbs.iter().skip(a + 1) {
                 if bond_map.contains_key(&(u.min(v), u.max(v))) {
-                    three_ring_count[i] += 1;
+                    tris.push((u, v));
                 }
             }
         }
+        if !tris.is_empty() {
+            in_3ring[i] = true;
+        }
+        'fused: for t1 in 0..tris.len() {
+            for t2 in (t1 + 1)..tris.len() {
+                if tris[t1].0 == tris[t2].0
+                    || tris[t1].0 == tris[t2].1
+                    || tris[t1].1 == tris[t2].0
+                    || tris[t1].1 == tris[t2].1
+                {
+                    fused_3ring[i] = true;
+                    break 'fused;
+                }
+            }
+        }
+        if !fused_3ring[i] && nbs.len() == 4 && tris.len() == 2 {
+            spiro_22[i] = true;
+        }
     }
-    let in_3ring: Vec<bool> = three_ring_count.iter().map(|&c| c >= 1).collect();
-    let fused_3ring: Vec<bool> = three_ring_count.iter().map(|&c| c >= 2).collect();
 
     let mut aromatic_rings: Vec<AromaticRingInfo> = Vec::new();
     for r in &sssr {
@@ -1228,7 +1251,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         for p in 0..deg {
             let (i, bi_ij) = adj[j][p];
             for &(k, bi_jk) in adj[j].iter().skip(p + 1) {
-                let (theta0, k_bend, is_linear) = ideal_bond_angle(
+                let (mut theta0, mut k_bend, is_linear) = ideal_bond_angle(
                     j,
                     i,
                     k,
@@ -1241,6 +1264,12 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                     &aromatic_rings,
                     &sssr,
                 );
+                // Spiro[2.2] inter-ring angles are ~137° (two perpendicular 3-membered rings),
+                // not tetrahedral 109.5°.
+                if spiro_22[j] && !bond_map.contains_key(&(i.min(k), i.max(k))) {
+                    theta0 = 137.0_f64.to_radians();
+                    k_bend = k_bend.max(120.0);
+                }
                 angles.push(AngleTerm {
                     i,
                     j,
@@ -3717,7 +3746,8 @@ fn detect_distorted_sp3_warnings(em: &ExpandedMol, conformers: &[Conformer3D]) -
     }
     match worst {
         Some((deg, id, idx, elem)) => vec![format!(
-            "distorted non-cage sp3 geometry: conformer {id} atom {idx} ({elem}) has bond angle {deg:.1}° (> 150°); consider increasing --max-attempts or inspecting 3D geometry"
+            "distorted non-cage sp3 geometry: conformer {id} atom {} ({elem}) has a bond angle of {deg:.1}°. This shape is strained; relax it with another force field or QM before use.",
+            idx + 1
         )],
         None => Vec::new(),
     }
@@ -6933,9 +6963,147 @@ mod tests {
         )
         .unwrap();
         assert!(
-            !copaene.warnings.is_empty() && copaene.warnings[0].contains("> 150"),
-            "U3 expected > 150° sp3 warning on alpha-copaene, got: {:?}",
+            !copaene.warnings.is_empty()
+                && copaene.warnings[0].contains("relax it with another force field or QM"),
+            "U3 expected strained-angle warning on alpha-copaene, got: {:?}",
             copaene.warnings
         );
+    }
+
+    #[test]
+    fn v1_spiropentanes_strict_stereo_and_perpendicular_rings() {
+        // Inter-ring angle between the two 3-membered rings sharing spiro atom `s`.
+        let spiro_inter_ring_angles = |mol: &AnalytMol, conf: &Conformer3D| -> Vec<f64> {
+            let em = build_expanded_mol(mol).unwrap();
+            let mut adj = vec![Vec::<usize>::new(); em.n_total];
+            let mut edges = HashSet::<(usize, usize)>::new();
+            for b in &em.bonds {
+                adj[b.a].push(b.b);
+                adj[b.b].push(b.a);
+                edges.insert((b.a.min(b.b), b.a.max(b.b)));
+            }
+            let mut out = Vec::new();
+            for (s, nbs) in adj.iter().enumerate() {
+                if nbs.len() != 4 {
+                    continue;
+                }
+                let mut tris = Vec::new();
+                for a in 0..4 {
+                    for &b in nbs.iter().skip(a + 1) {
+                        if edges.contains(&(nbs[a].min(b), nbs[a].max(b))) {
+                            tris.push((nbs[a], b));
+                        }
+                    }
+                }
+                if tris.len() != 2 {
+                    continue;
+                }
+                let (u1, v1) = tris[0];
+                let (u2, v2) = tris[1];
+                if u1 == u2 || u1 == v2 || v1 == u2 || v1 == v2 {
+                    continue;
+                }
+                let ps = conf.atoms[s].coords_angstrom;
+                let n1 = v3_cross(
+                    v3_sub(conf.atoms[u1].coords_angstrom, ps),
+                    v3_sub(conf.atoms[v1].coords_angstrom, ps),
+                );
+                let n2 = v3_cross(
+                    v3_sub(conf.atoms[u2].coords_angstrom, ps),
+                    v3_sub(conf.atoms[v2].coords_angstrom, ps),
+                );
+                let cos_a = (v3_dot(n1, n2) / (v3_norm(n1) * v3_norm(n2)))
+                    .abs()
+                    .clamp(0.0, 1.0);
+                out.push(cos_a.acos().to_degrees());
+            }
+            out
+        };
+
+        // Perpendicular inter-ring angles (> 80°) for spiropentane and both centers of dispiro[2.0.2.1]heptane.
+        for (name, smi, expect_spiros) in [
+            ("spiropentane", "C1CC12CC2", 1usize),
+            ("spiropentylamine", "NC1CC12CC2", 1usize),
+            ("dispiro[2.0.2.1]heptane", "C1CC12CC21CC1", 2usize),
+        ] {
+            for seed in [42u64, 1, 2, 3, 4, 5] {
+                let cfg = ConformerGenConfig {
+                    n_conformers: 1,
+                    seed,
+                    ..ConformerGenConfig::default()
+                };
+                let (mol, res) = generate_conformers_from_smiles(smi, &cfg)
+                    .unwrap_or_else(|e| panic!("V1 {name} seed={seed} failed: {e}"));
+                let angs = spiro_inter_ring_angles(&mol, &res.ensemble.conformers[0]);
+                assert_eq!(angs.len(), expect_spiros, "V1 {name}: wrong spiro count");
+                for &ang in &angs {
+                    assert!(
+                        ang > 80.0,
+                        "V1 {name} seed={seed}: inter-ring angle {ang:.1}° <= 80°"
+                    );
+                }
+            }
+        }
+
+        // All stereoisomers of the 3 substituted spiropentane families verified by center-vector triple products.
+        let spiro_isomers = [
+            "C[C@H]1C[C@]12C[C@H]2C",
+            "C[C@H]1C[C@]12C[C@@H]2C",
+            "C[C@@H]1C[C@]12C[C@H]2C",
+            "C[C@@H]1C[C@]12C[C@@H]2C",
+            "C[C@H]1C[C@]12C[C@H]2F",
+            "C[C@H]1C[C@]12C[C@@H]2F",
+            "C[C@@H]1C[C@]12C[C@H]2F",
+            "C[C@@H]1C[C@]12C[C@@H]2F",
+            "C[C@H]1C[C@@]12C[C@H]2F",
+            "C[C@H]1C[C@@]12C[C@@H]2F",
+            "C[C@@H]1C[C@@]12C[C@H]2F",
+            "C[C@@H]1C[C@@]12C[C@@H]2F",
+            "C[C@H]1C[C@]12C[C@H]2C(=O)O",
+            "C[C@H]1C[C@]12C[C@@H]2C(=O)O",
+            "C[C@@H]1C[C@]12C[C@H]2C(=O)O",
+            "C[C@@H]1C[C@]12C[C@@H]2C(=O)O",
+            "C[C@H]1C[C@@]12C[C@H]2C(=O)O",
+            "C[C@H]1C[C@@]12C[C@@H]2C(=O)O",
+            "C[C@@H]1C[C@@]12C[C@H]2C(=O)O",
+            "C[C@@H]1C[C@@]12C[C@@H]2C(=O)O",
+        ];
+        for smi in spiro_isomers {
+            let cfg = ConformerGenConfig {
+                n_conformers: 1,
+                seed: 42,
+                ..ConformerGenConfig::default()
+            };
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg)
+                .unwrap_or_else(|e| panic!("V1 spiro isomer {smi} failed: {e}"));
+            let em = build_expanded_mol(&mol).unwrap();
+            let coords: Vec<f64> = res.ensemble.conformers[0]
+                .atoms
+                .iter()
+                .flat_map(|a| a.coords_angstrom)
+                .collect();
+            for ch in &em.chirals {
+                assert!(
+                    !ch.is_fused_3ring,
+                    "V1 {smi}: spiro center wrongly marked fused_3ring"
+                );
+                let pc = [
+                    coords[3 * ch.center],
+                    coords[3 * ch.center + 1],
+                    coords[3 * ch.center + 2],
+                ];
+                let pts = ch
+                    .nbs
+                    .map(|idx| [coords[3 * idx], coords[3 * idx + 1], coords[3 * idx + 2]]);
+                let (_, ts) = center_vector_triple_products(pc, pts[0], pts[1], pts[2], pts[3]);
+                for (k, t) in ts.iter().enumerate() {
+                    assert!(
+                        t * ch.target_sign > 0.0,
+                        "V1 {smi}: center {} triple t{k}={t:.4} wrong sign",
+                        ch.center
+                    );
+                }
+            }
+        }
     }
 }
