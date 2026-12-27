@@ -1610,3 +1610,59 @@ fn test_t32_5_chem_cli_inchi_import_and_honest_structure_id() {
         "expected one-way FERRIC-STRUCT ID to fail closed on --inchi"
     );
 }
+
+#[test]
+fn test_phase38_terminal_alkene_cli_info_acs_and_json() {
+    let out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "info",
+            "--smiles",
+            "C=CC/N=C(\\C)c1ccccc1",
+            "--solvent",
+            "CDCl3",
+            "--mhz",
+            "500",
+            "--json",
+        ])
+        .output()
+        .expect("run ferric chem info --json");
+    assert!(
+        out.status.success(),
+        "ferric chem info failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let val: serde_json::Value = serde_json::from_slice(&out.stdout).expect("parse chem info json");
+    let acs = val["h1_acs"].as_str().expect("h1_acs string");
+    assert!(acs.contains("ddt, J = 17.2, 10.4, 6.8 Hz, 1H"), "acs={acs}");
+    assert!(acs.contains("dd, J = 17.2, 1.6 Hz, 1H"), "acs={acs}");
+    assert!(acs.contains("dd, J = 10.4, 1.6 Hz, 1H"), "acs={acs}");
+
+    let sigs = val["h1"]["signals"].as_array().expect("h1.signals array");
+    let labels: Vec<&str> = sigs
+        .iter()
+        .filter_map(|s| s["group_label"].as_str())
+        .collect();
+    assert!(labels.contains(&"=CH2 (trans)"), "labels={labels:?}");
+    assert!(labels.contains(&"=CH2 (cis)"), "labels={labels:?}");
+
+    // Ethylene control stays a single 4H singlet.
+    let eth_out = Command::new(ferric_bin())
+        .args([
+            "chem",
+            "info",
+            "--smiles",
+            "C=C",
+            "--solvent",
+            "CDCl3",
+            "--mhz",
+            "500",
+            "--json",
+        ])
+        .output()
+        .expect("run ferric chem info C=C");
+    assert!(eth_out.status.success());
+    let eth: serde_json::Value = serde_json::from_slice(&eth_out.stdout).expect("parse C=C json");
+    let eth_acs = eth["h1_acs"].as_str().expect("eth h1_acs");
+    assert!(eth_acs.contains("(s, 4H)"), "eth_acs={eth_acs}");
+}
