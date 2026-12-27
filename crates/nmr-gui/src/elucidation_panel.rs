@@ -1102,7 +1102,20 @@ fn render_hetero_tab(
                         );
                     }
                     None => {
-                        ui.label(egui::RichText::new("-").size(TYPE_CAPTION_PX));
+                        if pred.source == NMREXP_GNN_SOURCE_TAG
+                            && matches!(
+                                pred.nucleus,
+                                HeteroNucleus::F19 | HeteroNucleus::P31 | HeteroNucleus::Si29
+                            )
+                        {
+                            ui.label(
+                                egui::RichText::new("Check unavailable")
+                                    .size(TYPE_CAPTION_PX)
+                                    .color(egui::Color32::from_rgb(180, 83, 9)),
+                            );
+                        } else {
+                            ui.label(egui::RichText::new("-").size(TYPE_CAPTION_PX));
+                        }
                     }
                 }
                 ui.label(egui::RichText::new(&pred.reference).size(TYPE_CAPTION_PX));
@@ -1652,6 +1665,55 @@ mod tests {
         assert!(
             !texts.contains("Student-t5 calibrated") && texts.contains("not calibrated"),
             "unfamiliar chemistry must never display calibrated label: {texts}"
+        );
+    }
+
+    #[test]
+    fn hetero_table_renders_check_unavailable_when_familiarity_missing_for_p31() {
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Heteronuclei;
+        state.set_hetero_smiles("COP(=O)(OC)OC".to_string());
+        assert!(!state.hetero_predictions.is_empty());
+        state.hetero_predictions[0].source = NMREXP_GNN_SOURCE_TAG.to_string();
+        state.hetero_predictions[0].familiarity = None;
+        let mol = AnalytMol::from_smiles("COP(=O)(OC)OC").expect("parse trimethyl phosphate");
+        let (is_cal, note) =
+            assess_hetero_calibration_with_warning(&mol, &state.hetero_predictions, true);
+        assert!(!is_cal);
+        assert!(
+            note.contains("familiarity check unavailable"),
+            "unexpected calibration note: {note}"
+        );
+        state.hetero_uncertainty_calibrated = is_cal;
+        state.hetero_calibration_note = note;
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(
+            texts.contains("Check unavailable"),
+            "missing 'Check unavailable' status badge: {texts}"
+        );
+        assert!(
+            texts.contains("familiarity check unavailable"),
+            "missing 'familiarity check unavailable' banner: {texts}"
+        );
+        assert!(
+            !texts.contains("Student-t5 calibrated"),
+            "missing familiarity table must never display calibrated label: {texts}"
         );
     }
 }

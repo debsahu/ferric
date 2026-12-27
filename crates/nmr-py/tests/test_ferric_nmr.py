@@ -69,6 +69,8 @@ def test_predict_heteronucleus_shifts():
         mol_pred = ferric_nmr.predict_small_molecule_shifts(smi, solvent="CDCl3", mode="ensemble")
         assert mol_pred["has_unfamiliar_atoms"] is False
         assert mol_pred["uncertainty_calibrated"] is False
+        assert "no familiarity check" in mol_pred["uncertainty_label"]
+        assert "unavailable" not in mol_pred["uncertainty_label"]
         assert mol_pred["h1"][0]["familiarity"] is None
         assert mol_pred["h1"][0]["is_familiar"] is None
         assert mol_pred["h1"][0]["unfamiliar"] is None
