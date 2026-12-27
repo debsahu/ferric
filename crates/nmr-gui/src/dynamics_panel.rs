@@ -72,14 +72,16 @@ pub enum DynamicsStudioTab {
     RelaxationModelFree,
     CestDest,
     CpmgDispersion,
+    ZzExchange,
     LigandCsp,
 }
 
 impl DynamicsStudioTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::RelaxationModelFree,
         Self::CestDest,
         Self::CpmgDispersion,
+        Self::ZzExchange,
         Self::LigandCsp,
     ];
 
@@ -88,6 +90,7 @@ impl DynamicsStudioTab {
             Self::RelaxationModelFree => "R1 / R2 / hetNOE / S²",
             Self::CestDest => "CEST / DEST Dips",
             Self::CpmgDispersion => "CPMG Dispersion",
+            Self::ZzExchange => "ZZ-Exchange",
             Self::LigandCsp => "Ligand CSP & Kd",
         }
     }
@@ -682,6 +685,7 @@ pub struct DynamicsStudioPanel {
     pub multi_cest: MultiCestUiState,
     pub cpmg_series: Vec<CpmgSeriesDataset>,
     pub cpmg_fit: Option<CpmgGlobalFitResult>,
+    pub zz_exchange: crate::zz_exchange_panel::ZzExchangePanelState,
     pub csp_trajectories: Vec<ResidueCspTrajectory>,
     pub csp_fit: Option<CspGlobalFitResult>,
     pub csp_threshold: Option<TrimmedCspThresholds>,
@@ -726,6 +730,7 @@ impl Default for DynamicsStudioPanel {
             multi_cest: MultiCestUiState::default(),
             cpmg_series: Vec::new(),
             cpmg_fit: None,
+            zz_exchange: crate::zz_exchange_panel::ZzExchangePanelState::new(),
             csp_trajectories: Vec::new(),
             csp_fit: None,
             csp_threshold: None,
@@ -2263,7 +2268,9 @@ impl DynamicsStudioPanel {
                         QuantitativeTrack::LipariSzaboS2
                     }
                 }
-                DynamicsStudioTab::CestDest | DynamicsStudioTab::CpmgDispersion => {
+                DynamicsStudioTab::CestDest
+                | DynamicsStudioTab::CpmgDispersion
+                | DynamicsStudioTab::ZzExchange => {
                     QuantitativeTrack::ChemicalExchangeRex
                 }
                 DynamicsStudioTab::LigandCsp => QuantitativeTrack::LigandCsp,
@@ -2364,20 +2371,26 @@ impl DynamicsStudioPanel {
         self.last_canvas_rect = Some(ui.available_rect_before_wrap().intersect(ui.clip_rect()));
         self.last_plot_rect = None;
 
-        match self.active_tab {
-            DynamicsStudioTab::RelaxationModelFree => {
-                self.render_relaxation_tab(ui, &mut output);
-            }
-            DynamicsStudioTab::CestDest => {
-                self.render_cest_tab(ui, &mut output);
-            }
-            DynamicsStudioTab::CpmgDispersion => {
-                self.render_cpmg_tab(ui, &mut output);
-            }
-            DynamicsStudioTab::LigandCsp => {
-                self.render_csp_tab(ui, &mut output);
-            }
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("dynamics_studio_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.active_tab {
+                DynamicsStudioTab::RelaxationModelFree => {
+                    self.render_relaxation_tab(ui, &mut output);
+                }
+                DynamicsStudioTab::CestDest => {
+                    self.render_cest_tab(ui, &mut output);
+                }
+                DynamicsStudioTab::CpmgDispersion => {
+                    self.render_cpmg_tab(ui, &mut output);
+                }
+                DynamicsStudioTab::ZzExchange => {
+                    crate::zz_exchange_panel::render_zz_exchange_panel(ui, &mut self.zz_exchange);
+                }
+                DynamicsStudioTab::LigandCsp => {
+                    self.render_csp_tab(ui, &mut output);
+                }
+            });
 
         output
     }

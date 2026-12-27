@@ -1,6 +1,6 @@
 # 16 · $^{15}\text{N}$ ZZ-Exchange, $z$-Exchange & EXSY Spectroscopy
 
-FERRIC provides a clean-room, pure-`f64` Rust engine (`nmr_core::zz_exchange`, `Spec 32`) for quantifying slow chemical exchange ($k_{\text{ex}} \sim 0.1\text{–}30\text{ s}^{-1}$) from two-state $^{15}\text{N}$ longitudinal exchange spectra, accessible from the CLI (`ferric zz-exchange`), Python (`ferric_nmr`), MCP (`zz_exchange_fit`, `zz_exchange_global`), and the GUI (`Dynamics → Exchange → 15N ZZ-Exchange / z-Exchange / EXSY`).
+FERRIC provides a clean-room, pure-`f64` Rust engine (`nmr_core::zz_exchange`, `Spec 32`) for quantifying slow chemical exchange ($k_{\text{ex}} \sim 0.1\text{–}30\text{ s}^{-1}$) from two-state $^{15}\text{N}$ longitudinal exchange spectra, accessible from the CLI (`ferric zz-exchange`), Python (`ferric_nmr`), MCP (`zz_exchange_fit`, `zz_exchange_global`), and the GUI (`Dynamics → ZZ-Exchange` tab or Command Palette `Analyze 15N ZZ-Exchange`).
 
 > **Validation Status:** All current verification uses an independent numerical Bloch–McConnell (RK4) pulse-sequence simulator covering `INEPT`, $t_1$, $T_{\text{mix}}$, back-transfer, and $t_2$ periods. **Real-data validation against the HoxD9 homeodomain–DNA intermolecular translocation dataset (Sahu, Clore & Iwahara, 2007, `doi:10.1021/ja074604f`) awaits provision of the dataset by the maintainer.** FERRIC makes **no real-data accuracy claims** for ZZ-exchange until that dataset is evaluated.
 
@@ -60,22 +60,23 @@ ferric zz-exchange fit --table intensities.csv --model miloushev
 # Global multi-residue homogeneity test (F-test + dAICc + dBIC side-by-side)
 ferric zz-exchange global --table multi_res.csv --eta-mode ratio
 
-# Temperature series (Arrhenius + Eyring with 2x2 covariance and corr(dH‡, dS‡))
+# Temperature series (Arrhenius + Eyring with 2x2 covariance, chi2/dof, and corr(dH‡, dS‡))
+# Accepts T_K / K / Kelvin or T_C / C / Celsius headers (auto-converts °C -> K)
 ferric zz-exchange temperature --table rates_vs_T.csv
 
 # Bimolecular k_on = k_app / [L] with uncertainty propagation
 ferric zz-exchange kon --k-app 12.0 --k-app-err 0.6 --conc 1.5e-4 --conc-err 7.5e-6
 ```
 
-Use `ferric zz-exchange fit-planes` to extract intensities directly from 2D plane series (`.ft2`, `.ucsf`, or Bruker `pdata`) with auto-suggested `AB`/`BA` links and optional `--ab` / `--ba` overrides. Coordinates outside spectrum bounds fail explicitly rather than clamping to the edge.
+Use `ferric zz-exchange fit-planes` to extract intensities directly from 2D plane series (`.ft2`, `.ucsf`, or Bruker `pdata`) with auto-suggested `AB`/`BA` links, `--model` (`two-state`, `trosy-4op`, `miloushev`), and optional `--ab` / `--ba` overrides. Coordinates outside spectrum bounds fail explicitly rather than clamping to the edge; mixing delays `> 10.0` trigger a unit warning.
 
 ---
 
 ## 16.5 Python, MCP & GUI Interfaces
 
-- **Python (`ferric_nmr`):** `parse_zz_exchange_table`, `fit_zz_exchange`, `fit_zz_exchange_global`, `fit_zz_exchange_temperature`, and `convert_zz_exchange_kon` emit Python `UserWarning`s and return `parser_warnings` plus `eta_assumption`.
-- **MCP (`ferric mcp`):** `zz_exchange_fit` and `zz_exchange_global` accept inline `table_text` or sandboxed `path`, returning `parser_warnings` and `eta_assumption` directly beside every fitted rate.
-- **GUI (`ferric-gui`):** Open `Dynamics → Exchange → 15N ZZ-Exchange / z-Exchange / EXSY` for interactive peak-link editing, parser warning banners, build-up curves with residuals, global fit homogeneity metrics, and inline `eta_assumption` labels.
+- **Python (`ferric_nmr`):** `parse_zz_exchange_table`, `fit_zz_exchange`, `fit_zz_exchange_global`, `fit_zz_exchange_temperature` (with `temp_unit="K"`/`"C"` and `chi2_red`), and `convert_zz_exchange_kon` emit Python `UserWarning`s, return per-residue `errors` for partial failures, and surface `parser_warnings` plus `eta_assumption`.
+- **MCP (`ferric mcp`):** `zz_exchange_fit` and `zz_exchange_global` accept inline `table_text` or sandboxed `path` (strictly rejecting unknown keys, wrong types, and conflicting inputs), returning per-residue `errors`, `parser_warnings`, and `eta_assumption` directly beside every fitted rate.
+- **GUI (`ferric-gui`):** Open the `Dynamics → ZZ-Exchange` tab (or run *Analyze 15N ZZ-Exchange / z-Exchange / EXSY* from the Command Palette) for file-based or pasted intensity tables, residue selection, parser warning and stale-results banners, labeled build-up curves with residuals, dedicated upper-limit readouts, global fit rates alongside homogeneity metrics, and inline `eta_assumption` labels. When viewing intensity tables without loaded 2D planes, Linked Peaks is explicitly marked unavailable rather than showing placeholder chemical shifts; use `ferric zz-exchange fit-planes` for direct 2D plane extraction with editable `AB`/`BA` overrides.
 
 ---
 

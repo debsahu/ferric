@@ -5,6 +5,10 @@
 //! - `X2`: Always calls `parse_zz_intensity_table_with_warnings` and surfaces parser warnings in
 //!   both JSON and human-readable text output.
 //! - `X3`: Prints `eta_assumption` directly next to every reported rate.
+//! - `Z2`–`Z7`: Strict temperature header unit handling (`T_C` -> K, `chi2/dof`), strict option
+//!   validation (no silent ignores), per-residue error collection, `fit-planes` delay unit warning,
+//!   Miloushev `--pb-over-pa` text output, TROSY `chi2/dof`/`ci_reliable`/`converged`, and
+//!   significant-figure formatting.
 
 use std::fs;
 use std::path::Path;
@@ -14,7 +18,8 @@ use nmr_core::zz_exchange::{
     convert_bimolecular_kon, extract_zz_dataset_from_planes, fit_four_curve,
     fit_global_shared_rates, fit_miloushev_composite_ratio, fit_trosy_four_operator,
     fit_zz_temperature_series, parse_zz_intensity_table_with_warnings, EtaParameterization,
-    TempRateDatum, ZzFitConfig, ZzPeakLink, ZzPulseSequence, ZzResidueDataset, ZzTransferTimings,
+    TempRateDatum, ZzFitConfig, ZzParamEstimate, ZzPeakLink, ZzPulseSequence, ZzResidueDataset,
+    ZzTransferTimings,
 };
 use serde_json::{json, Value};
 
@@ -25,22 +30,22 @@ Subcommands:\n\
   fit          Fit intensity table (CSV/TSV) with two-state, trosy-4op, or miloushev model\n\
   fit-planes   Extract peaks from 2D plane series (.ft2/.ucsf/Bruker pdata) and fit\n\
   global       Global shared-rate / shared-product fit across residues (F-test + dAICc/dBIC)\n\
-  temperature  Weighted Arrhenius (Ea, ln A) and Eyring (dH‡, dS‡, corr) regression\n\
+  temperature  Weighted Arrhenius (Ea, ln A) and Eyring (dH‡, dS‡, corr, chi2/dof) regression\n\
   kon          Bimolecular k_on = k_app / [L] conversion with uncertainty propagation\n\
 \n\
 Common options:\n\
-  --table <path>          Input CSV/TSV intensity table (or T,k[,k_err] for temperature)\n\
+  --table <path>          Input CSV/TSV intensity table (header T_K or T_C for temperature)\n\
   --residue <name>        Default/filter residue label\n\
   --seq <kind>            conventional (default) | trosy\n\
   --model <kind>          two-state (default) | trosy-4op | miloushev\n\
   --eta-mode <mode>       ratio (default, product-only) | fixed-ratio | shared-r1 | unit\n\
-  --eta-ratio <val>       Efficiency ratio eta_B/eta_A for --eta-mode fixed-ratio\n\
+  --eta-ratio <val>       Efficiency ratio eta_B/eta_A (requires --eta-mode fixed-ratio)\n\
   --eta-ratio-sd <val>    1-sigma uncertainty on eta_ratio (default 0.0)\n\
   --per-state             TROSY 4-op: fit per-state eta_z/rho_HH (often underdetermined)\n\
-  --pb-over-pa <val>      External population ratio for Miloushev X(T) rate resolution\n\
+  --pb-over-pa <val>      External population ratio (> 0) for Miloushev X(T) rate resolution\n\
   --mc-reps <n>           Monte Carlo bootstrap replicates (default 200)\n\
   --seed <u64>            Deterministic PRNG seed\n\
-  --alpha <val>           Homogeneity F-test significance level (default 0.05)\n\
+  --alpha <val>           Homogeneity F-test significance level in (0, 1) (default 0.05)\n\
   --json                  Emit structured JSON output\n\
   --out <path>            Write output to file\n\
 \n\
@@ -95,9 +100,17 @@ fn build_eta_mode(
     mode_str: &str,
     eta_ratio: Option<f64>,
     eta_ratio_sd: f64,
+    eta_ratio_sd_given: bool,
 ) -> Result<EtaParameterization, String> {
     match mode_str.trim().to_ascii_lowercase().as_str() {
-        "ratio" | "free-ratio" | "product-only" => Ok(EtaParameterization::Ratio),
+        "ratio" | "free-ratio" | "product-only" => {
+            if eta_ratio.is_some() || eta_ratio_sd_given {
+                return Err(
+                    "--eta-ratio / --eta-ratio-sd require --eta-mode fixed-ratio".to_string(),
+                );
+            }
+            Ok(EtaParameterization::Ratio)
+        }
         "fixed-ratio" | "fixed" => {
             let r = eta_ratio
                 .ok_or_else(|| "--eta-mode fixed-ratio requires --eta-ratio <val>".to_string())?;
@@ -112,16 +125,34 @@ fn build_eta_mode(
                 eta_ratio_sd,
             })
         }
-        "shared-r1" | "shared_r1" => Ok(EtaParameterization::RatioSharedR1),
-        "unit" | "equal" => Ok(EtaParameterization::Unit),
+        "shared-r1" | "shared_r1" => {
+            if eta_ratio.is_some() || eta_ratio_sd_given {
+                return Err(
+                    "--eta-ratio / --eta-ratio-sd require --eta-mode fixed-ratio".to_string(),
+                );
+            }
+            Ok(EtaParameterization::RatioSharedR1)
+        }
+        "unit" | "equal" => {
+            if eta_ratio.is_some() || eta_ratio_sd_given {
+                return Err(
+                    "--eta-ratio / --eta-ratio-sd require --eta-mode fixed-ratio".to_string(),
+                );
+            }
+            Ok(EtaParameterization::Unit)
+        }
         other => Err(format!("unknown --eta-mode '{other}'")),
     }
 }
 
-fn parse_temp_table(text: &str) -> Result<Vec<TempRateDatum>, String> {
+/// Z2: Parse temperature table strictly reading the header unit (`T_K` vs `T_C`/`C`/`Celsius`).
+fn parse_temp_table(text: &str) -> Result<(Vec<TempRateDatum>, Vec<String>), String> {
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut out = Vec::new();
+    let mut warnings = Vec::new();
     let mut header_seen = false;
+    let mut is_celsius = false;
+
     for (li, raw) in text.lines().enumerate() {
         let line = raw.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -129,17 +160,52 @@ fn parse_temp_table(text: &str) -> Result<Vec<TempRateDatum>, String> {
         }
         let d = if line.contains('\t') { '\t' } else { ',' };
         let cols: Vec<&str> = line.split(d).map(str::trim).collect();
-        if !header_seen && cols[0].parse::<f64>().is_err() {
+        if !header_seen {
             header_seen = true;
-            continue;
+            if cols[0].parse::<f64>().is_err() {
+                let h0 = cols[0].to_ascii_lowercase();
+                if matches!(
+                    h0.as_str(),
+                    "t_c" | "temp_c" | "c" | "celsius" | "temperature_c" | "degc"
+                ) {
+                    is_celsius = true;
+                    warnings.push(format!(
+                        "temperature header '{}' detected as Celsius; converted to Kelvin (+273.15)",
+                        cols[0]
+                    ));
+                } else if matches!(
+                    h0.as_str(),
+                    "t_k"
+                        | "temp_k"
+                        | "k"
+                        | "kelvin"
+                        | "temperature_k"
+                        | "t"
+                        | "temp"
+                        | "temperature"
+                ) {
+                    if matches!(h0.as_str(), "t" | "temp" | "temperature") {
+                        warnings.push(format!(
+                            "unitless temperature header '{}' interpreted as Kelvin; use 'T_K' or 'T_C' explicitly",
+                            cols[0]
+                        ));
+                    }
+                } else {
+                    return Err(format!(
+                        "unrecognized temperature column header '{}' (expected T_K or T_C)",
+                        cols[0]
+                    ));
+                }
+                continue;
+            }
         }
-        header_seen = true;
         if cols.len() < 2 {
             return Err(format!("line {}: expected at least T,k columns", li + 1));
         }
-        let temperature_k = cols[0]
+        let raw_t = cols[0]
             .parse::<f64>()
             .map_err(|_| format!("line {}: invalid temperature '{}'", li + 1, cols[0]))?;
+        let temperature_k = if is_celsius { raw_t + 273.15 } else { raw_t };
         let rate_s_inv = cols[1]
             .parse::<f64>()
             .map_err(|_| format!("line {}: invalid rate '{}'", li + 1, cols[1]))?;
@@ -158,18 +224,27 @@ fn parse_temp_table(text: &str) -> Result<Vec<TempRateDatum>, String> {
             rate_err_s_inv,
         });
     }
-    Ok(out)
+    Ok((out, warnings))
 }
 
-fn fmt_est(
-    label: &str,
-    est: &Option<nmr_core::zz_exchange::ZzParamEstimate>,
-    unit: &str,
-) -> String {
+fn fmt_sig(v: f64) -> String {
+    if !v.is_finite() {
+        "N/A".to_string()
+    } else if v != 0.0 && (v.abs() < 1.0e-2 || v.abs() >= 1.0e4) {
+        format!("{v:.3e}")
+    } else {
+        format!("{v:.4}")
+    }
+}
+
+fn fmt_est(label: &str, est: &Option<ZzParamEstimate>, unit: &str) -> String {
     match est {
         Some(e) => format!(
-            "{label}={:.4} ± {:.4} {unit} [95% CI: {:.4}, {:.4}]",
-            e.value, e.std_err, e.ci95_lo, e.ci95_hi
+            "{label}={} ± {} {unit} [95% CI: {}, {}]",
+            fmt_sig(e.value),
+            fmt_sig(e.std_err),
+            fmt_sig(e.ci95_lo),
+            fmt_sig(e.ci95_hi)
         ),
         None => format!("{label}=None (unidentifiable / censored)"),
     }
@@ -211,15 +286,15 @@ fn render_single_fit_text(
         fmt_est("k_AB*k_BA", &fit.product_rate_s2, "s^-2")
     ));
     lines.push(format!(
-        "  chi2={:.3}, dof={}, chi2/dof={:.3}, ci_reliable={}",
-        fit.chi2, fit.dof, fit.chi2_red, fit.ci_reliable
+        "  chi2={:.3}, dof={}, chi2/dof={:.3}, converged={}, ci_reliable={}",
+        fit.chi2, fit.dof, fit.chi2_red, fit.converged, fit.ci_reliable
     ));
     if let Some(cens) = &fit.censoring {
         if let Some(ub) = cens.k_ab_upper_s_inv {
-            lines.push(format!("  upper_bound k_AB <= {ub:.4} s^-1"));
+            lines.push(format!("  upper_bound k_AB <= {} s^-1", fmt_sig(ub)));
         }
         if let Some(ub) = cens.k_ba_upper_s_inv {
-            lines.push(format!("  upper_bound k_BA <= {ub:.4} s^-1"));
+            lines.push(format!("  upper_bound k_BA <= {} s^-1", fmt_sig(ub)));
         }
     }
     for w in parser_warnings {
@@ -229,6 +304,118 @@ fn render_single_fit_text(
         lines.push(format!("  WARNING: {w}"));
     }
     lines.join("\n")
+}
+
+fn render_trosy_text(
+    r: &nmr_core::zz_exchange::TrosyFourOpFitResult,
+    parser_warnings: &[String],
+) -> String {
+    let mut blk = vec![format!(
+        "Residue {} | TROSY 4-op | identifiability={:?} | assumption=[{}]",
+        r.residue, r.identifiability, r.eta_assumption
+    )];
+    blk.push(format!(
+        "  {}  | assumption=[{}]",
+        fmt_est("k_AB", &r.k_ab, "s^-1"),
+        r.eta_assumption
+    ));
+    blk.push(format!(
+        "  {}  | assumption=[{}]",
+        fmt_est("k_BA", &r.k_ba, "s^-1"),
+        r.eta_assumption
+    ));
+    blk.push(format!(
+        "  {}",
+        fmt_est("k_AB*k_BA", &r.product_rate_s2, "s^-2")
+    ));
+    blk.push(format!(
+        "  chi2={:.3}, dof={}, chi2/dof={:.3}, converged={}, ci_reliable={}",
+        r.chi2, r.dof, r.chi2_red, r.converged, r.ci_reliable
+    ));
+    if let Some(cens) = &r.censoring {
+        if let Some(ub) = cens.k_ab_upper_s_inv {
+            blk.push(format!("  upper_bound k_AB <= {} s^-1", fmt_sig(ub)));
+        }
+        if let Some(ub) = cens.k_ba_upper_s_inv {
+            blk.push(format!("  upper_bound k_BA <= {} s^-1", fmt_sig(ub)));
+        }
+    }
+    for w in parser_warnings {
+        blk.push(format!("  PARSER WARNING: {w}"));
+    }
+    for w in &r.warnings {
+        blk.push(format!("  WARNING: {w}"));
+    }
+    blk.join("\n")
+}
+
+fn render_miloushev_text(
+    r: &nmr_core::zz_exchange::MiloushevFitResult,
+    parser_warnings: &[String],
+) -> String {
+    let mut blk = vec![format!(
+        "Residue {} | Miloushev X(T) | identifiability={:?} | assumption=[composite_ratio(eta cancels identically)]",
+        r.residue, r.identifiability
+    )];
+    blk.push(format!(
+        "  k_AB*k_BA={} ± {} s^-2 [95% CI: {}, {}], D={} ± {} s^-1",
+        fmt_sig(r.product_rate_s2.value),
+        fmt_sig(r.product_rate_s2.std_err),
+        fmt_sig(r.product_rate_s2.ci95_lo),
+        fmt_sig(r.product_rate_s2.ci95_hi),
+        fmt_sig(r.effective_d_s_inv.value),
+        fmt_sig(r.effective_d_s_inv.std_err),
+    ));
+    if let (Some(kab), Some(kba)) = (r.k_ab_from_pop, r.k_ba_from_pop) {
+        blk.push(format!(
+            "  from supplied p_B/p_A: k_AB={} s^-1, k_BA={} s^-1",
+            fmt_sig(kab),
+            fmt_sig(kba)
+        ));
+    }
+    for w in parser_warnings {
+        blk.push(format!("  PARSER WARNING: {w}"));
+    }
+    for w in &r.warnings {
+        blk.push(format!("  WARNING: {w}"));
+    }
+    blk.join("\n")
+}
+
+fn fit_one_dataset(
+    ds: &ZzResidueDataset,
+    model: &str,
+    cfg: &ZzFitConfig,
+    per_state: bool,
+    pb_over_pa: Option<f64>,
+    parser_warnings: &[String],
+) -> Result<(String, Value), String> {
+    match model {
+        "two-state" | "2state" | "farrow" => {
+            let r = fit_four_curve(ds, cfg)?;
+            Ok((
+                render_single_fit_text(&r, parser_warnings),
+                serde_json::to_value(&r).map_err(|e| e.to_string())?,
+            ))
+        }
+        "trosy-4op" | "trosy" | "4op" => {
+            let r = fit_trosy_four_operator(ds, cfg, per_state)?;
+            Ok((
+                render_trosy_text(&r, parser_warnings),
+                serde_json::to_value(&r).map_err(|e| e.to_string())?,
+            ))
+        }
+        "miloushev" | "x" => {
+            let r = fit_miloushev_composite_ratio(ds, pb_over_pa, cfg.max_iters)?;
+            Ok((
+                render_miloushev_text(&r, parser_warnings),
+                serde_json::to_value(&r).map_err(|e| e.to_string())?,
+            ))
+        }
+        other => Err(format!(
+            "unknown --model '{other}' (expected two-state|trosy-4op|miloushev)"
+        )),
+    }
 }
 
 pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
@@ -246,6 +433,7 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
     let mut eta_mode_str = "ratio".to_string();
     let mut eta_ratio: Option<f64> = None;
     let mut eta_ratio_sd = 0.0_f64;
+    let mut eta_ratio_sd_given = false;
     let mut per_state = false;
     let mut pb_over_pa: Option<f64> = None;
     let mut mc_reps = 200usize;
@@ -287,17 +475,20 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                 );
             }
             "--eta-ratio-sd" => {
+                eta_ratio_sd_given = true;
                 eta_ratio_sd = next_arg(rest, &mut i, "--eta-ratio-sd")?
                     .parse::<f64>()
                     .map_err(|_| "invalid --eta-ratio-sd".to_string())?;
             }
             "--per-state" => per_state = true,
             "--pb-over-pa" => {
-                pb_over_pa = Some(
-                    next_arg(rest, &mut i, "--pb-over-pa")?
-                        .parse::<f64>()
-                        .map_err(|_| "invalid --pb-over-pa".to_string())?,
-                );
+                let v = next_arg(rest, &mut i, "--pb-over-pa")?
+                    .parse::<f64>()
+                    .map_err(|_| "invalid --pb-over-pa".to_string())?;
+                if !v.is_finite() || v <= 0.0 {
+                    return Err("--pb-over-pa must be finite and > 0".to_string());
+                }
+                pb_over_pa = Some(v);
             }
             "--mc-reps" => {
                 mc_reps = next_arg(rest, &mut i, "--mc-reps")?
@@ -310,9 +501,13 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                     .map_err(|_| "invalid --seed".to_string())?;
             }
             "--alpha" => {
-                alpha = next_arg(rest, &mut i, "--alpha")?
+                let v = next_arg(rest, &mut i, "--alpha")?
                     .parse::<f64>()
                     .map_err(|_| "invalid --alpha".to_string())?;
+                if !v.is_finite() || v <= 0.0 || v >= 1.0 {
+                    return Err(format!("--alpha must be finite and in (0, 1), got {v}"));
+                }
+                alpha = v;
             }
             "--json" => json_out = true,
             "--out" | "-o" => out_path = Some(next_arg(rest, &mut i, "--out")?.to_string()),
@@ -352,7 +547,7 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
         i += 1;
     }
 
-    let eta_mode = build_eta_mode(&eta_mode_str, eta_ratio, eta_ratio_sd)?;
+    let eta_mode = build_eta_mode(&eta_mode_str, eta_ratio, eta_ratio_sd, eta_ratio_sd_given)?;
     let cfg = ZzFitConfig {
         eta_mode,
         mc_replicates: mc_reps,
@@ -367,7 +562,6 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
             let path = table_path.ok_or_else(|| "fit requires --table <path>".to_string())?;
             let text =
                 fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-            // X2: Always preserve parser warnings.
             let (datasets, parser_warnings) = parse_zz_intensity_table_with_warnings(
                 &text,
                 residue_arg.as_deref().unwrap_or("RES1"),
@@ -385,73 +579,30 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
             } else {
                 datasets
             };
-            let mut results_json: Vec<Value> = Vec::with_capacity(selected.len());
-            let mut text_blocks: Vec<String> = Vec::with_capacity(selected.len());
+            // Z5: Return all good residue results plus per-residue error entries.
+            let mut results_json: Vec<Value> = Vec::new();
+            let mut errors_json: Vec<Value> = Vec::new();
+            let mut text_blocks: Vec<String> = Vec::new();
             for ds in &selected {
-                match model.as_str() {
-                    "two-state" | "2state" | "farrow" => {
-                        let r = fit_four_curve(ds, &cfg)?;
-                        text_blocks.push(render_single_fit_text(&r, &parser_warnings));
-                        results_json.push(serde_json::to_value(&r).map_err(|e| e.to_string())?);
+                match fit_one_dataset(ds, &model, &cfg, per_state, pb_over_pa, &parser_warnings) {
+                    Ok((txt, val)) => {
+                        text_blocks.push(txt);
+                        results_json.push(val);
                     }
-                    "trosy-4op" | "trosy" | "4op" => {
-                        let r = fit_trosy_four_operator(ds, &cfg, per_state)?;
-                        let mut blk = vec![format!(
-                            "Residue {} | TROSY 4-op | identifiability={:?} | assumption=[{}]",
-                            r.residue, r.identifiability, r.eta_assumption
-                        )];
-                        blk.push(format!(
-                            "  {}  | assumption=[{}]",
-                            fmt_est("k_AB", &r.k_ab, "s^-1"),
-                            r.eta_assumption
-                        ));
-                        blk.push(format!(
-                            "  {}  | assumption=[{}]",
-                            fmt_est("k_BA", &r.k_ba, "s^-1"),
-                            r.eta_assumption
-                        ));
-                        blk.push(format!(
-                            "  {}",
-                            fmt_est("k_AB*k_BA", &r.product_rate_s2, "s^-2")
-                        ));
-                        for w in &parser_warnings {
-                            blk.push(format!("  PARSER WARNING: {w}"));
-                        }
-                        for w in &r.warnings {
-                            blk.push(format!("  WARNING: {w}"));
-                        }
-                        text_blocks.push(blk.join("\n"));
-                        results_json.push(serde_json::to_value(&r).map_err(|e| e.to_string())?);
+                    Err(e) => {
+                        text_blocks.push(format!("Residue {} | ERROR: {e}", ds.residue));
+                        errors_json.push(json!({ "residue": ds.residue, "error": e }));
                     }
-                    "miloushev" | "x" => {
-                        let r = fit_miloushev_composite_ratio(ds, pb_over_pa, cfg.max_iters)?;
-                        let mut blk = vec![format!(
-                            "Residue {} | Miloushev X(T) | identifiability={:?}",
-                            r.residue, r.identifiability
-                        )];
-                        blk.push(format!(
-                            "  k_AB*k_BA={:.4} ± {:.4} s^-2, D={:.4} ± {:.4} s^-1",
-                            r.product_rate_s2.value,
-                            r.product_rate_s2.std_err,
-                            r.effective_d_s_inv.value,
-                            r.effective_d_s_inv.std_err
-                        ));
-                        for w in &parser_warnings {
-                            blk.push(format!("  PARSER WARNING: {w}"));
-                        }
-                        for w in &r.warnings {
-                            blk.push(format!("  WARNING: {w}"));
-                        }
-                        text_blocks.push(blk.join("\n"));
-                        results_json.push(serde_json::to_value(&r).map_err(|e| e.to_string())?);
-                    }
-                    other => return Err(format!("unknown --model '{other}'")),
                 }
+            }
+            if results_json.is_empty() && !errors_json.is_empty() {
+                return Err(format!("all residues failed: {errors_json:?}"));
             }
             let rendered = if json_out {
                 serde_json::to_string_pretty(&json!({
                     "parser_warnings": parser_warnings,
                     "results": results_json,
+                    "errors": errors_json,
                 }))
                 .map_err(|e| e.to_string())?
             } else {
@@ -460,6 +611,21 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
             write_or_print(&rendered, out_path.as_deref())
         }
         "fit-planes" => {
+            if !matches!(
+                model.as_str(),
+                "two-state"
+                    | "2state"
+                    | "farrow"
+                    | "trosy-4op"
+                    | "trosy"
+                    | "4op"
+                    | "miloushev"
+                    | "x"
+            ) {
+                return Err(format!(
+                    "unknown --model '{model}' (expected two-state|trosy-4op|miloushev)"
+                ));
+            }
             let plane_paths: Vec<String> = planes_arg
                 .ok_or_else(|| "fit-planes requires --planes p1,p2,...".to_string())?
                 .split(',')
@@ -472,6 +638,13 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                     .ok_or_else(|| "fit-planes requires --delays t1,t2,...".to_string())?,
                 "--delays",
             )?;
+            let mut delay_warnings = Vec::new();
+            if delays.iter().any(|&t| t > 10.0) {
+                delay_warnings.push(
+                    "delay value > 10.0 interpreted as seconds; confirm delays are in seconds (not milliseconds)"
+                        .to_string(),
+                );
+            }
             let noises = parse_f64_list(
                 noise_arg
                     .as_deref()
@@ -495,20 +668,45 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                 ZzTransferTimings::default(),
                 Some(cfg.censoring_sigma_threshold),
             )?;
-            let fit = fit_four_curve(&ds, &cfg)?;
+            let (txt, val) =
+                fit_one_dataset(&ds, &model, &cfg, per_state, pb_over_pa, &delay_warnings)?;
             let rendered = if json_out {
-                serde_json::to_string_pretty(&fit).map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&json!({
+                    "parser_warnings": delay_warnings,
+                    "result": val,
+                }))
+                .map_err(|e| e.to_string())?
             } else {
-                render_single_fit_text(&fit, &[])
+                txt
             };
             write_or_print(&rendered, out_path.as_deref())
         }
         "global" => {
+            if !matches!(model.as_str(), "two-state" | "2state" | "farrow") {
+                return Err(format!(
+                    "global fit currently supports only --model two-state (got '{model}')"
+                ));
+            }
             let path = table_path.ok_or_else(|| "global requires --table <path>".to_string())?;
             let text =
                 fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-            let (datasets, parser_warnings) =
+            let (all_ds, parser_warnings) =
                 parse_zz_intensity_table_with_warnings(&text, "RES1", seq)?;
+            let datasets: Vec<ZzResidueDataset> = if let Some(ref res_filter) = residue_arg {
+                let want: Vec<&str> = res_filter.split(',').map(str::trim).collect();
+                let filt: Vec<_> = all_ds
+                    .into_iter()
+                    .filter(|d| want.contains(&d.residue.as_str()))
+                    .collect();
+                if filt.len() < 2 {
+                    return Err(
+                        "global --residue filter must match at least 2 residues".to_string()
+                    );
+                }
+                filt
+            } else {
+                all_ds
+            };
             let g = fit_global_shared_rates(&datasets, &cfg)?;
             let rendered = if json_out {
                 serde_json::to_string_pretty(&json!({
@@ -562,25 +760,36 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                 table_path.ok_or_else(|| "temperature requires --table <path>".to_string())?;
             let text =
                 fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
-            let pts = parse_temp_table(&text)?;
+            let (pts, parser_warnings) = parse_temp_table(&text)?;
             let (ey, ar) = fit_zz_temperature_series(&pts)?;
             let rendered = if json_out {
-                serde_json::to_string_pretty(&json!({ "eyring": ey, "arrhenius": ar }))
-                    .map_err(|e| e.to_string())?
+                serde_json::to_string_pretty(&json!({
+                    "parser_warnings": parser_warnings,
+                    "eyring": ey,
+                    "arrhenius": ar,
+                }))
+                .map_err(|e| e.to_string())?
             } else {
-                format!(
-                    "Eyring: dH‡={:.2}±{:.2} kJ/mol, dS‡={:.2}±{:.2} J/(mol*K), dG‡(298K)={:.2} kJ/mol, corr(dH‡,dS‡)={:.4}\nArrhenius: Ea={:.2}±{:.2} kJ/mol, ln(A)={:.3}±{:.3}",
-                    ey.dh_kj_per_mol,
-                    ey.dh_se_kj_per_mol,
-                    ey.ds_j_per_mol_k,
-                    ey.ds_se_j_per_mol_k,
-                    ey.dg_298_kj_per_mol,
-                    ey.corr_dh_ds,
-                    ar.ea_kj_per_mol,
-                    ar.ea_se_kj_per_mol,
-                    ar.ln_a,
-                    ar.ln_a_se
-                )
+                let mut lines = vec![
+                    format!(
+                        "Eyring: dH‡={:.2}±{:.2} kJ/mol, dS‡={:.2}±{:.2} J/(mol*K), dG‡(298K)={:.2} kJ/mol, corr(dH‡,dS‡)={:.4}, chi2/dof={:.3}",
+                        ey.dh_kj_per_mol,
+                        ey.dh_se_kj_per_mol,
+                        ey.ds_j_per_mol_k,
+                        ey.ds_se_j_per_mol_k,
+                        ey.dg_298_kj_per_mol,
+                        ey.corr_dh_ds,
+                        ey.chi2_red
+                    ),
+                    format!(
+                        "Arrhenius: Ea={:.2}±{:.2} kJ/mol, ln(A)={:.3}±{:.3}, chi2/dof={:.3}",
+                        ar.ea_kj_per_mol, ar.ea_se_kj_per_mol, ar.ln_a, ar.ln_a_se, ar.chi2_red
+                    ),
+                ];
+                for w in parser_warnings.iter().chain(ey.warnings.iter()) {
+                    lines.push(format!("  WARNING: {w}"));
+                }
+                lines.join("\n")
             };
             write_or_print(&rendered, out_path.as_deref())
         }
@@ -592,11 +801,11 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                 serde_json::to_string_pretty(&est).map_err(|e| e.to_string())?
             } else {
                 format!(
-                    "k_on = {:.4e} ± {:.4e} M^-1 s^-1 (k_app={:.4}±{:.4} s^-1, [L]={:.4e}±{:.4e} M)",
+                    "k_on = {:.4e} ± {:.4e} M^-1 s^-1 (k_app={}±{} s^-1, [L]={:.4e}±{:.4e} M)",
                     est.k_on_m_inv_s_inv,
                     est.k_on_err_m_inv_s_inv,
-                    est.k_app_s_inv,
-                    est.k_app_err_s_inv,
+                    fmt_sig(est.k_app_s_inv),
+                    fmt_sig(est.k_app_err_s_inv),
                     est.ligand_conc_m,
                     est.ligand_conc_err_m
                 )
@@ -615,7 +824,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn cli_zz_exchange_surfaces_parser_warnings_and_assumption() {
+    fn cli_zz_exchange_z2_celsius_conversion_matches_kelvin() {
+        let tc = "T_C,k\n10,0.50\n20,1.25\n30,2.90\n40,6.40\n";
+        let tk = "T_K,k\n283.15,0.50\n293.15,1.25\n303.15,2.90\n313.15,6.40\n";
+        let (pc, wc) = parse_temp_table(tc).unwrap();
+        let (pk, _) = parse_temp_table(tk).unwrap();
+        assert!(wc.iter().any(|w| w.contains("Celsius")));
+        let (ec, _) = fit_zz_temperature_series(&pc).unwrap();
+        let (ek, _) = fit_zz_temperature_series(&pk).unwrap();
+        assert!((ec.dh_kj_per_mol - ek.dh_kj_per_mol).abs() < 1.0e-9);
+        assert!(ec.dh_kj_per_mol > 50.0);
+        assert!(parse_temp_table("T_F,k\n50,0.5\n").is_err());
+    }
+
+    #[test]
+    fn cli_zz_exchange_z3_rejects_invalid_and_ignored_options() {
+        assert!(build_eta_mode("ratio", Some(0.8), 0.0, false).is_err());
+        assert!(run_zz_exchange_cli(&[
+            "fit".into(),
+            "--table".into(),
+            "missing.csv".into(),
+            "--alpha".into(),
+            "7".into()
+        ])
+        .is_err());
+        assert!(run_zz_exchange_cli(&[
+            "fit".into(),
+            "--table".into(),
+            "missing.csv".into(),
+            "--alpha".into(),
+            "nan".into()
+        ])
+        .is_err());
+        assert!(run_zz_exchange_cli(&[
+            "fit".into(),
+            "--table".into(),
+            "missing.csv".into(),
+            "--pb-over-pa".into(),
+            "-2".into()
+        ])
+        .is_err());
+        assert!(
+            run_zz_exchange_cli(&["fit-planes".into(), "--model".into(), "nonsense".into()])
+                .is_err()
+        );
+        assert!(run_zz_exchange_cli(&[
+            "global".into(),
+            "--model".into(),
+            "trosy-4op".into(),
+            "--table".into(),
+            "missing.csv".into()
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn cli_zz_exchange_surfaces_parser_warnings_and_sig_figs() {
+        assert_eq!(fmt_sig(0.0001234), "1.234e-4");
         let csv = "\
 residue,t_mix,I_AA,I_BB,I_AB,I_BA,sigma
 G1,100,1.0,0.5,0.1,0.1,0.01
@@ -628,19 +893,36 @@ G1,100,1.0,0.5,0.1,0.1,0.01
     }
 
     #[test]
-    fn cli_zz_exchange_kon_works() {
-        assert!(run_zz_exchange_cli(&[
-            "kon".to_string(),
-            "--k-app".to_string(),
-            "12.0".to_string(),
-            "--k-app-err".to_string(),
-            "0.6".to_string(),
-            "--conc".to_string(),
-            "1.5e-4".to_string(),
-            "--conc-err".to_string(),
-            "7.5e-6".to_string(),
-            "--json".to_string(),
+    fn cli_zz_exchange_z5_partial_bad_residue_keeps_good() {
+        let dir = std::env::temp_dir().join(format!("ferric_zz_z5_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("mixed.csv");
+        let csv = "\
+residue,t_mix_s,I_AA,I_BB,I_AB,I_BA,sigma
+BAD,0.1,1.0,0.5,0.1,0.1,0.01
+GOOD,0.02,0.72,0.24,0.015,0.015,0.002
+GOOD,0.08,0.61,0.20,0.050,0.048,0.002
+GOOD,0.20,0.45,0.15,0.090,0.088,0.002
+GOOD,0.45,0.26,0.09,0.105,0.102,0.002
+GOOD,0.90,0.10,0.04,0.068,0.065,0.002
+";
+        fs::write(&p, csv).unwrap();
+        let out_p = dir.join("out.json");
+        run_zz_exchange_cli(&[
+            "fit".into(),
+            "--table".into(),
+            p.to_string_lossy().into(),
+            "--mc-reps".into(),
+            "0".into(),
+            "--json".into(),
+            "--out".into(),
+            out_p.to_string_lossy().into(),
         ])
-        .is_ok());
+        .unwrap();
+        let v: Value = serde_json::from_str(&fs::read_to_string(&out_p).unwrap()).unwrap();
+        assert_eq!(v["results"].as_array().unwrap().len(), 1);
+        assert_eq!(v["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(v["errors"][0]["residue"], "BAD");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

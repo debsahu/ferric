@@ -1176,3 +1176,244 @@ fn test_x1_trosy_product_only_ci_invariant_and_60_run_coverage() {
         "expected >= 50/60 coverage in Ratio mode, got {cov_ratio}/{n_runs}"
     );
 }
+
+#[test]
+fn z2_temperature_chi2_red_and_implausible_kelvin_warning() {
+    let temps_k = [283.15_f64, 293.15, 303.15, 313.15];
+    let ea_true = 55_000.0_f64;
+    let ln_a_true = 24.0_f64;
+    let r = GAS_CONST_J_PER_MOL_K;
+    let pts: Vec<TempRateDatum> = temps_k
+        .iter()
+        .map(|&tk| {
+            let k = (ln_a_true - ea_true / (r * tk)).exp();
+            TempRateDatum {
+                temperature_k: tk,
+                rate_s_inv: k,
+                rate_err_s_inv: Some(k * 0.05),
+            }
+        })
+        .collect();
+    let (ey, arr) = fit_zz_temperature_series(&pts).expect("temp series fit");
+    assert!(arr.chi2_red.is_finite() && arr.chi2_red < 1e-6);
+    assert!(arr.warnings.is_empty());
+    // Exact Arrhenius data differs slightly from Eyring by the ln(T) prefactor, so chi2_red > 0.
+    assert!(ey.chi2_red.is_finite() && ey.chi2_red >= 0.0 && ey.chi2_red < 0.05);
+    assert!(ey.warnings.is_empty());
+
+    // Exact Eyring data gives chi2_red ~ 0 under Eyring.
+    let dh = 55_000.0_f64;
+    let ds = -20.0_f64;
+    let ey_pts: Vec<TempRateDatum> = temps_k
+        .iter()
+        .map(|&tk| {
+            let k = (BOLTZMANN_J_PER_K * tk / PLANCK_J_S) * ((ds / r) - (dh / (r * tk))).exp();
+            TempRateDatum {
+                temperature_k: tk,
+                rate_s_inv: k,
+                rate_err_s_inv: Some(k * 0.05),
+            }
+        })
+        .collect();
+    let (ey_exact, _) = fit_zz_temperature_series(&ey_pts).expect("exact eyring fit");
+    assert!(ey_exact.chi2_red.is_finite() && ey_exact.chi2_red < 1e-6);
+
+    // Celsius values mistakenly passed as Kelvin (< 200 K) trigger a warning.
+    let bad_pts: Vec<TempRateDatum> = [10.0, 20.0, 30.0, 40.0]
+        .iter()
+        .zip(pts.iter())
+        .map(|(&tc, p)| TempRateDatum {
+            temperature_k: tc,
+            rate_s_inv: p.rate_s_inv,
+            rate_err_s_inv: p.rate_err_s_inv,
+        })
+        .collect();
+    let (ey_bad, arr_bad) = fit_zz_temperature_series(&bad_pts).expect("runs with warning");
+    assert!(arr_bad
+        .warnings
+        .iter()
+        .any(|w| w.contains("outside typical protein NMR range")));
+    assert!(ey_bad
+        .warnings
+        .iter()
+        .any(|w| w.contains("outside typical protein NMR range")));
+}
+
+#[test]
+fn z3_global_alpha_and_trosy_warning_and_miloushev_pop_validation() {
+    use nmr_core::zz_exchange::{predict_four_curve, TwoStateZzParams};
+    let p = TwoStateZzParams {
+        k_ab: 0.8,
+        k_ba: 2.0,
+        r1_a: 1.2,
+        r1_b: 1.8,
+        m_a0: 0.72,
+        m_b0: 0.28,
+        eta_a: 1.0,
+        eta_b: 0.9,
+    };
+    let delays = [0.02, 0.06, 0.12, 0.22, 0.35, 0.55, 0.85, 1.25];
+    let make_ds = |name: &str, seq: ZzPulseSequence| -> ZzResidueDataset {
+        let mut obs = Vec::new();
+        for &t in &delays {
+            let v = predict_four_curve(&p, t);
+            for (ki, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+                obs.push(ZzObservation {
+                    t_mix_s: t,
+                    kind,
+                    intensity: v[ki],
+                    sigma: 0.002,
+                    status: PeakObservationStatus::Observed,
+                });
+            }
+        }
+        ZzResidueDataset {
+            residue: name.to_string(),
+            pulse_sequence: seq,
+            timings: ZzTransferTimings::default(),
+            observations: obs,
+        }
+    };
+    let ds_pair = [
+        make_ds("G1", ZzPulseSequence::Trosy15N),
+        make_ds("G2", ZzPulseSequence::Trosy15N),
+    ];
+    let mut cfg = ZzFitConfig {
+        homogeneity_alpha: 1.5,
+        mc_replicates: 0,
+        ..Default::default()
+    };
+    assert!(fit_global_shared_rates(&ds_pair, &cfg).is_err());
+    cfg.homogeneity_alpha = f64::NAN;
+    assert!(fit_global_shared_rates(&ds_pair, &cfg).is_err());
+    cfg.homogeneity_alpha = 0.05;
+    let g = fit_global_shared_rates(&ds_pair, &cfg).expect("global trosy warning");
+    assert!(g
+        .warnings
+        .iter()
+        .any(|w| w.to_ascii_lowercase().contains("trosy")));
+
+    // Miloushev rejects non-positive known_pb_over_pa.
+    assert!(fit_miloushev_composite_ratio(&ds_pair[0], Some(-0.5), 200).is_err());
+    assert!(fit_miloushev_composite_ratio(&ds_pair[0], Some(0.0), 200).is_err());
+}
+
+#[test]
+fn z7_miloushev_boundary_d_has_finite_se_and_warning() {
+    use nmr_core::zz_exchange::{predict_four_curve, TwoStateZzParams};
+    // Symmetric R1_A = R1_B, k_AB = k_BA => D = 2*sqrt(k_AB*k_BA) sits right on the lower bound.
+    let p = TwoStateZzParams {
+        k_ab: 1.0,
+        k_ba: 1.0,
+        r1_a: 1.4,
+        r1_b: 1.4,
+        m_a0: 0.5,
+        m_b0: 0.5,
+        eta_a: 1.0,
+        eta_b: 1.0,
+    };
+    let delays = [0.04, 0.08, 0.14, 0.22, 0.34, 0.50, 0.72, 1.0];
+    let mut obs = Vec::new();
+    for &t in &delays {
+        let v = predict_four_curve(&p, t);
+        for (ki, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+            obs.push(ZzObservation {
+                t_mix_s: t,
+                kind,
+                intensity: v[ki],
+                sigma: 0.002,
+                status: PeakObservationStatus::Observed,
+            });
+        }
+    }
+    let ds = ZzResidueDataset {
+        residue: "SYM1".to_string(),
+        pulse_sequence: ZzPulseSequence::Conventional15N,
+        timings: ZzTransferTimings::default(),
+        observations: obs,
+    };
+    let m = fit_miloushev_composite_ratio(&ds, Some(1.0), 200).expect("miloushev boundary fit");
+    assert!(
+        m.product_rate_s2.std_err.is_finite() && m.product_rate_s2.std_err > 0.0,
+        "Z7: expected finite positive SE on boundary, got {:?}",
+        m.product_rate_s2
+    );
+    assert!(
+        m.effective_d_s_inv.std_err.is_finite() && m.effective_d_s_inv.std_err >= 0.0,
+        "Z7: D SE must never be NaN, got {:?}",
+        m.effective_d_s_inv
+    );
+    assert!(m.warnings.iter().any(|w| w.contains("lower bound")));
+}
+
+#[test]
+fn z8_trosy_small_rho_hh_boundary_se_scaling_1e9_and_per_state_warning() {
+    use nmr_core::zz_exchange::{predict_trosy_four_op, TrosyFourOpParams};
+    let p_true = TrosyFourOpParams::trosy_defaults(
+        0.9, 1.8, 1.2, 1.6, -0.25, -0.25, 0.0, 0.0, 0.67, 0.33, 0.9,
+    );
+    let timings = ZzTransferTimings::default();
+    let delays = [0.02, 0.05, 0.10, 0.18, 0.30, 0.45, 0.70, 1.0];
+    let make_ds = |scale: f64| -> ZzResidueDataset {
+        let mut obs = Vec::new();
+        for &t in &delays {
+            let v = predict_trosy_four_op(&p_true, t, &timings).expect("predict");
+            for (ki, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+                obs.push(ZzObservation {
+                    t_mix_s: t,
+                    kind,
+                    intensity: v[ki] * scale,
+                    sigma: 0.002 * scale,
+                    status: PeakObservationStatus::Observed,
+                });
+            }
+        }
+        ZzResidueDataset {
+            residue: "TR1".to_string(),
+            pulse_sequence: ZzPulseSequence::Trosy15N,
+            timings,
+            observations: obs,
+        }
+    };
+
+    // Z8: rho_HH = 0.0 hits lower bound -> must still return finite product SE + boundary warning.
+    let cfg_ratio = ZzFitConfig {
+        eta_mode: EtaParameterization::Ratio,
+        mc_replicates: 0,
+        ..Default::default()
+    };
+    let ds1 = make_ds(1.0);
+    let f_z8 = fit_trosy_four_operator(&ds1, &cfg_ratio, false).expect("trosy rho_hh=0 fit");
+    let prod = f_z8
+        .product_rate_s2
+        .expect("Z8: product_rate_s2 should carry finite conditional SE at rho_HH=0");
+    assert!(prod.std_err.is_finite() && prod.std_err > 0.0);
+    assert!((prod.value - 0.9 * 1.8).abs() < 0.05, "got {prod:?}");
+
+    // Smaller #4: 1e9-scaled FixedRatio recovers k_AB identically to 1.0-scaled.
+    let cfg_fixed = ZzFitConfig {
+        eta_mode: EtaParameterization::FixedRatio {
+            eta_ratio: 0.9,
+            eta_ratio_sd: 0.0,
+        },
+        mc_replicates: 0,
+        ..Default::default()
+    };
+    let ds_1e9 = make_ds(1.0e9);
+    let f1 = fit_trosy_four_operator(&ds1, &cfg_fixed, false).expect("trosy 1x");
+    let f9 = fit_trosy_four_operator(&ds_1e9, &cfg_fixed, false).expect("trosy 1e9x");
+    let kab1 = f1.k_ab.expect("k_ab 1x").value;
+    let kab9 = f9.k_ab.expect("k_ab 1e9x").value;
+    assert!(
+        (kab1 - 0.9).abs() < 0.05 && (kab9 - kab1).abs() < 1.0e-3,
+        "Smaller #4: expected 1e9-scaled k_AB ({kab9:.5}) == 1x ({kab1:.5}) ~ 0.9"
+    );
+
+    // Smaller #5: per_state_cross_relax = true emits underdetermination warning.
+    let fps = fit_trosy_four_operator(&ds1, &cfg_fixed, true).expect("trosy per_state");
+    assert!(
+        fps.warnings.iter().any(|w| w.contains("underdetermined")),
+        "Smaller #5: expected underdetermination warning, got {:?}",
+        fps.warnings
+    );
+}

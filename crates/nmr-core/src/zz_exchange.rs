@@ -1441,11 +1441,41 @@ pub fn fit_trosy_four_operator(
         });
     }
 
-    let init = fit_four_curve(dataset, cfg)?;
+    // Smaller #4: Normalize intensities & sigmas by max(|intensity|) before fitting so 1e9-scaled
+    // data converges identically to 1.0-scaled data.
+    let i_scale = dataset
+        .observations
+        .iter()
+        .filter(|o| o.status != PeakObservationStatus::Overlapped)
+        .map(|o| o.intensity.abs())
+        .fold(0.0_f64, f64::max);
+    let i_scale = if i_scale.is_finite() && i_scale > 0.0 {
+        i_scale
+    } else {
+        1.0
+    };
+    let scaled_obs: Vec<ZzObservation> = dataset
+        .observations
+        .iter()
+        .copied()
+        .map(|mut o| {
+            o.intensity /= i_scale;
+            o.sigma /= i_scale;
+            o
+        })
+        .collect();
+    let scaled_ds = ZzResidueDataset {
+        residue: dataset.residue.clone(),
+        pulse_sequence: dataset.pulse_sequence,
+        timings: dataset.timings,
+        observations: scaled_obs,
+    };
+
+    let init = fit_four_curve(&scaled_ds, cfg)?;
     let init_params = init
         .params
         .ok_or_else(|| "two-state initializer produced no parameters".to_string())?;
-    let obs: Vec<ZzObservation> = dataset
+    let obs: Vec<ZzObservation> = scaled_ds
         .observations
         .iter()
         .copied()
@@ -1458,6 +1488,15 @@ pub fn fit_trosy_four_operator(
     let product_only = cfg.eta_mode.is_product_only();
     let timings = dataset.timings;
     let thresh = cfg.censoring_sigma_threshold;
+
+    let per_state_warning = if per_state_cross_relax {
+        Some(
+            "per_state_cross_relax=true fits separate (eta_z, rho_HH) per state; often underdetermined (10-22/60 runs may lack error bars or fail to converge); shared relaxation is recommended"
+                .to_string(),
+        )
+    } else {
+        None
+    };
 
     // X1: In product-only mode, fit in the exact full-rank gauge-invariant 4-operator basis
     // `[ln_a, ln_b, ln_prod, ln_alpha, c_aa, c_bb, eta_z_a, rho_hh_a, (eta_z_b, rho_hh_b)]`
@@ -1563,14 +1602,19 @@ pub fn fit_trosy_four_operator(
             eta_z_b,
             rho_hh_a,
             rho_hh_b,
-            rep.m_a0,
-            rep.m_b0,
+            rep.m_a0 * i_scale,
+            rep.m_b0 * i_scale,
             rep.eta_ratio(),
         );
         let dof = obs.len().saturating_sub(n_params);
         let chi2_red = if dof > 0 { chi2 / dof as f64 } else { 0.0 };
         let poor_gof = dof > 0 && chi2_red > CHI2_RED_WARN_THRESHOLD;
         let ci_inflate = if poor_gof { chi2_red.sqrt() } else { 1.0 };
+        let mut warnings = Vec::new();
+        let mut flags = Vec::new();
+        if let Some(ref pw) = per_state_warning {
+            warnings.push(pw.clone());
+        }
         let cov = invert_sym_mat(&jtj);
         let mut prod_est = cov.as_ref().and_then(|c| {
             let v = c[2][2];
@@ -1578,14 +1622,42 @@ pub fn fit_trosy_four_operator(
                 .then(|| ZzParamEstimate::from_val_se_opt(prod, prod * v.sqrt()))
                 .flatten()
         });
+        // Z8: When rho_HH hits its lower bound 0.0 and covariance collapses, fix rho_HH = 0
+        // and compute a valid finite SE for the remaining parameters (including product_rate_s2).
+        if prod_est.is_none()
+            && (rho_hh_a <= 1.0e-3 || (per_state_cross_relax && rho_hh_b <= 1.0e-3))
+        {
+            let keep_idx: Vec<usize> = (0..x_opt.len())
+                .filter(|&k| {
+                    !(k == 7 && rho_hh_a <= 1.0e-3)
+                        && !(per_state_cross_relax && k == 9 && rho_hh_b <= 1.0e-3)
+                })
+                .collect();
+            let sub_n = keep_idx.len();
+            let mut sub_jtj = vec![vec![0.0; sub_n]; sub_n];
+            for (si, &ri) in keep_idx.iter().enumerate() {
+                for (sj, &rj) in keep_idx.iter().enumerate() {
+                    sub_jtj[si][sj] = jtj[ri][rj];
+                }
+            }
+            if let Some(scov) = invert_sym_mat(&sub_jtj) {
+                if let Some(prod_pos) = keep_idx.iter().position(|&k| k == 2) {
+                    let v = scov[prod_pos][prod_pos];
+                    if v.is_finite() && v > 0.0 {
+                        prod_est = ZzParamEstimate::from_val_se_opt(prod, prod * v.sqrt());
+                        warnings.push(
+                            "Boundary constraint: rho_HH reached 0.0 s^-1 and was fixed at the bound to compute conditional error bars"
+                                .to_string(),
+                        );
+                    }
+                }
+            }
+        }
         if poor_gof {
             if let Some(ref mut pe) = prod_est {
                 pe.inflate_by(ci_inflate);
             }
         }
-
-        let mut warnings = Vec::new();
-        let mut flags = Vec::new();
         if dataset.pulse_sequence != ZzPulseSequence::Trosy15N {
             flags.push(ZzMeasurabilityWarning::ModelMismatch);
             warnings.push(
@@ -1742,16 +1814,63 @@ pub fn fit_trosy_four_operator(
     let (x_opt, chi2, jtj, converged) = run_lm(&x, obs.len(), cfg.max_iters, |v, out| {
         eval_with_eta(v, out, None)
     })?;
-    let p_opt = unpack_with_eta(&x_opt, None);
+    let mut p_opt = unpack_with_eta(&x_opt, None);
     let dof = obs.len().saturating_sub(n_params);
     let chi2_red = if dof > 0 { chi2 / dof as f64 } else { 0.0 };
     let poor_gof = dof > 0 && chi2_red > CHI2_RED_WARN_THRESHOLD;
     let ci_inflate = if poor_gof { chi2_red.sqrt() } else { 1.0 };
-    let cov = invert_sym_mat(&jtj);
+    let mut cov = invert_sym_mat(&jtj);
     let prod = p_opt.k_ab * p_opt.k_ba;
 
     let mut warnings = Vec::new();
     let mut flags = Vec::new();
+    if let Some(ref pw) = per_state_warning {
+        warnings.push(pw.clone());
+    }
+    // Z8: If rho_HH hit 0.0 and covariance collapsed, fix rho_HH = 0 and solve reduced sub-matrix.
+    let mut rho_fixed_map: Option<(Vec<usize>, Vec<Vec<f64>>)> = None;
+    let rho_idx_a = if shared_r1 { 6 } else { 7 };
+    let rho_idx_b = if per_state_cross_relax {
+        Some(rho_idx_a + 2)
+    } else {
+        None
+    };
+    if cov.is_none()
+        && (p_opt.rho_hh_a <= 1.0e-3 || (per_state_cross_relax && p_opt.rho_hh_b <= 1.0e-3))
+    {
+        let keep_idx: Vec<usize> = (0..x_opt.len())
+            .filter(|&k| {
+                !(k == rho_idx_a && p_opt.rho_hh_a <= 1.0e-3)
+                    && !rho_idx_b.is_some_and(|rb| k == rb && p_opt.rho_hh_b <= 1.0e-3)
+            })
+            .collect();
+        let sub_n = keep_idx.len();
+        let mut sub_jtj = vec![vec![0.0; sub_n]; sub_n];
+        for (si, &ri) in keep_idx.iter().enumerate() {
+            for (sj, &rj) in keep_idx.iter().enumerate() {
+                sub_jtj[si][sj] = jtj[ri][rj];
+            }
+        }
+        if let Some(scov) = invert_sym_mat(&sub_jtj) {
+            rho_fixed_map = Some((keep_idx, scov));
+            warnings.push(
+                "Boundary constraint: rho_HH reached 0.0 s^-1 and was fixed at the bound to compute conditional error bars"
+                    .to_string(),
+            );
+        }
+    }
+    // Restore original intensity scale on exported params.
+    p_opt.m_a0 *= i_scale;
+    p_opt.m_b0 *= i_scale;
+    if let Some((ref keep_idx, ref scov)) = rho_fixed_map {
+        let mut expanded = vec![vec![f64::NAN; x_opt.len()]; x_opt.len()];
+        for (si, &ri) in keep_idx.iter().enumerate() {
+            for (sj, &rj) in keep_idx.iter().enumerate() {
+                expanded[ri][rj] = scov[si][sj];
+            }
+        }
+        cov = Some(expanded);
+    }
     if dataset.pulse_sequence != ZzPulseSequence::Trosy15N {
         flags.push(ZzMeasurabilityWarning::ModelMismatch);
         warnings
@@ -2067,21 +2186,50 @@ pub fn fit_miloushev_composite_ratio(
     let prod = x_opt[0].clamp(-18.0, 12.0).exp();
     let extra = x_opt[1].clamp(-12.0, 6.0).exp();
     let d = (4.0 * prod + extra * extra).sqrt();
+    let mut warnings = Vec::new();
     let cov = invert_sym_mat(&jtj);
-    let se_prod = cov
+    let mut se_prod = cov
         .as_ref()
-        .map(|c| prod * c[0][0].max(0.0).sqrt())
+        .and_then(|c| (c[0][0].is_finite() && c[0][0] > 0.0).then(|| prod * c[0][0].sqrt()))
         .unwrap_or(f64::NAN);
-    let se_d = cov
+    let mut se_d = cov
         .as_ref()
-        .map(|c| {
+        .and_then(|c| {
             let g0 = 2.0 * prod / d;
             let g1 = extra * extra / d;
-            (g0 * g0 * c[0][0] + 2.0 * g0 * g1 * c[0][1] + g1 * g1 * c[1][1])
-                .max(0.0)
-                .sqrt()
+            let v = g0 * g0 * c[0][0] + 2.0 * g0 * g1 * c[0][1] + g1 * g1 * c[1][1];
+            (v.is_finite() && v > 0.0).then(|| v.sqrt())
         })
         .unwrap_or(f64::NAN);
+
+    // Z7: When D sits at its lower limit 2*sqrt(prod) (extra -> 0) or 2x2 covariance fails,
+    // fix D = 2*sqrt(prod) and compute a valid finite 1-parameter SE for prod (never NaN).
+    if !se_prod.is_finite() || !se_d.is_finite() || extra <= 1.0e-3 {
+        let mut j0_sq = 0.0_f64;
+        let h = 1.0e-5_f64;
+        let lnp = prod.ln();
+        let pp = (lnp + h).exp();
+        let pm = (lnp - h).exp();
+        let dp = 2.0 * pp.sqrt();
+        let dm = 2.0 * pm.sqrt();
+        for &(t_mix_s, _, x_err) in &accepted_pts {
+            let fp = miloushev_x_from_product_and_d(pp, dp, t_mix_s);
+            let fm = miloushev_x_from_product_and_d(pm, dm, t_mix_s);
+            let deriv = ((fp - fm) / (2.0 * h)) / x_err;
+            j0_sq += deriv * deriv;
+        }
+        if j0_sq.is_finite() && j0_sq > 1.0e-24 {
+            let se_lnp = (1.0 / j0_sq).sqrt();
+            if !se_prod.is_finite() || extra <= 1.0e-3 {
+                se_prod = prod * se_lnp;
+                se_d = (2.0 * prod.sqrt()) * 0.5 * se_lnp;
+                warnings.push(
+                    "Boundary constraint: D reached lower bound 2*sqrt(k_AB*k_BA); product SE computed with D fixed at the bound"
+                        .to_string(),
+                );
+            }
+        }
+    }
 
     let (identifiability, k_ab_from_pop, k_ba_from_pop) = match known_pb_over_pa {
         Some(ratio) if ratio.is_finite() && ratio > 0.0 => (
@@ -2089,14 +2237,16 @@ pub fn fit_miloushev_composite_ratio(
             Some((prod * ratio).sqrt()),
             Some((prod / ratio).sqrt()),
         ),
-        _ => (
+        Some(_) => {
+            return Err("known_pb_over_pa must be finite and > 0".to_string());
+        }
+        None => (
             RateIdentifiabilitySource::CompositeRatioProductOnly,
             None,
             None,
         ),
     };
 
-    let mut warnings = Vec::new();
     if rejected_count > 0 {
         warnings.push(format!(
             "{rejected_count} mixing-time point(s) excluded by Miloushev denom > 3*sigma_denom cutoff"
@@ -3285,9 +3435,21 @@ pub fn fit_global_shared_rates(
     datasets: &[ZzResidueDataset],
     cfg: &ZzFitConfig,
 ) -> Result<GlobalZzFitResult, String> {
+    if !cfg.homogeneity_alpha.is_finite()
+        || cfg.homogeneity_alpha <= 0.0
+        || cfg.homogeneity_alpha >= 1.0
+    {
+        return Err(format!(
+            "homogeneity_alpha must be finite and in (0, 1), got {}",
+            cfg.homogeneity_alpha
+        ));
+    }
     if datasets.len() < 2 {
         return Err("global shared-rate fit requires at least 2 residues".to_string());
     }
+    let has_trosy_seq = datasets
+        .iter()
+        .any(|d| d.pulse_sequence == ZzPulseSequence::Trosy15N);
     let mut indep_cfg = cfg.clone();
     indep_cfg.mc_replicates = 0;
 
@@ -3422,6 +3584,12 @@ pub fn fit_global_shared_rates(
             "Product-only global homogeneity test (df = R - 1): tests whether k_AB * k_BA is shared across residues and CANNOT distinguish distinct (k_AB, k_BA) pairs sharing the same product"
                 .to_string(),
         ];
+        if has_trosy_seq {
+            warnings.push(
+                "Model mismatch warning: trosy_15n dataset(s) fit with 2-state global model omitting eta_z and rho_HH"
+                    .to_string(),
+            );
+        }
         if f_p_value < cfg.homogeneity_alpha {
             warnings.push(format!(
                 "Shared product k_AB * k_BA rejected by F-test (F={f_stat:.2}, p={f_p_value:.3e} < alpha={:.3})",
@@ -3680,6 +3848,12 @@ pub fn fit_global_shared_rates(
     });
 
     let mut warnings = Vec::new();
+    if has_trosy_seq {
+        warnings.push(
+            "Model mismatch warning: trosy_15n dataset(s) fit with 2-state global model omitting eta_z and rho_HH"
+                .to_string(),
+        );
+    }
     if let Some(w) = conditional_assumption_warning(cfg.eta_mode) {
         warnings.push(w);
     }
@@ -3759,9 +3933,13 @@ pub struct ZzArrheniusResult {
     pub cov_2x2: [[f64; 2]; 2],
     pub corr_ea_lna: f64,
     pub chi2: f64,
+    #[serde(default)]
+    pub chi2_red: f64,
     pub r_squared: f64,
     pub dof: usize,
     pub weighted: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -3774,9 +3952,13 @@ pub struct ZzEyringResult {
     pub cov_2x2: [[f64; 2]; 2],
     pub corr_dh_ds: f64,
     pub chi2: f64,
+    #[serde(default)]
+    pub chi2_red: f64,
     pub r_squared: f64,
     pub dof: usize,
     pub weighted: bool,
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 struct LineReg {
@@ -3853,9 +4035,16 @@ pub fn fit_zz_temperature_series(
     let mut all_have_err = true;
     let mut sig_ln = Vec::with_capacity(points.len());
 
+    let mut warnings = Vec::new();
     for (i, pt) in points.iter().enumerate() {
         if !pt.temperature_k.is_finite() || pt.temperature_k <= 0.0 {
             return Err(format!("point {i}: temperature_k must be finite and > 0"));
+        }
+        if !(200.0..=400.0).contains(&pt.temperature_k) {
+            warnings.push(format!(
+                "point {i}: temperature {:.2} K is outside typical protein NMR range [200, 400] K — verify units (Celsius vs Kelvin)",
+                pt.temperature_k
+            ));
         }
         if !pt.rate_s_inv.is_finite() || pt.rate_s_inv <= 0.0 {
             return Err(format!("point {i}: rate_s_inv must be finite and > 0"));
@@ -3872,6 +4061,17 @@ pub fn fit_zz_temperature_series(
     let sig_opt = all_have_err.then_some(sig_ln.as_slice());
     let reg_ey = weighted_line_fit(&inv_t, &y_eyr, sig_opt)?;
     let reg_ar = weighted_line_fit(&inv_t, &y_arr, sig_opt)?;
+    let dof = points.len() - 2;
+    let ey_chi2_red = if dof > 0 {
+        reg_ey.chi2 / dof as f64
+    } else {
+        0.0
+    };
+    let ar_chi2_red = if dof > 0 {
+        reg_ar.chi2 / dof as f64
+    } else {
+        0.0
+    };
 
     let r_kj = GAS_CONST_J_PER_MOL_K / 1000.0;
     let r_j = GAS_CONST_J_PER_MOL_K;
@@ -3895,12 +4095,14 @@ pub fn fit_zz_temperature_series(
         corr_dh_ds: if se_dh > 0.0 && se_ds > 0.0 {
             (cov_dh_ds / (se_dh * se_ds)).clamp(-1.0, 1.0)
         } else {
-            f64::NAN
+            0.0
         },
         chi2: reg_ey.chi2,
+        chi2_red: ey_chi2_red,
         r_squared: reg_ey.r_squared,
-        dof: points.len() - 2,
+        dof,
         weighted: all_have_err,
+        warnings: warnings.clone(),
     };
 
     let ea_kj = -r_kj * reg_ar.slope;
@@ -3919,12 +4121,14 @@ pub fn fit_zz_temperature_series(
         corr_ea_lna: if se_ea > 0.0 && se_lna > 0.0 {
             (cov_ea_lna / (se_ea * se_lna)).clamp(-1.0, 1.0)
         } else {
-            f64::NAN
+            0.0
         },
         chi2: reg_ar.chi2,
+        chi2_red: ar_chi2_red,
         r_squared: reg_ar.r_squared,
-        dof: points.len() - 2,
+        dof,
         weighted: all_have_err,
+        warnings,
     };
     Ok((eyring, arrhenius))
 }

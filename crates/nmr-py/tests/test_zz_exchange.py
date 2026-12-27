@@ -54,3 +54,18 @@ def test_zz_exchange_kon_and_temperature():
     )
     assert temp["eyring"]["dh_kj_per_mol"] > 40.0
     assert temp["eyring"]["corr_dh_ds"] > 0.99
+    assert "chi2_red" in temp["eyring"]
+
+    temp_c = ferric_nmr.fit_zz_exchange_temperature(
+        [
+            (10.0, 0.50, 0.01),
+            (20.0, 1.25, 0.02),
+            (30.0, 2.90, 0.05),
+            (40.0, 6.40, 0.10),
+        ],
+        temp_unit="C",
+    )
+    assert abs(temp_c["eyring"]["dh_kj_per_mol"] - temp["eyring"]["dh_kj_per_mol"]) < 1e-9
+
+    with pytest.raises(FileNotFoundError):
+        ferric_nmr.parse_zz_exchange_table("nope_does_not_exist.csv")
