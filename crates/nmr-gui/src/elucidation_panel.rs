@@ -32,13 +32,18 @@ use nmr_core::chem_analyt::conformer_shifts::{
     NoeStrength, DEFAULT_NOE_CUTOFF_ANGSTROM, DEFAULT_TEMPERATURE_K,
 };
 use nmr_core::chem_analyt::elucidation::{
-    run_elucidation_loop, ElucidationSessionResult, ForwardSimulationConfig, ObservedSpectra,
-    ScoringConfig, SuggestionConfig,
+    parse_h1_multiplicity, run_elucidation_loop, CarbonType, ElucidationSessionResult,
+    ForwardSimulationConfig, ObservedC13Peak, ObservedH1Peak, ObservedSpectra, ScoringConfig,
+    SuggestionConfig,
 };
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     assess_hetero_calibration_with_warning, embedded_hetero_gnn_total_bytes,
     predict_all_heteronucleus_shifts_in_solvent, HeteroNucleus, HeteroShiftPrediction,
     NMREXP_CANONICAL_LICENSE, NMREXP_GNN_SOURCE_TAG, NMREXP_RULE_SOURCE_TAG, NMREXP_SOURCE_DOI,
+};
+use nmr_core::chem_analyt::isomer_search::{
+    diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
+    IsomerExpansionResult, IsomerMoveKind, ResidualCritique,
 };
 use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::evidence_graph::EvidenceGraph;
@@ -135,6 +140,10 @@ pub struct ElucidationPanelState {
     pub candidates_text: String,
     pub h1_shifts_text: String,
     pub c13_shifts_text: String,
+    pub expand_isomers: bool,
+    pub expand_max_candidates: usize,
+    pub expansion_result: Option<IsomerExpansionResult>,
+    pub residual_critique: Option<ResidualCritique>,
     pub active_preset_label: String,
     preset_snapshot: Option<(String, String, String)>,
     pub session_result: Option<ElucidationSessionResult>,
@@ -170,6 +179,10 @@ impl ElucidationPanelState {
             candidates_text: String::new(),
             h1_shifts_text: String::new(),
             c13_shifts_text: String::new(),
+            expand_isomers: false,
+            expand_max_candidates: 32,
+            expansion_result: None,
+            residual_critique: None,
             active_preset_label: String::new(),
             preset_snapshot: None,
             session_result: None,
@@ -243,7 +256,7 @@ impl ElucidationPanelState {
             return;
         }
 
-        let h1_ppm = match parse_optional_ppm_list(&self.h1_shifts_text, "1H") {
+        let (h1_ppm, h1_peaks) = match parse_h1_input(&self.h1_shifts_text) {
             Ok(v) => v,
             Err(e) => {
                 self.session_result = None;
@@ -252,7 +265,7 @@ impl ElucidationPanelState {
                 return;
             }
         };
-        let c13_ppm = match parse_optional_ppm_list(&self.c13_shifts_text, "13C") {
+        let (c13_ppm, c13_peaks) = match parse_c13_input(&self.c13_shifts_text) {
             Ok(v) => v,
             Err(e) => {
                 self.session_result = None;
@@ -265,22 +278,47 @@ impl ElucidationPanelState {
         let observed = ObservedSpectra {
             h1_ppm,
             c13_ppm,
+            h1_peaks,
+            c13_peaks,
             ..Default::default()
         };
         let sim_cfg = ForwardSimulationConfig::default();
         let score_cfg = ScoringConfig::default();
         let sugg_cfg = SuggestionConfig::default();
 
-        match run_elucidation_loop(
-            &candidates,
-            &observed,
-            None,
-            &sim_cfg,
-            &score_cfg,
-            &sugg_cfg,
-            None,
-        ) {
-            Ok(res) => {
+        let loop_out = if self.expand_isomers {
+            let exp_cfg = IsomerExpansionConfig {
+                max_candidates: self.expand_max_candidates.clamp(4, 128),
+                max_depth: 1,
+                ..Default::default()
+            };
+            expand_and_rank_regioisomers(
+                &candidates,
+                &observed,
+                None,
+                &exp_cfg,
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+                None,
+            )
+            .map(|(exp, res)| (Some(exp), res))
+        } else {
+            run_elucidation_loop(
+                &candidates,
+                &observed,
+                None,
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+                None,
+            )
+            .map(|res| (None, res))
+        };
+
+        match loop_out {
+            Ok((exp_opt, res)) => {
+                let critique = diagnose_elucidation_residuals(&res);
                 let top_smi = res
                     .ranked_candidates
                     .first()
@@ -301,11 +339,15 @@ impl ElucidationPanelState {
                     res.rejected_candidates.len(),
                     res.suggestions.len()
                 );
+                self.expansion_result = exp_opt;
+                self.residual_critique = Some(critique);
                 self.session_result = Some(res);
                 self.evidence_json = json;
             }
             Err(e) => {
                 self.session_result = None;
+                self.expansion_result = None;
+                self.residual_critique = None;
                 self.evidence_json.clear();
                 self.loop_error = Some(format!("{} ({}): {e}", e.code(), "elucidation aborted"));
                 self.status_message = "Elucidation failed; stale results cleared.".to_string();
@@ -611,27 +653,48 @@ fn render_loop_tab(
         );
 
         cols[1].label(
-            egui::RichText::new("Observed 1H shifts (ppm, comma/space separated)")
-                .strong()
-                .size(TYPE_CAPTION_PX),
+            egui::RichText::new(
+                "Observed 1H shifts (comma/space ppm, or one per line: ppm integral [mult] [J1,J2]; space required for integral)",
+            )
+            .strong()
+            .size(TYPE_CAPTION_PX),
         );
         cols[1].add(
-            egui::TextEdit::singleline(&mut state.h1_shifts_text)
+            egui::TextEdit::multiline(&mut state.h1_shifts_text)
+                .desired_rows(2)
                 .desired_width(f32::INFINITY)
                 .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
         );
         cols[1].add_space(4.0);
         cols[1].label(
-            egui::RichText::new("Observed 13C shifts (ppm, comma/space separated)")
-                .strong()
-                .size(TYPE_CAPTION_PX),
+            egui::RichText::new(
+                "Observed 13C shifts (comma/space ppm, or one per line: ppm [C|CH|CH2|CH3])",
+            )
+            .strong()
+            .size(TYPE_CAPTION_PX),
         );
         cols[1].add(
-            egui::TextEdit::singleline(&mut state.c13_shifts_text)
+            egui::TextEdit::multiline(&mut state.c13_shifts_text)
+                .desired_rows(2)
                 .desired_width(f32::INFINITY)
                 .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
         );
-        cols[1].add_space(6.0);
+        cols[1].add_space(4.0);
+        cols[1].horizontal(|ui| {
+            ui.checkbox(
+                &mut state.expand_isomers,
+                egui::RichText::new("Expand Regioisomers").size(TYPE_CAPTION_PX),
+            );
+            if state.expand_isomers {
+                ui.label(egui::RichText::new("max:").size(TYPE_CAPTION_PX));
+                ui.add(
+                    egui::DragValue::new(&mut state.expand_max_candidates)
+                        .range(4..=128)
+                        .speed(1),
+                );
+            }
+        });
+        cols[1].add_space(4.0);
         if cols[1]
             .button(
                 egui::RichText::new("Run Elucidation Loop")
@@ -678,9 +741,54 @@ fn render_loop_tab(
         ui.add_space(6.0);
     }
 
+    if let Some(ref exp) = state.expansion_result {
+        if exp.truncated {
+            render_amber_banner(
+                ui,
+                "Regioisomer expansion truncated",
+                &format!(
+                    "Candidate cap ({}) reached; all valid supplied seeds were kept and scored, \
+                     but additional generated isomers were omitted.",
+                    state.expand_max_candidates
+                ),
+            );
+            ui.add_space(6.0);
+        }
+    }
+
+    if res.none_of_these_fit {
+        let mut body = res.none_of_these_fit_reason.clone().unwrap_or_else(|| {
+            "Best candidate does not adequately explain the observed spectra; consider restarting with a broader scaffold set.".to_string()
+        });
+        if let Some(ref crit) = state.residual_critique {
+            if let Some(ref scaf) = crit.banned_scaffold_signature {
+                body.push_str(&format!(
+                    "\nSuggested excluded Murcko scaffold (expand regioisomers first): {scaf}"
+                ));
+            }
+            if !crit.unexplained_shift_regions.is_empty() {
+                body.push_str(&format!(
+                    "\nUnexplained regions: {}",
+                    crit.unexplained_shift_regions.join("; ")
+                ));
+            }
+            body.push_str(&format!("\n{}", crit.summary));
+        }
+        render_amber_banner(
+            ui,
+            &format!(
+                "None of these fit — Scaffold restart recommended (p_none={:.2})",
+                res.none_of_these_fit_prob
+            ),
+            &body,
+        );
+        ui.add_space(6.0);
+    }
+
     ui.label(
         egui::RichText::new(format!(
-            "Ranked Hypotheses — entropy {:.3} bits{}",
+            "Ranked Hypotheses — verdict: {} | entropy {:.3} bits{}",
+            res.verdict,
             res.posterior_entropy_bits,
             if res.is_degenerate {
                 " (degenerate pool)"
@@ -691,6 +799,12 @@ fn render_loop_tab(
         .strong()
         .size(TYPE_BODY_PX),
     );
+    ui.label(
+        egui::RichText::new(&res.probability_scope_note)
+            .size(TYPE_CAPTION_PX)
+            .color(egui::Color32::from_gray(95)),
+    );
+    let show_moves = state.expansion_result.is_some();
     egui::Grid::new("elucidation_ranked_grid")
         .striped(true)
         .min_col_width(58.0)
@@ -706,6 +820,9 @@ fn render_loop_tab(
                 "M / Miss / Spur",
             ] {
                 ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
+            }
+            if show_moves {
+                ui.label(egui::RichText::new("Move").strong().size(TYPE_CAPTION_PX));
             }
             ui.end_row();
             for cand in &res.ranked_candidates {
@@ -739,6 +856,25 @@ fn render_loop_tab(
                     ))
                     .size(TYPE_CAPTION_PX),
                 );
+                if show_moves {
+                    let badge = state
+                        .expansion_result
+                        .as_ref()
+                        .and_then(|e| {
+                            e.candidates
+                                .iter()
+                                .find(|gc| gc.canonical_smiles == cand.canonical_smiles)
+                        })
+                        .map(|gc| match gc.move_kind {
+                            IsomerMoveKind::Seed => "Seed",
+                            IsomerMoveKind::RingPositionShift => "Ring Shift",
+                            IsomerMoveKind::CrossRingSwap => "Cross-Ring",
+                            IsomerMoveKind::LinkerReversal => "Linker Rev",
+                            IsomerMoveKind::FunctionalGroupSwap => "FG Swap",
+                        })
+                        .unwrap_or("-");
+                    ui.label(egui::RichText::new(badge).size(TYPE_CAPTION_PX));
+                }
                 ui.end_row();
             }
         });
@@ -768,6 +904,33 @@ fn render_loop_tab(
                 .size(TYPE_CAPTION_PX),
             );
         }
+        if !top.evidence_breakdown.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Per-Evidence Breakdown")
+                    .strong()
+                    .size(TYPE_CAPTION_PX),
+            );
+            for ev in &top.evidence_breakdown {
+                let note = ev
+                    .note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "  {}: raw={:.3}, w={:.2}, weighted={:.3}, dLL={:+.3}, n={}{note}",
+                        ev.evidence_type,
+                        ev.raw_cost,
+                        ev.weight,
+                        ev.weighted_cost,
+                        ev.log_likelihood_delta,
+                        ev.evaluated_count
+                    ))
+                    .size(TYPE_CAPTION_PX),
+                );
+            }
+        }
     }
 
     ui.add_space(8.0);
@@ -778,7 +941,8 @@ fn render_loop_tab(
         .strong()
         .size(TYPE_BODY_PX),
     );
-    ui.horizontal_wrapped(|ui| {
+    let n_sugg = res.suggestions.len();
+    if n_sugg > 0 {
         let best_unacquired_idx = res
             .suggestions
             .iter()
@@ -786,45 +950,98 @@ fn render_loop_tab(
             .filter(|(_, s)| !s.already_acquired && s.information_gain_bits > 5e-4)
             .max_by(|(_, a), (_, b)| a.information_gain_bits.total_cmp(&b.information_gain_bits))
             .map(|(idx, _)| idx);
-        for (idx, sugg) in res.suggestions.iter().enumerate() {
+        let dark = ui.visuals().dark_mode;
+        let card_bg = ui.visuals().faint_bg_color;
+        let text_primary = ui.visuals().text_color();
+        let text_muted = ui.visuals().weak_text_color();
+        let rec_accent = if dark {
+            egui::Color32::from_rgb(45, 212, 191)
+        } else {
+            egui::Color32::from_rgb(15, 118, 110)
+        };
+        let unacq_accent = if dark {
+            egui::Color32::from_rgb(148, 163, 184)
+        } else {
+            egui::Color32::from_rgb(51, 65, 85)
+        };
+        let idle_accent = if dark {
+            egui::Color32::from_gray(115)
+        } else {
+            egui::Color32::from_gray(135)
+        };
+        let render_card = |ui: &mut egui::Ui,
+                           idx: usize,
+                           sugg: &nmr_core::chem_analyt::elucidation::ExperimentSuggestion,
+                           min_h: f32| {
             let (status, accent) = if sugg.already_acquired {
-                ("acquired", egui::Color32::from_gray(130))
+                ("acquired", idle_accent)
             } else if Some(idx) == best_unacquired_idx {
-                ("recommended", egui::Color32::from_rgb(15, 118, 110))
+                ("recommended", rec_accent)
             } else if sugg.information_gain_bits > 5e-4 {
-                ("unacquired", egui::Color32::from_rgb(51, 65, 85))
+                ("unacquired", unacq_accent)
             } else {
-                ("no gain", egui::Color32::from_gray(130))
+                ("no gain", idle_accent)
             };
+            let w = ui.available_width().max(120.0);
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(248, 250, 252))
+                .fill(card_bg)
                 .stroke(egui::Stroke::new(1.0, accent))
                 .corner_radius(egui::CornerRadius::same(4))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_max_width(240.0);
-                    ui.label(
-                        egui::RichText::new(format!("{} ({status})", sugg.experiment.as_str()))
-                            .strong()
-                            .size(TYPE_BODY_PX)
-                            .color(accent),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "MI gain: {:.3} bits | dissim: {:.2}",
-                            sugg.information_gain_bits, sugg.pairwise_dissimilarity
-                        ))
-                        .size(TYPE_CAPTION_PX)
-                        .color(egui::Color32::from_rgb(30, 41, 59)),
-                    );
-                    ui.label(
-                        egui::RichText::new(&sugg.rationale)
+                    ui.set_min_size(egui::vec2((w - 18.0).max(96.0), min_h));
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} ({status})", sugg.experiment.as_str()))
+                                .strong()
+                                .size(TYPE_BODY_PX)
+                                .color(accent),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "MI: {:.3} bits | dissim: {:.2}",
+                                sugg.information_gain_bits, sugg.pairwise_dissimilarity
+                            ))
                             .size(TYPE_CAPTION_PX)
-                            .color(egui::Color32::from_gray(85)),
-                    );
+                            .color(text_primary),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&sugg.rationale)
+                                    .size(TYPE_CAPTION_PX)
+                                    .color(text_muted),
+                            )
+                            .wrap(),
+                        );
+                    });
                 });
+        };
+        let min_card_h = 92.0_f32;
+        if ui.available_width() >= 760.0 {
+            ui.columns(n_sugg, |cols| {
+                for (idx, sugg) in res.suggestions.iter().enumerate() {
+                    cols[idx].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        render_card(ui, idx, sugg, min_card_h);
+                    });
+                }
+            });
+        } else {
+            let mut idx = 0usize;
+            while idx < n_sugg {
+                let row_n = (n_sugg - idx).min(2);
+                ui.columns(row_n, |cols| {
+                    for k in 0..row_n {
+                        let s_idx = idx + k;
+                        cols[k].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            render_card(ui, s_idx, &res.suggestions[s_idx], min_card_h);
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                idx += row_n;
+            }
         }
-    });
+    }
 
     ui.add_space(8.0);
     egui::CollapsingHeader::new(
@@ -1487,7 +1704,7 @@ fn parse_optional_ppm_list(raw: &str, label: &str) -> Result<Option<Vec<f64>>, S
     }
     let mut vals = Vec::new();
     for tok in trimmed
-        .split([',', ';', ' ', '\t'])
+        .split([',', ';', ' ', '\t', '\r', '\n'])
         .filter(|t| !t.is_empty())
     {
         let v = tok
@@ -1503,6 +1720,166 @@ fn parse_optional_ppm_list(raw: &str, label: &str) -> Result<Option<Vec<f64>>, S
     } else {
         Ok(Some(vals))
     }
+}
+
+/// Backward-compatible `1H` peak input parser:
+/// - Plain comma/space-separated shift list (single- or multi-line, no letters) -> bare `h1_ppm`
+/// - Rich entries (`"ppm [integral] [mult] [J1,J2]"`) -> `h1_peaks`
+#[allow(clippy::type_complexity)]
+fn parse_h1_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedH1Peak>>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let has_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    let looks_like_plain_shift_list = !has_alpha
+        && (trimmed.contains(',')
+            || trimmed.contains(';')
+            || lines.len() == 1
+            || lines.iter().all(|l| l.split_whitespace().count() == 1)
+            || lines.iter().any(|l| l.split_whitespace().count() >= 3));
+    if looks_like_plain_shift_list {
+        return Ok((parse_optional_ppm_list(trimmed, "1H")?, None));
+    }
+    let mut peaks = Vec::with_capacity(lines.len());
+    for (li, line) in lines.iter().enumerate() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let shift_ppm = toks[0]
+            .trim_end_matches(',')
+            .parse::<f64>()
+            .map_err(|e| format!("Invalid 1H shift on line {}: '{line}': {e}", li + 1))?;
+        if !shift_ppm.is_finite() {
+            return Err(format!("Non-finite 1H shift on line {}.", li + 1));
+        }
+        let mut integral = None;
+        let mut multiplicity = None;
+        let mut j_hz = None;
+        let mut pos = 1usize;
+        if pos < toks.len() {
+            if let Ok(iv) = toks[pos].trim_end_matches(',').parse::<f64>() {
+                if !iv.is_finite() || iv <= 0.0 {
+                    return Err(format!(
+                        "Invalid 1H integral '{iv}' on line {} (must be > 0).",
+                        li + 1
+                    ));
+                }
+                integral = Some(iv);
+                pos += 1;
+            }
+        }
+        if pos < toks.len() {
+            let tok_clean = toks[pos].trim_end_matches(',');
+            let tok_lower = tok_clean.to_ascii_lowercase();
+            let is_mult_prefix = matches!(
+                tok_lower.as_str(),
+                "br" | "br." | "broad" | "app" | "app." | "ap" | "ap."
+            );
+            let is_alpha_dot_tok = |s: &str| {
+                let c = s.trim_end_matches(',');
+                c.chars().any(|ch| ch.is_ascii_alphabetic())
+                    && c.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '.')
+            };
+            let candidate =
+                if is_mult_prefix && pos + 1 < toks.len() && is_alpha_dot_tok(toks[pos + 1]) {
+                    let next_clean = toks[pos + 1].trim_end_matches(',');
+                    pos += 2;
+                    format!("{tok_clean} {next_clean}")
+                } else if is_alpha_dot_tok(tok_clean) {
+                    pos += 1;
+                    tok_clean.to_string()
+                } else {
+                    String::new()
+                };
+            if !candidate.is_empty() {
+                parse_h1_multiplicity(&candidate).map_err(|e| format!("Line {}: {e}", li + 1))?;
+                multiplicity = Some(candidate);
+            }
+        }
+        if pos < toks.len() {
+            let j_str = toks[pos..].join(",");
+            let mut js = Vec::new();
+            for jt in j_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let jv = jt
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid 1H J coupling '{jt}' on line {}: {e}", li + 1))?;
+                if !jv.is_finite() || jv < 0.0 {
+                    return Err(format!(
+                        "Invalid 1H J coupling '{jv}' on line {} (must be >= 0).",
+                        li + 1
+                    ));
+                }
+                js.push(jv);
+            }
+            if !js.is_empty() {
+                j_hz = Some(js);
+            }
+        }
+        peaks.push(ObservedH1Peak {
+            shift_ppm,
+            integral,
+            multiplicity,
+            j_hz,
+        });
+    }
+    Ok((None, (!peaks.is_empty()).then_some(peaks)))
+}
+
+/// Backward-compatible `13C` peak input parser:
+/// - Plain comma/space-separated shift list (single- or multi-line, no letters) -> bare `c13_ppm`
+/// - Multiline rich entries (`"ppm [C|CH|CH2|CH3]"`) -> `c13_peaks`
+#[allow(clippy::type_complexity)]
+fn parse_c13_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedC13Peak>>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let has_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    if !has_alpha {
+        return Ok((parse_optional_ppm_list(trimmed, "13C")?, None));
+    }
+    let mut peaks = Vec::with_capacity(lines.len());
+    for (li, line) in lines.iter().enumerate() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let shift_ppm = toks[0]
+            .trim_end_matches(',')
+            .parse::<f64>()
+            .map_err(|e| format!("Invalid 13C shift on line {}: '{line}': {e}", li + 1))?;
+        if !shift_ppm.is_finite() {
+            return Err(format!("Non-finite 13C shift on line {}.", li + 1));
+        }
+        let carbon_type = if toks.len() >= 2 {
+            if toks.len() > 2 {
+                return Err(format!(
+                    "Too many tokens on 13C line {}: expected 'ppm [C|CH|CH2|CH3]'.",
+                    li + 1
+                ));
+            }
+            Some(CarbonType::parse(toks[1]).map_err(|e| format!("Line {}: {e}", li + 1))?)
+        } else {
+            None
+        };
+        peaks.push(ObservedC13Peak {
+            shift_ppm,
+            carbon_type,
+        });
+    }
+    Ok((None, (!peaks.is_empty()).then_some(peaks)))
 }
 
 /// Construct synthetic 3D chair conformer ensembles for *cis*- and *trans*-4-methylcyclohexanol.
@@ -1715,5 +2092,168 @@ mod tests {
             !texts.contains("Student-t5 calibrated"),
             "missing familiarity table must never display calibrated label: {texts}"
         );
+    }
+
+    #[test]
+    fn phase38_s2_rich_1h_and_c13_peak_parsers_and_breakdown_render() {
+        // Legacy comma-separated single-line inputs stay bare h1_ppm / c13_ppm.
+        let (h1_p, h1_r) = parse_h1_input("1.25, 3.65, 2.60").unwrap();
+        assert!(h1_p.is_some() && h1_r.is_none());
+        let (c13_p, c13_r) = parse_c13_input("18.4, 58.3").unwrap();
+        assert!(c13_p.is_some() && c13_r.is_none());
+
+        // Rich multiline inputs populate h1_peaks / c13_peaks and render breakdown.
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Loop;
+        state.candidates_text = "CCOC(=O)C\nCCC(=O)OC".to_string();
+        state.h1_shifts_text = "4.12 2 q 7.0\n2.04 3 s\n1.26 3 t 7.0".to_string();
+        state.c13_shifts_text = "171.1 C\n60.4 CH2\n21.0 CH3\n14.2 CH3".to_string();
+        state.run_loop();
+        assert!(state.loop_error.is_none(), "{:?}", state.loop_error);
+        let res = state.session_result.as_ref().unwrap();
+        assert_eq!(res.ranked_candidates[0].canonical_smiles, "CCOC(C)=O");
+        assert!(res.ranked_candidates[0]
+            .evidence_breakdown
+            .iter()
+            .any(|e| e.evidence_type == "carbon_type"));
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(texts.contains("Per-Evidence Breakdown"), "{texts}");
+        assert!(texts.contains("h1_integration"), "{texts}");
+        assert!(texts.contains("carbon_type"), "{texts}");
+
+        // Validation errors clear cleanly
+        assert!(parse_h1_input("4.12 -1 q 7.0").is_err());
+        assert!(parse_c13_input("171.1 CH4").is_err());
+        assert!(
+            texts.contains("relative to the supplied candidate pool"),
+            "{texts}"
+        );
+        assert!(texts.contains("verdict:"), "{texts}");
+
+        // Phase 38 §3: mismatched pool renders amber Scaffold restart banner
+        state.candidates_text = "CCCC\nCC(C)C".to_string();
+        state.h1_shifts_text = "7.85, 7.62, 7.48, 7.41, 10.02".to_string();
+        state.c13_shifts_text = "192.4, 136.2, 134.5, 129.8, 129.1".to_string();
+        state.run_loop();
+        assert!(state.session_result.as_ref().unwrap().none_of_these_fit);
+        let mut out_nof = egui::FullOutput::default();
+        for _ in 0..2 {
+            out_nof = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out_nof.textures_delta.clear();
+        }
+        let nof_texts = collect_rendered_text(&out_nof.shapes).join("\n");
+        assert!(
+            nof_texts.contains("None of these fit — Scaffold restart recommended"),
+            "{nof_texts}"
+        );
+    }
+
+    #[test]
+    fn phase38_r2_a1_a2_a6_gui_expansion_and_parsers() {
+        // A6: multi-line comma-separated plain shift lists stay bare h1_ppm / c13_ppm.
+        let (h1_p, h1_r) = parse_h1_input("7.26, 7.17\n1.25").unwrap();
+        assert_eq!(h1_p.unwrap(), vec![7.26, 7.17, 1.25]);
+        assert!(h1_r.is_none());
+
+        let (h1_p2, h1_r2) = parse_h1_input("7.26, 7.17, 4.10\n1.25").unwrap();
+        assert_eq!(h1_p2.unwrap(), vec![7.26, 7.17, 4.10, 1.25]);
+        assert!(h1_r2.is_none());
+
+        let (c13_p, c13_r) = parse_c13_input("171.1, 60.4\n21.0, 14.2").unwrap();
+        assert_eq!(c13_p.unwrap(), vec![171.1, 60.4, 21.0, 14.2]);
+        assert!(c13_r.is_none());
+
+        // A6: br. s, br.s, and app t multiplicity labels accepted.
+        let (_, r_brs1) = parse_h1_input("4.12 br. s").unwrap();
+        assert_eq!(r_brs1.unwrap()[0].multiplicity.as_deref(), Some("br. s"));
+        let (_, r_brs2) = parse_h1_input("4.12 br.s").unwrap();
+        assert_eq!(r_brs2.unwrap()[0].multiplicity.as_deref(), Some("br.s"));
+        let (_, r_appt) = parse_h1_input("4.12 2 app t 7.0").unwrap();
+        let p = &r_appt.unwrap()[0];
+        assert_eq!(p.integral, Some(2.0));
+        assert_eq!(p.multiplicity.as_deref(), Some("app t"));
+        assert_eq!(p.j_hz.as_deref(), Some(&[7.0][..]));
+
+        // A1: invalid seed rejected and surfaced during expand_isomers=true.
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Loop;
+        state.expand_isomers = true;
+        state.expand_max_candidates = 8;
+        state.candidates_text = "Cc1ccc(O)cc1\nNOT_VALID!!!".to_string();
+        state.h1_shifts_text = "7.01, 6.72, 2.26".to_string();
+        state.c13_shifts_text = "153.4, 130.1, 130.0, 115.2, 20.5".to_string();
+        state.run_loop();
+        assert!(state.loop_error.is_none(), "{:?}", state.loop_error);
+        let res = state.session_result.as_ref().unwrap();
+        assert_eq!(res.rejected_candidates.len(), 1);
+        assert_eq!(
+            state.expansion_result.as_ref().unwrap().rejected_seed_count,
+            1
+        );
+
+        // A2: 5 valid seeds with expand_max_candidates=4 keeps all 5 and renders truncation banner.
+        state.expand_max_candidates = 4;
+        state.candidates_text =
+            "CCC(=O)OC\nCCCC(=O)O\nCC(C)C(=O)O\nC1COCCO1\nCCOC(=O)C".to_string();
+        state.h1_shifts_text = "4.12, 2.04, 1.26".to_string();
+        state.c13_shifts_text = "171.1, 60.4, 21.0, 14.2".to_string();
+        state.run_loop();
+        assert!(state.loop_error.is_none(), "{:?}", state.loop_error);
+        assert!(state.expansion_result.as_ref().unwrap().truncated);
+        assert_eq!(
+            state
+                .session_result
+                .as_ref()
+                .unwrap()
+                .ranked_candidates
+                .len(),
+            5
+        );
+        assert_eq!(
+            state.session_result.as_ref().unwrap().ranked_candidates[0].canonical_smiles,
+            "CCOC(C)=O"
+        );
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(texts.contains("Regioisomer expansion truncated"), "{texts}");
     }
 }

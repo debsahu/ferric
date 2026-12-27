@@ -23,8 +23,13 @@ use serde::{Deserialize, Serialize};
 
 use nmr_core::chem_analyt::elucidation::{
     run_elucidation_loop, simulate_candidate_spectra, validate_candidate_smiles,
-    CandidateValidationSpec, ElucidationSessionResult, ForwardSimulationConfig,
-    ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig, ThroughSpaceContact,
+    CandidateValidationSpec, ElucidationSessionResult, ForwardSimulationConfig, ObservedC13Peak,
+    ObservedCrossPeak2D, ObservedH1Peak, ObservedSpectra, ScoringConfig, SuggestionConfig,
+    ThroughSpaceContact,
+};
+use nmr_core::chem_analyt::isomer_search::{
+    diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
+    ResidualCritique,
 };
 
 /// Maximum JSON input size accepted by `ferric elucidate --input` (`16 MiB`).
@@ -45,6 +50,10 @@ struct ObservedJson {
     h1_ppm: Option<Vec<f64>>,
     #[serde(default)]
     c13_ppm: Option<Vec<f64>>,
+    #[serde(default)]
+    h1_peaks: Option<Vec<ObservedH1Peak>>,
+    #[serde(default)]
+    c13_peaks: Option<Vec<ObservedC13Peak>>,
     #[serde(default)]
     hsqc: Option<Vec<ObservedCrossPeak2D>>,
     #[serde(default)]
@@ -73,6 +82,12 @@ impl ObservedJson {
         if let Some(ref v) = self.c13_ppm {
             check("c13_ppm", v.len())?;
         }
+        if let Some(ref v) = self.h1_peaks {
+            check("h1_peaks", v.len())?;
+        }
+        if let Some(ref v) = self.c13_peaks {
+            check("c13_peaks", v.len())?;
+        }
         if let Some(ref v) = self.hsqc {
             check("hsqc", v.len())?;
         }
@@ -95,6 +110,8 @@ impl ObservedJson {
         ObservedSpectra {
             h1_ppm: self.h1_ppm,
             c13_ppm: self.c13_ppm,
+            h1_peaks: self.h1_peaks,
+            c13_peaks: self.c13_peaks,
             hsqc: self.hsqc,
             hmbc: self.hmbc,
             cosy: self.cosy,
@@ -128,6 +145,22 @@ struct ElucidateJsonInput {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct ExpansionProvenanceEntry {
+    move_kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_smiles: Option<String>,
+    step: usize,
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct ElucidateExpansionSummary {
+    generated_count: usize,
+    rejected_seed_count: usize,
+    truncated: bool,
+    provenance: BTreeMap<String, ExpansionProvenanceEntry>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct ElucidateCliOutput {
     source: String,
     synthetic_demo: bool,
@@ -137,6 +170,11 @@ struct ElucidateCliOutput {
     solvent: Option<String>,
     mhz: f64,
     field_note: &'static str,
+    #[serde(default)]
+    warnings: Vec<String>,
+    critique: ResidualCritique,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    expansion: Option<ElucidateExpansionSummary>,
     session: ElucidationSessionResult,
 }
 
@@ -144,24 +182,34 @@ pub fn elucidate_usage() -> &'static str {
     "ferric elucidate -- Closed-loop small-molecule structure elucidation (CASE) loop\n\
      Usage:\n\
        ferric elucidate (--input <case.json> | --demo) [--formula <FORMULA>] \\\n\
-                        [--solvent <SOLVENT>] [--mhz <f64>] [--json] [-o <out.txt|out.json>]\n\n\
+                        [--solvent <SOLVENT>] [--mhz <f64>] [--expand-isomers] \\\n\
+                        [--max-expanded <N>] [--max-steps <1|2>] [--no-ring-shifts] \\\n\
+                        [--no-linker-reversals] [--no-fg-swaps] [--json] [-o <out.txt|out.json>]\n\n\
      Options:\n\
-       --demo                Run built-in SYNTHETIC DEMONSTRATION (C4H8O2 constitutional isomers)\n\
-       --input <path>        Input JSON file (bounded regular file, <= 16 MiB); see schema below\n\
-       --formula <FORMULA>   Override molecular formula constraint (e.g. C4H8O2)\n\
-       --solvent <SOLVENT>   Override simulation solvent (e.g. CDCl3, DMSO-d6, D2O) [default: CDCl3]\n\
-       --mhz <f64>           Spectrometer 1H frequency in MHz > 0 [default: 400.0]\n\
-                             (recorded in metadata; forward ppm shift prediction is field-independent)\n\
-       --json                Emit full elucidation result as pretty JSON\n\
-       -o | --out <path>     Write output summary (or JSON for .json extension) to file\n\
-       -h | --help           Show this help message\n\n\
+       --demo                 Run built-in SYNTHETIC DEMONSTRATION (C4H8O2 constitutional isomers)\n\
+       --input <path>         Input JSON file (bounded regular file, <= 16 MiB); see schema below\n\
+       --formula <FORMULA>    Override molecular formula constraint (e.g. C4H8O2)\n\
+       --solvent <SOLVENT>    Override simulation solvent (e.g. CDCl3, DMSO-d6, D2O) [default: CDCl3]\n\
+       --mhz <f64>            Spectrometer 1H frequency in MHz > 0 [default: 400.0]\n\
+                              (recorded in metadata; forward ppm shift prediction is field-independent)\n\
+       --expand-isomers       Expand seeds via clean-room regioisomer moves (off by default)\n\
+       --max-expanded <N>     Maximum expanded canonical candidates (1..=256) [default: 64]\n\
+       --max-steps <N>        Maximum BFS expansion depth (1..=2) [default: 1]\n\
+       --no-ring-shifts       Disable ring-position substituent shifts during expansion\n\
+       --no-linker-reversals  Disable amide/ester/CH2O/CH2NH/SO2NH linker reversals\n\
+       --no-fg-swaps          Disable isomeric functional-group swaps during expansion\n\
+       --json                 Emit full elucidation result as pretty JSON\n\
+       -o | --out <path>      Write output summary (or JSON for .json extension) to file\n\
+       -h | --help            Show this help message\n\n\
      --input JSON schema:\n\
        {\n\
          \"candidates\": [\"CCOC(=O)C\", \"CCC(=O)OC\"],          // required, 1..=256 SMILES strings\n\
          \"observed\": {                                       // omit or null = not acquired; [] = acquired empty; <= 1024 peaks per spectrum\n\
-           \"h1_ppm\":  [4.12, 2.04, 1.26],                    // optional 1H peaks (ppm)\n\
-           \"c13_ppm\": [171.1, 60.4, 21.0, 14.2],             // optional 13C peaks (ppm)\n\
-           \"hsqc\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 60.4}],    // optional 2D (f2=1H, f1=13C)\n\
+           \"h1_ppm\":    [4.12, 2.04, 1.26],                                                 // optional 1H peaks (mutually exclusive with h1_peaks)\n\
+           \"c13_ppm\":   [171.1, 60.4, 21.0, 14.2],                                          // optional 13C peaks (mutually exclusive with c13_peaks)\n\
+           \"h1_peaks\":  [{\"shift_ppm\": 4.12, \"integral\": 2, \"multiplicity\": \"q\", \"j_hz\": [7.1]}], // optional rich 1H peaks\n\
+           \"c13_peaks\": [{\"shift_ppm\": 171.1, \"carbon_type\": \"C\"}],                      // optional rich 13C DEPT peaks (C|CH|CH2|CH3)\n\
+           \"hsqc\":      [{\"f2_ppm\": 4.12, \"f1_ppm\": 60.4, \"carbon_type\": \"CH2\"}],        // optional 2D (f2=1H, f1=13C; optional CH|CH2|CH3)\n\
            \"hmbc\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 171.1}],   // optional 2D (f2=1H, f1=13C)\n\
            \"cosy\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 1.26}],    // optional 2D (f2=1H, f1=1H)\n\
            \"noesy\":   [{\"f2_ppm\": 4.12, \"f1_ppm\": 1.26}],    // optional 2D (f2=1H, f1=1H)\n\
@@ -173,7 +221,7 @@ pub fn elucidate_usage() -> &'static str {
          \"exact_mass_da\": 88.05243,                          // optional monoisotopic mass filter (Da)\n\
          \"exact_mass_tol_da\": 0.005,                         // optional mass tolerance (Da, default: 0.005)\n\
          \"require_neutral\": false,                           // optional neutrality gate (default: false)\n\
-         \"beta\": 1.0,                                        // optional softmax inverse temperature (> 0)\n\
+         \"beta\": 0.47,                                       // optional softmax inverse temperature (> 0; dev-calibrated default: 0.47)\n\
          \"through_space_contacts\": {                         // optional per-SMILES 3D H-H contacts (Angstrom)\n\
            \"CCOC(=O)C\": [{\"atom_a\": 0, \"atom_b\": 1, \"distance_angstrom\": 2.4}]\n\
          }\n\
@@ -263,7 +311,7 @@ fn demo_synthetic_input(solvent: Option<&str>) -> Result<(ElucidateJsonInput, St
         exact_mass_da: None,
         exact_mass_tol_da: None,
         require_neutral: true,
-        beta: Some(1.0),
+        beta: None,
         through_space_contacts: None,
     };
     Ok((
@@ -308,6 +356,40 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         "  Entropy / top P:  H={:.3} bits, P_top={:.3}, degenerate={}",
         s.posterior_entropy_bits, s.top_candidate_posterior, s.is_degenerate
     );
+    let _ = writeln!(
+        out,
+        "  Verdict:          {}  (none_of_these_fit={}, p_none={:.3})",
+        s.verdict, s.none_of_these_fit, s.none_of_these_fit_prob
+    );
+    if s.none_of_these_fit {
+        if let Some(ref r) = s.none_of_these_fit_reason {
+            let _ = writeln!(out, "  WARNING:          {r}");
+        }
+    }
+    let _ = writeln!(out, "  Scope note:       {}", s.probability_scope_note);
+    if out_obj.critique.verdict
+        == nmr_core::chem_analyt::elucidation::ElucidationVerdict::ScaffoldRestartRequired
+    {
+        let _ = writeln!(out, "  Critique:         {}", out_obj.critique.summary);
+        if let Some(ref scaf) = out_obj.critique.banned_scaffold_signature {
+            let _ = writeln!(out, "  Excluded scaffold: {scaf} (suggestion only)");
+        }
+    }
+    if let Some(ref exp) = out_obj.expansion {
+        let trunc_note = if exp.truncated {
+            " [truncated=true: candidate cap reached]"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "  Isomer expansion: {} unique candidates generated ({} seed(s) rejected){trunc_note}",
+            exp.generated_count, exp.rejected_seed_count
+        );
+    }
+    for w in &out_obj.warnings {
+        let _ = writeln!(out, "  Warning:          {w}");
+    }
     let _ = writeln!(out, "  Summary:          {}", s.summary_note);
 
     let _ = writeln!(out, "\nRanked candidates ({}):", s.ranked_candidates.len());
@@ -318,9 +400,15 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         let c13_mae = c
             .c13_mae_ppm
             .map_or_else(|| "-".to_string(), |v| format!("{v:.2}"));
+        let move_tag = out_obj
+            .expansion
+            .as_ref()
+            .and_then(|e| e.provenance.get(&c.canonical_smiles))
+            .map(|p| format!("  [{} step={}]", p.move_kind, p.step))
+            .unwrap_or_default();
         let _ = writeln!(
             out,
-            "  #{} {} ({}, RDBE={:.1})  P={:.4}  cost={:.3}  1H_MAE={}  13C_MAE={}  matched={} miss={} spur={}",
+            "  #{} {} ({}, RDBE={:.1})  P={:.4}  cost={:.3}  1H_MAE={}  13C_MAE={}  matched={} miss={} spur={}{move_tag}",
             c.rank,
             c.canonical_smiles,
             c.formula,
@@ -333,6 +421,25 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
             c.missing_peaks,
             c.spurious_peaks
         );
+        if !c.evidence_breakdown.is_empty() {
+            for ev in &c.evidence_breakdown {
+                let note_suffix = ev
+                    .note
+                    .as_deref()
+                    .map_or_else(String::new, |n| format!("  ({n})"));
+                let _ = writeln!(
+                    out,
+                    "      evidence {:<16} raw={:.3}  w={:.2}  wcost={:.3}  dLL={:+.3}  n={}{}",
+                    ev.evidence_type,
+                    ev.raw_cost,
+                    ev.weight,
+                    ev.weighted_cost,
+                    ev.log_likelihood_delta,
+                    ev.evaluated_count,
+                    note_suffix
+                );
+            }
+        }
     }
 
     if !s.rejected_candidates.is_empty() {
@@ -366,6 +473,64 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
     out
 }
 
+fn collect_unknown_elucidate_fields(raw: &serde_json::Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(root) = raw.as_object() else {
+        return warnings;
+    };
+    for k in root.keys() {
+        if !matches!(
+            k.as_str(),
+            "candidates"
+                | "observed"
+                | "formula"
+                | "solvent"
+                | "mhz"
+                | "exact_mass_da"
+                | "exact_mass_tol_da"
+                | "require_neutral"
+                | "beta"
+                | "through_space_contacts"
+        ) {
+            warnings.push(format!("unknown top-level field '{k}' ignored"));
+        }
+    }
+    if let Some(obs) = root.get("observed").and_then(serde_json::Value::as_object) {
+        for k in obs.keys() {
+            if !matches!(
+                k.as_str(),
+                "h1_ppm"
+                    | "c13_ppm"
+                    | "h1_peaks"
+                    | "c13_peaks"
+                    | "hsqc"
+                    | "hmbc"
+                    | "cosy"
+                    | "noesy"
+                    | "roesy"
+            ) {
+                warnings.push(format!("unknown field 'observed.{k}' ignored"));
+            }
+        }
+        for spec in ["hsqc", "hmbc", "cosy", "noesy", "roesy"] {
+            if let Some(arr) = obs.get(spec).and_then(serde_json::Value::as_array) {
+                for (idx, item) in arr.iter().enumerate() {
+                    if let Some(pk) = item.as_object() {
+                        for k in pk.keys() {
+                            if !matches!(k.as_str(), "f2_ppm" | "f1_ppm" | "carbon_type") {
+                                warnings.push(format!(
+                                    "unknown field 'observed.{spec}[{idx}].{k}' ignored"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warnings
+}
+
 pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         println!("{}", elucidate_usage());
@@ -379,6 +544,12 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     let mut mhz_override: Option<f64> = None;
     let mut json_mode = false;
     let mut out_path: Option<PathBuf> = None;
+    let mut expand_isomers = false;
+    let mut max_expanded: usize = 64;
+    let mut max_steps: usize = 1;
+    let mut no_ring_shifts = false;
+    let mut no_linker_reversals = false;
+    let mut no_fg_swaps = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -406,6 +577,32 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
                 }
                 mhz_override = Some(val);
             }
+            "--expand-isomers" => expand_isomers = true,
+            "--max-expanded" => {
+                let raw = next_val(&mut i, flag)?;
+                let val: usize = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --max-expanded {raw:?}: {e}"))?;
+                if val == 0 || val > MAX_ELUCIDATE_CANDIDATES {
+                    return Err(format!(
+                        "invalid --max-expanded {val}: must be in 1..={MAX_ELUCIDATE_CANDIDATES}"
+                    ));
+                }
+                max_expanded = val;
+            }
+            "--max-steps" => {
+                let raw = next_val(&mut i, flag)?;
+                let val: usize = raw
+                    .parse()
+                    .map_err(|e| format!("invalid --max-steps {raw:?}: {e}"))?;
+                if !(1..=2).contains(&val) {
+                    return Err(format!("invalid --max-steps {val}: must be in 1..=2"));
+                }
+                max_steps = val;
+            }
+            "--no-ring-shifts" => no_ring_shifts = true,
+            "--no-linker-reversals" => no_linker_reversals = true,
+            "--no-fg-swaps" => no_fg_swaps = true,
             "--json" => json_mode = true,
             "-o" | "--out" => out_path = Some(PathBuf::from(next_val(&mut i, flag)?)),
             other => {
@@ -422,19 +619,22 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         return Err("pass only one of --demo or --input, not both".to_string());
     }
 
-    let (payload, source, synthetic_demo) = if demo {
+    let (payload, source, synthetic_demo, warnings) = if demo {
         let (p, src) = demo_synthetic_input(solvent_override.as_deref())?;
-        (p, src, true)
+        (p, src, true, Vec::new())
     } else if let Some(ref ip) = input_path {
         let raw = read_bounded_utf8(ip, MAX_ELUCIDATE_INPUT_BYTES, "elucidate JSON input")?;
-        let parsed: ElucidateJsonInput = serde_json::from_str(&raw)
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid elucidate JSON input '{}': {e}", ip.display()))?;
+        let warnings = collect_unknown_elucidate_fields(&val);
+        let parsed: ElucidateJsonInput = serde_json::from_value(val)
             .map_err(|e| format!("invalid elucidate JSON input '{}': {e}", ip.display()))?;
         let label = ip
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("input.json")
             .to_string();
-        (parsed, label, false)
+        (parsed, label, false, warnings)
     } else {
         return Err(format!(
             "missing input: supply --input <case.json> or --demo\n\n{}",
@@ -492,16 +692,61 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     payload.observed.validate_peak_counts()?;
     let observed = payload.observed.into_observed_spectra();
 
-    let session = run_elucidation_loop(
-        &payload.candidates,
-        &observed,
-        validation_spec.as_ref(),
-        &sim_cfg,
-        &score_cfg,
-        &sugg_cfg,
-        payload.through_space_contacts.as_ref(),
-    )
-    .map_err(|e| format!("elucidation failed: {e}"))?;
+    let (session, expansion) = if expand_isomers {
+        let exp_cfg = IsomerExpansionConfig {
+            max_candidates: max_expanded,
+            max_depth: max_steps,
+            enable_ring_position_shift: !no_ring_shifts,
+            enable_cross_ring_swap: true,
+            enable_linker_reversal: !no_linker_reversals,
+            enable_functional_group_swap: !no_fg_swaps,
+            require_neutral: payload.require_neutral,
+        };
+        let (exp_res, sess) = expand_and_rank_regioisomers(
+            &payload.candidates,
+            &observed,
+            validation_spec.as_ref(),
+            &exp_cfg,
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            payload.through_space_contacts.as_ref(),
+        )
+        .map_err(|e| format!("elucidation expansion failed: {e}"))?;
+        let mut provenance = BTreeMap::new();
+        for c in &exp_res.candidates {
+            provenance.insert(
+                c.canonical_smiles.clone(),
+                ExpansionProvenanceEntry {
+                    move_kind: c.move_kind.as_str().to_string(),
+                    parent_smiles: c.parent_smiles.clone(),
+                    step: c.depth,
+                },
+            );
+        }
+        (
+            sess,
+            Some(ElucidateExpansionSummary {
+                generated_count: exp_res.candidates.len(),
+                rejected_seed_count: exp_res.rejected_seed_count,
+                truncated: exp_res.truncated,
+                provenance,
+            }),
+        )
+    } else {
+        let sess = run_elucidation_loop(
+            &payload.candidates,
+            &observed,
+            validation_spec.as_ref(),
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            payload.through_space_contacts.as_ref(),
+        )
+        .map_err(|e| format!("elucidation failed: {e}"))?;
+        (sess, None)
+    };
+    let critique = diagnose_elucidation_residuals(&session);
 
     let output = ElucidateCliOutput {
         source,
@@ -510,6 +755,9 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         solvent,
         mhz,
         field_note: "forward shift simulation in ppm is field-independent",
+        warnings,
+        critique,
+        expansion,
         session,
     };
 

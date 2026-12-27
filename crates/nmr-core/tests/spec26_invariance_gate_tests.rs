@@ -92,11 +92,41 @@ fn predict_snaps(
         mode,
         ..Default::default()
     };
-    predict_nmr_with_options(mol, nucleus, Some(solvent), &opts)
-        .signals
-        .iter()
-        .map(SignalSnapshot::from)
-        .collect()
+    let mut raw = predict_nmr_with_options(mol, nucleus, Some(solvent), &opts).signals;
+    // Phase 38 (REQUEST_03 §1) intentionally splits non-equivalent terminal alkene `=CH2`
+    // signals around the predicted mean shift. Recombine matching `=CH2 (` pairs only for
+    // comparison against the frozen pre-Phase-38 invariance baselines so GNN/HOSE/ensemble
+    // mean-shift invariance remains strictly gated without mutating historical fixtures.
+    if nucleus == NmrNucleus::H1 {
+        let mut out: Vec<SignalSnapshot> = Vec::with_capacity(raw.len());
+        let mut used = vec![false; raw.len()];
+        for i in 0..raw.len() {
+            if used[i] {
+                continue;
+            }
+            if raw[i].group_label.starts_with("=CH2 (") {
+                if let Some(j) = (i + 1..raw.len()).find(|&k| {
+                    !used[k]
+                        && raw[k].group_label.starts_with("=CH2 (")
+                        && raw[k].atoms == raw[i].atoms
+                }) {
+                    used[i] = true;
+                    used[j] = true;
+                    let mut merged = SignalSnapshot::from(&raw[i]);
+                    merged.shift_ppm = 0.5 * (raw[i].shift_ppm + raw[j].shift_ppm);
+                    merged.nuclei = raw[i].nuclei + raw[j].nuclei;
+                    out.push(merged);
+                    continue;
+                }
+            }
+            used[i] = true;
+            out.push(SignalSnapshot::from(&raw[i]));
+        }
+        let _ = raw.drain(..);
+        out
+    } else {
+        raw.iter().map(SignalSnapshot::from).collect()
+    }
 }
 
 fn canonical_edges(f: &NmrGraphFeatures) -> BTreeMap<[usize; 2], Vec<f32>> {

@@ -553,3 +553,41 @@ fn elucidation_source_has_no_emojis_and_clean_provenance() {
         "elucidation_panel.rs must not contain emoji characters"
     );
 }
+
+#[test]
+fn t38_3_gui_expand_regioisomers_and_critique_banner() {
+    let ctx = egui::Context::default();
+    let mut st = ElucidationPanelState::new();
+    st.active_tab = ElucidationTab::Loop;
+    st.candidates_text = "Cc1ccc(O)cc1".to_string();
+    st.h1_shifts_text = "7.01, 6.72, 2.26".to_string();
+    st.c13_shifts_text = "153.4, 130.1, 130.0, 115.2, 20.5".to_string();
+    st.expand_isomers = true;
+    st.expand_max_candidates = 16;
+    st.run_loop();
+    assert!(st.loop_error.is_none(), "{:?}", st.loop_error);
+    assert!(st.expansion_result.as_ref().unwrap().candidates.len() >= 3);
+
+    let out = run_frame(&ctx, |ui| {
+        let _ = render_elucidation_panel(ui, &mut st);
+    });
+    let txt = collect_texts(&out.shapes).join("\n");
+    assert!(txt.contains("Expand Regioisomers"), "{txt}");
+    assert!(txt.contains("Ring Shift"), "{txt}");
+
+    // Mismatched spectrum surfaces ScaffoldRestartRequired + banned Murcko scaffold
+    st.expand_isomers = false;
+    st.candidates_text = "CCCC".to_string();
+    st.h1_shifts_text = "7.85, 7.62, 7.48, 10.02".to_string();
+    st.c13_shifts_text = "192.4, 136.2, 134.5, 129.8".to_string();
+    st.run_loop();
+    let out_bad = run_frame(&ctx, |ui| {
+        let _ = render_elucidation_panel(ui, &mut st);
+    });
+    let bad_txt = collect_texts(&out_bad.shapes).join("\n");
+    assert!(
+        bad_txt.contains("Suggested excluded Murcko scaffold (expand regioisomers first): ACYCLIC"),
+        "{bad_txt}"
+    );
+    assert!(bad_txt.contains("Scaffold restart required"), "{bad_txt}");
+}

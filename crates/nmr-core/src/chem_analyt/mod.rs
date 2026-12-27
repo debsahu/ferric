@@ -16,6 +16,7 @@ pub mod conformer_shifts;
 pub mod elucidation;
 pub mod familiarity;
 pub mod heteronuclei_nmrexp;
+pub mod isomer_search;
 pub mod iupac_naming;
 pub mod jcamp_spec1d;
 pub mod mass_props;

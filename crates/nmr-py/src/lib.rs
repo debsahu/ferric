@@ -14,10 +14,15 @@ use nmr_core::chem_analyt::conformer_gen::{
     self, conformer_to_sdf_block, conformer_to_xyz, ConformerGenConfig,
 };
 use nmr_core::chem_analyt::conformer_shifts::compute_boltzmann_weights;
+use nmr_core::chem_analyt::elucidation::{
+    self, CandidateValidationSpec, ForwardSimulationConfig, ObservedSpectra, ScoringConfig,
+    SuggestionConfig,
+};
 use nmr_core::chem_analyt::familiarity::SignalFamiliarity;
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     self, HeteroNucleus, HeteroPredictorMode, HeteroShiftPrediction,
 };
+use nmr_core::chem_analyt::isomer_search::{self, IsomerExpansionConfig};
 use nmr_core::chem_analyt::nmr_predict::{
     self, NmrNucleus, NmrPredictOptions, NmrPrediction, NmrSignal,
 };
@@ -1850,6 +1855,258 @@ fn read_nef(py: Python<'_>, path_or_text: &Bound<'_, PyAny>) -> PyResult<PyObjec
 #[allow(dead_code)]
 fn _assert_xeasy_peak_type(_: &XeasyPeak) {}
 
+/// Run the closed-loop small-molecule CASE elucidation engine with optional rich `1H`
+/// (`integral`, `multiplicity`, `j_hz`), DEPT/HSQC `carbon_type`, regioisomer expansion,
+/// and Murcko scaffold residual critique.
+#[pyfunction]
+#[pyo3(signature = (
+    candidates,
+    observed,
+    formula=None,
+    solvent="CDCl3",
+    require_neutral=false,
+    beta=None,
+    expand_isomers=false,
+    max_expanded=64,
+    max_steps=1,
+    allow_ring_shifts=true,
+    allow_linker_reversals=true,
+    allow_fg_swaps=true,
+))]
+#[allow(clippy::too_many_arguments)]
+fn elucidate_structure(
+    py: Python<'_>,
+    candidates: Vec<String>,
+    observed: &Bound<'_, PyDict>,
+    formula: Option<String>,
+    solvent: &str,
+    require_neutral: bool,
+    beta: Option<f64>,
+    expand_isomers: bool,
+    max_expanded: usize,
+    max_steps: usize,
+    allow_ring_shifts: bool,
+    allow_linker_reversals: bool,
+    allow_fg_swaps: bool,
+) -> PyResult<PyObject> {
+    if expand_isomers && (max_expanded == 0 || max_expanded > 256) {
+        return Err(PyValueError::new_err("max_expanded must be in 1..=256"));
+    }
+    if expand_isomers && !(1..=2).contains(&max_steps) {
+        return Err(PyValueError::new_err("max_steps must be in 1..=2"));
+    }
+    let json_mod = py.import_bound("json")?;
+    let obs_json_str: String = json_mod.call_method1("dumps", (observed,))?.extract()?;
+    let obs_val: Value = serde_json::from_str(&obs_json_str)
+        .map_err(|e| PyValueError::new_err(format!("invalid observed spectra: {e}")))?;
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(obs_obj) = obs_val.as_object() {
+        for k in obs_obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "h1_ppm"
+                    | "c13_ppm"
+                    | "h1_peaks"
+                    | "c13_peaks"
+                    | "hsqc"
+                    | "hmbc"
+                    | "cosy"
+                    | "noesy"
+                    | "roesy"
+            ) {
+                warnings.push(format!("unknown field 'observed.{k}' ignored"));
+            }
+        }
+        for spec in ["hsqc", "hmbc", "cosy", "noesy", "roesy"] {
+            if let Some(arr) = obs_obj.get(spec).and_then(Value::as_array) {
+                for (idx, item) in arr.iter().enumerate() {
+                    if let Some(pk) = item.as_object() {
+                        for k in pk.keys() {
+                            if !matches!(k.as_str(), "f2_ppm" | "f1_ppm" | "carbon_type") {
+                                warnings.push(format!(
+                                    "unknown field 'observed.{spec}[{idx}].{k}' ignored"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let obs: ObservedSpectra = serde_json::from_value(obs_val)
+        .map_err(|e| PyValueError::new_err(format!("invalid observed spectra: {e}")))?;
+    let sol_owned = solvent.trim().to_string();
+    let val = run_released(py, move || {
+        let sim_cfg = ForwardSimulationConfig {
+            solvent: (!sol_owned.is_empty()).then_some(sol_owned),
+            ..ForwardSimulationConfig::default()
+        };
+        let mut score_cfg = ScoringConfig::default();
+        if let Some(b) = beta {
+            score_cfg.beta = b;
+        }
+        let sugg_cfg = SuggestionConfig::default();
+        let spec = if formula.is_some() || require_neutral {
+            Some(CandidateValidationSpec {
+                expected_formula: formula,
+                expected_exact_mass_da: None,
+                exact_mass_tol_da: None,
+                require_neutral,
+            })
+        } else {
+            None
+        };
+        let (session, expansion_opt) = if expand_isomers {
+            let exp_cfg = IsomerExpansionConfig {
+                max_candidates: max_expanded,
+                max_depth: max_steps,
+                enable_ring_position_shift: allow_ring_shifts,
+                enable_cross_ring_swap: true,
+                enable_linker_reversal: allow_linker_reversals,
+                enable_functional_group_swap: allow_fg_swaps,
+                require_neutral,
+            };
+            let (exp_res, sess) = isomer_search::expand_and_rank_regioisomers(
+                &candidates,
+                &obs,
+                spec.as_ref(),
+                &exp_cfg,
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+                None,
+            )
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+            let mut prov = serde_json::Map::new();
+            for c in &exp_res.candidates {
+                prov.insert(
+                    c.canonical_smiles.clone(),
+                    serde_json::json!({
+                        "move_kind": c.move_kind.as_str(),
+                        "parent_smiles": c.parent_smiles,
+                        "step": c.depth,
+                    }),
+                );
+            }
+            (
+                sess,
+                Some(serde_json::json!({
+                    "generated_count": exp_res.candidates.len(),
+                    "rejected_seed_count": exp_res.rejected_seed_count,
+                    "truncated": exp_res.truncated,
+                    "provenance": prov,
+                })),
+            )
+        } else {
+            let sess = elucidation::run_elucidation_loop(
+                &candidates,
+                &obs,
+                spec.as_ref(),
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+                None,
+            )
+            .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+            (sess, None)
+        };
+        let critique = isomer_search::diagnose_elucidation_residuals(&session);
+        let mut out_val = serde_json::to_value(&session)
+            .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?;
+        if let Value::Object(ref mut obj) = out_val {
+            obj.insert(
+                "warnings".to_string(),
+                serde_json::to_value(&warnings)
+                    .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?,
+            );
+            obj.insert(
+                "critique".to_string(),
+                serde_json::to_value(&critique)
+                    .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?,
+            );
+            if let Some(exp_v) = expansion_opt {
+                obj.insert("expansion".to_string(), exp_v);
+            }
+        }
+        Ok(out_val)
+    })?;
+    json_to_py(py, &val)
+}
+
+/// Expand seed SMILES into exact-formula, valence-valid constitutional isomers.
+#[pyfunction]
+#[pyo3(signature = (
+    seeds,
+    max_candidates=64,
+    max_steps=1,
+    allow_ring_shifts=true,
+    allow_linker_reversals=true,
+    allow_fg_swaps=true,
+    formula=None,
+    require_neutral=true,
+))]
+#[allow(clippy::too_many_arguments)]
+fn enumerate_regioisomers(
+    py: Python<'_>,
+    seeds: Vec<String>,
+    max_candidates: usize,
+    max_steps: usize,
+    allow_ring_shifts: bool,
+    allow_linker_reversals: bool,
+    allow_fg_swaps: bool,
+    formula: Option<String>,
+    require_neutral: bool,
+) -> PyResult<PyObject> {
+    if seeds.is_empty() {
+        return Err(PyValueError::new_err("seeds must not be empty"));
+    }
+    if max_candidates == 0 || max_candidates > 256 {
+        return Err(PyValueError::new_err("max_candidates must be in 1..=256"));
+    }
+    if !(1..=2).contains(&max_steps) {
+        return Err(PyValueError::new_err("max_steps must be in 1..=2"));
+    }
+    let val = run_released(py, move || {
+        let cfg = IsomerExpansionConfig {
+            max_candidates,
+            max_depth: max_steps,
+            enable_ring_position_shift: allow_ring_shifts,
+            enable_cross_ring_swap: true,
+            enable_linker_reversal: allow_linker_reversals,
+            enable_functional_group_swap: allow_fg_swaps,
+            require_neutral,
+        };
+        let spec = if formula.is_some() || require_neutral {
+            Some(CandidateValidationSpec {
+                expected_formula: formula,
+                expected_exact_mass_da: None,
+                exact_mass_tol_da: None,
+                require_neutral,
+            })
+        } else {
+            None
+        };
+        let res = isomer_search::enumerate_regioisomers(&seeds, spec.as_ref(), &cfg);
+        serde_json::to_value(&res)
+            .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))
+    })?;
+    json_to_py(py, &val)
+}
+
+/// Extract the Bemis-Murcko scaffold canonical SMILES (`"ACYCLIC"` when ringless).
+#[pyfunction]
+fn extract_murcko_scaffold(py: Python<'_>, smiles: &str) -> PyResult<String> {
+    let trimmed = smiles.trim().to_string();
+    if trimmed.is_empty() {
+        return Err(PyValueError::new_err("SMILES string must not be empty"));
+    }
+    run_released(py, move || {
+        let mol = AnalytMol::from_smiles(&trimmed)
+            .map_err(|e| PyValueError::new_err(format!("invalid SMILES '{trimmed}': {e}")))?;
+        Ok(isomer_search::extract_murcko_scaffold_smiles(&mol))
+    })
+}
+
 /// Pure-Rust Python bindings for FERRIC (`nmr-core`).
 #[pymodule]
 fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1857,6 +2114,9 @@ fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(predict_small_molecule_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(predict_heteronucleus_shifts, m)?)?;
+    m.add_function(wrap_pyfunction!(elucidate_structure, m)?)?;
+    m.add_function(wrap_pyfunction!(enumerate_regioisomers, m)?)?;
+    m.add_function(wrap_pyfunction!(extract_murcko_scaffold, m)?)?;
     m.add_function(wrap_pyfunction!(generate_conformers, m)?)?;
     m.add_function(wrap_pyfunction!(predict_protein_coil_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(pick_peaks_2d, m)?)?;

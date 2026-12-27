@@ -300,6 +300,122 @@ fn test_elucidate_help_demo_input_nitro_rejections_and_guards() {
 }
 
 #[test]
+fn test_phase38_s2_elucidate_cli_rich_evidence_and_rejections() {
+    let tmp = TempDir::new("elucidate_p38_s2");
+    let rich_path = tmp.path.join("rich.json");
+    fs::write(
+        &rich_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCOC(=O)C", "CCC(=O)OC"],
+            "observed": {
+                "h1_peaks": [
+                    { "shift_ppm": 4.12, "integral": 20.0, "multiplicity": "q", "j_hz": [7.0] },
+                    { "shift_ppm": 2.04, "integral": 30.0, "multiplicity": "s" },
+                    { "shift_ppm": 1.26, "integral": 30.0, "multiplicity": "t", "j_hz": [7.0] }
+                ],
+                "c13_peaks": [
+                    { "shift_ppm": 171.1, "carbon_type": "C" },
+                    { "shift_ppm": 60.4, "carbon_type": "CH2" },
+                    { "shift_ppm": 21.0, "carbon_type": "CH3" },
+                    { "shift_ppm": 14.2, "carbon_type": "CH3" }
+                ],
+                "hsqc": [
+                    { "f2_ppm": 4.12, "f1_ppm": 60.4, "carbon_type": "CH2" }
+                ]
+            },
+            "formula": "C4H8O2"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ok = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--input",
+            rich_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rich elucidate");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let j: Value = serde_json::from_slice(&ok.stdout).expect("parse json");
+    let top = &j["session"]["ranked_candidates"][0];
+    assert_eq!(top["canonical_smiles"], "CCOC(C)=O");
+    let bd = top["evidence_breakdown"].as_array().unwrap();
+    let types: Vec<&str> = bd
+        .iter()
+        .filter_map(|e| e["evidence_type"].as_str())
+        .collect();
+    for t in [
+        "h1_shift",
+        "c13_shift",
+        "hsqc",
+        "h1_integration",
+        "h1_multiplicity",
+        "h1_j_coupling",
+        "carbon_type",
+    ] {
+        assert!(types.contains(&t), "missing {t} in {types:?}");
+    }
+    let ctype_ev = bd
+        .iter()
+        .find(|e| e["evidence_type"] == "carbon_type")
+        .unwrap();
+    assert!(ctype_ev["note"]
+        .as_str()
+        .unwrap()
+        .contains("double-counting"));
+
+    // Reject quaternary C on HSQC
+    let bad_path = tmp.path.join("bad_hsqc.json");
+    fs::write(
+        &bad_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCOC(=O)C"],
+            "observed": { "hsqc": [{ "f2_ppm": 4.1, "f1_ppm": 171.1, "carbon_type": "C" }] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad = Command::new(ferric_bin())
+        .args(["elucidate", "--input", bad_path.to_str().unwrap()])
+        .output()
+        .expect("run bad hsqc");
+    assert!(!bad.status.success());
+
+    // Phase 38 §3: mismatched pool triggers none_of_these_fit + scaffold_restart_required
+    let nof_path = tmp.path.join("nof.json");
+    fs::write(
+        &nof_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCCC", "CC(C)C"],
+            "observed": {
+                "h1_ppm": [7.85, 7.62, 7.48, 7.41, 10.02],
+                "c13_ppm": [192.4, 136.2, 134.5, 129.8, 129.1]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let nof_out = Command::new(ferric_bin())
+        .args(["elucidate", "--input", nof_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run nof elucidate");
+    assert!(nof_out.status.success());
+    let nj: Value = serde_json::from_slice(&nof_out.stdout).expect("parse nof json");
+    assert_eq!(nj["session"]["none_of_these_fit"], true);
+    assert_eq!(nj["session"]["verdict"], "scaffold_restart_required");
+    assert!(nj["session"]["probability_scope_note"]
+        .as_str()
+        .unwrap()
+        .contains("relative to the supplied candidate pool"));
+}
+
+#[test]
 fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader() {
     let tmp = TempDir::new("heteronuclei");
 
