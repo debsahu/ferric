@@ -1472,3 +1472,34 @@ def test_r7_varian_vendor_si_caps_infer_and_cas(tmp_path: Path):
             ],
         )
 
+
+def test_elucidate_structure_rich_evidence():
+    res = ferric_nmr.elucidate_structure(
+        ["CCOC(=O)C", "CCC(=O)OC"],
+        {
+            "h1_peaks": [
+                {"shift_ppm": 4.12, "integral": 2.0, "multiplicity": "q", "j_hz": [7.0]},
+                {"shift_ppm": 2.04, "integral": 3.0, "multiplicity": "s"},
+                {"shift_ppm": 1.26, "integral": 3.0, "multiplicity": "t", "j_hz": [7.0]},
+            ],
+            "c13_peaks": [
+                {"shift_ppm": 171.1, "carbon_type": "C"},
+                {"shift_ppm": 60.4, "carbon_type": "CH2"},
+                {"shift_ppm": 21.0, "carbon_type": "CH3"},
+                {"shift_ppm": 14.2, "carbon_type": "CH3"},
+            ],
+            "hsqc": [{"f2_ppm": 4.12, "f1_ppm": 60.4, "carbon_type": "CH2"}],
+        },
+        formula="C4H8O2",
+    )
+    top = res["ranked_candidates"][0]
+    assert top["canonical_smiles"] == "CCOC(C)=O"
+    ev_types = {e["evidence_type"] for e in top["evidence_breakdown"]}
+    assert {"h1_integration", "h1_multiplicity", "h1_j_coupling", "carbon_type"} <= ev_types
+
+    with pytest.raises(ValueError):
+        ferric_nmr.elucidate_structure(
+            ["CCOC(=O)C"],
+            {"hsqc": [{"f2_ppm": 4.12, "f1_ppm": 171.1, "carbon_type": "C"}]},
+        )
+

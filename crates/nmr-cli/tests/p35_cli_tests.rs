@@ -300,6 +300,95 @@ fn test_elucidate_help_demo_input_nitro_rejections_and_guards() {
 }
 
 #[test]
+fn test_phase38_s2_elucidate_cli_rich_evidence_and_rejections() {
+    let tmp = TempDir::new("elucidate_p38_s2");
+    let rich_path = tmp.path.join("rich.json");
+    fs::write(
+        &rich_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCOC(=O)C", "CCC(=O)OC"],
+            "observed": {
+                "h1_peaks": [
+                    { "shift_ppm": 4.12, "integral": 20.0, "multiplicity": "q", "j_hz": [7.0] },
+                    { "shift_ppm": 2.04, "integral": 30.0, "multiplicity": "s" },
+                    { "shift_ppm": 1.26, "integral": 30.0, "multiplicity": "t", "j_hz": [7.0] }
+                ],
+                "c13_peaks": [
+                    { "shift_ppm": 171.1, "carbon_type": "C" },
+                    { "shift_ppm": 60.4, "carbon_type": "CH2" },
+                    { "shift_ppm": 21.0, "carbon_type": "CH3" },
+                    { "shift_ppm": 14.2, "carbon_type": "CH3" }
+                ],
+                "hsqc": [
+                    { "f2_ppm": 4.12, "f1_ppm": 60.4, "carbon_type": "CH2" }
+                ]
+            },
+            "formula": "C4H8O2"
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let ok = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--input",
+            rich_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run rich elucidate");
+    assert!(
+        ok.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    let j: Value = serde_json::from_slice(&ok.stdout).expect("parse json");
+    let top = &j["session"]["ranked_candidates"][0];
+    assert_eq!(top["canonical_smiles"], "CCOC(C)=O");
+    let bd = top["evidence_breakdown"].as_array().unwrap();
+    let types: Vec<&str> = bd
+        .iter()
+        .filter_map(|e| e["evidence_type"].as_str())
+        .collect();
+    for t in [
+        "h1_shift",
+        "c13_shift",
+        "hsqc",
+        "h1_integration",
+        "h1_multiplicity",
+        "h1_j_coupling",
+        "carbon_type",
+    ] {
+        assert!(types.contains(&t), "missing {t} in {types:?}");
+    }
+    let ctype_ev = bd
+        .iter()
+        .find(|e| e["evidence_type"] == "carbon_type")
+        .unwrap();
+    assert!(ctype_ev["note"]
+        .as_str()
+        .unwrap()
+        .contains("double-counting"));
+
+    // Reject quaternary C on HSQC
+    let bad_path = tmp.path.join("bad_hsqc.json");
+    fs::write(
+        &bad_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCOC(=O)C"],
+            "observed": { "hsqc": [{ "f2_ppm": 4.1, "f1_ppm": 171.1, "carbon_type": "C" }] }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let bad = Command::new(ferric_bin())
+        .args(["elucidate", "--input", bad_path.to_str().unwrap()])
+        .output()
+        .expect("run bad hsqc");
+    assert!(!bad.status.success());
+}
+
+#[test]
 fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader() {
     let tmp = TempDir::new("heteronuclei");
 

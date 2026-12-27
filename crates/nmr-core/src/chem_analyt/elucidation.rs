@@ -12,6 +12,10 @@
 //! - Shannon, C. E., *Bell Syst. Tech. J.* **1948**, 27, 379–423; Lindley, D. V.,
 //!   *Ann. Math. Stat.* **1956**, 27, 986–1005 (expected mutual information gain in bits
 //!   for optimal 2D NMR experiment selection).
+//! - Doddrell, D. M., Pegg, D. T. & Bendall, M. R., *J. Magn. Reson.* **1982**, 48, 323–327
+//!   (DEPT-135 carbon multiplicity phase: `CH`/`CH3` positive, `CH2` negative, `C` absent).
+//! - Huber, P. J., *Ann. Math. Stat.* **1964**, 35, 73–101 (robust bounded/capped loss terms
+//!   for overlap, exchange broadening, and noisy peak evidence).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -425,6 +429,178 @@ pub struct ThroughSpaceContact {
     pub distance_angstrom: f64,
 }
 
+/// Carbon multiplicity class from DEPT-135 or edited-HSQC experiments
+/// (Doddrell, Pegg & Bendall, *J. Magn. Reson.* **1982**, 48, 323–327).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+pub enum CarbonType {
+    C,
+    CH,
+    CH2,
+    CH3,
+}
+
+impl CarbonType {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::C => "C",
+            Self::CH => "CH",
+            Self::CH2 => "CH2",
+            Self::CH3 => "CH3",
+        }
+    }
+
+    /// Strict case-insensitive parser accepting only `C`, `CH`, `CH2`, or `CH3`.
+    pub fn parse(raw: &str) -> Result<Self, ElucidationError> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "C" => Ok(Self::C),
+            "CH" => Ok(Self::CH),
+            "CH2" => Ok(Self::CH2),
+            "CH3" => Ok(Self::CH3),
+            other => Err(ElucidationError::InvalidInput {
+                message: format!("invalid carbon_type '{other}': expected one of C, CH, CH2, CH3"),
+            }),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CarbonType {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let raw = String::deserialize(deserializer)?;
+        CarbonType::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+impl fmt::Display for CarbonType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Canonical parsed representation of a `1H` NMR multiplet descriptor.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ParsedMultiplicity {
+    pub normalized: String,
+    pub is_multiplet: bool,
+    pub is_broad: bool,
+    /// Splitting orders (`2` = doublet, `3` = triplet, `4` = quartet, ...); empty for `s`/`br`/`m`.
+    pub orders: Vec<usize>,
+}
+
+/// Strictly parse an ACS-style `1H` multiplicity token (`s`, `d`, `t`, `q`, `quin`/`quint`/`p`,
+/// `sext`/`sx`, `sept`/`sp`, `oct`, `non`, compound `dd`/`dt`/`ddt`/etc., `br`/`br s`/`br d`/etc.,
+/// or `m`). Rejects empty or unrecognized strings with [`ElucidationError::InvalidInput`].
+pub fn parse_h1_multiplicity(raw: &str) -> Result<ParsedMultiplicity, ElucidationError> {
+    let norm = raw
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    if norm.is_empty() {
+        return Err(ElucidationError::InvalidInput {
+            message: "empty 1H multiplicity string".to_string(),
+        });
+    }
+    let (is_broad, body) = if norm == "br" || norm == "broad" {
+        return Ok(ParsedMultiplicity {
+            normalized: "br".to_string(),
+            is_multiplet: false,
+            is_broad: true,
+            orders: Vec::new(),
+        });
+    } else if let Some(rest) = norm
+        .strip_prefix("br ")
+        .or_else(|| norm.strip_prefix("broad "))
+    {
+        (true, rest.trim())
+    } else {
+        (false, norm.as_str())
+    };
+
+    if body.is_empty() || body.contains(' ') {
+        return Err(ElucidationError::InvalidInput {
+            message: format!("invalid 1H multiplicity '{raw}'"),
+        });
+    }
+    if body == "m" {
+        return Ok(ParsedMultiplicity {
+            normalized: if is_broad { "br m" } else { "m" }.to_string(),
+            is_multiplet: true,
+            is_broad,
+            orders: Vec::new(),
+        });
+    }
+    if body == "s" {
+        return Ok(ParsedMultiplicity {
+            normalized: if is_broad { "br s" } else { "s" }.to_string(),
+            is_multiplet: false,
+            is_broad,
+            orders: Vec::new(),
+        });
+    }
+
+    let mut orders = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        if let Some(r) = rest.strip_prefix("quint") {
+            orders.push(5);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("quin") {
+            orders.push(5);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("sext") {
+            orders.push(6);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("sept") {
+            orders.push(7);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("oct") {
+            orders.push(8);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("non") {
+            orders.push(9);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("sx") {
+            orders.push(6);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("sp") {
+            orders.push(7);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('d') {
+            orders.push(2);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('t') {
+            orders.push(3);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('q') {
+            orders.push(4);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix('p') {
+            orders.push(5);
+            rest = r;
+        } else {
+            return Err(ElucidationError::InvalidInput {
+                message: format!(
+                    "invalid 1H multiplicity '{raw}': unrecognized token near '{rest}'"
+                ),
+            });
+        }
+    }
+
+    Ok(ParsedMultiplicity {
+        normalized: if is_broad {
+            format!("br {body}")
+        } else {
+            body.to_string()
+        },
+        is_multiplet: false,
+        is_broad,
+        orders,
+    })
+}
+
 /// One simulated 1D NMR resonance peak.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SimulatedPeak1D {
@@ -436,6 +612,12 @@ pub struct SimulatedPeak1D {
     pub group_label: String,
     pub multiplicity: String,
     pub source: ShiftSource,
+    #[serde(default)]
+    pub j_hz: Vec<f64>,
+    #[serde(default)]
+    pub broad: bool,
+    #[serde(default)]
+    pub carbon_type: Option<CarbonType>,
 }
 
 /// One simulated 2D NMR correlation cross-peak.
@@ -806,11 +988,33 @@ pub fn simulate_candidate_spectra(
     })
 }
 
+/// One rich experimental `1H` NMR peak with optional integration, multiplicity, and `J` couplings.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ObservedH1Peak {
+    pub shift_ppm: f64,
+    #[serde(default)]
+    pub integral: Option<f64>,
+    #[serde(default)]
+    pub multiplicity: Option<String>,
+    #[serde(default)]
+    pub j_hz: Option<Vec<f64>>,
+}
+
+/// One rich experimental `13C` NMR peak with optional DEPT/multiplicity carbon type.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ObservedC13Peak {
+    pub shift_ppm: f64,
+    #[serde(default)]
+    pub carbon_type: Option<CarbonType>,
+}
+
 /// Experimental 2D cross-peak `(f2_ppm, f1_ppm)` observed in a spectrum.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ObservedCrossPeak2D {
     pub f2_ppm: f64,
     pub f1_ppm: f64,
+    #[serde(default)]
+    pub carbon_type: Option<CarbonType>,
 }
 
 /// Collection of acquired experimental 1D/2D peak lists (`None` = not acquired).
@@ -818,6 +1022,10 @@ pub struct ObservedCrossPeak2D {
 pub struct ObservedSpectra {
     pub h1_ppm: Option<Vec<f64>>,
     pub c13_ppm: Option<Vec<f64>>,
+    #[serde(default)]
+    pub h1_peaks: Option<Vec<ObservedH1Peak>>,
+    #[serde(default)]
+    pub c13_peaks: Option<Vec<ObservedC13Peak>>,
     pub hsqc: Option<Vec<ObservedCrossPeak2D>>,
     pub hmbc: Option<Vec<ObservedCrossPeak2D>>,
     pub cosy: Option<Vec<ObservedCrossPeak2D>>,
@@ -829,10 +1037,10 @@ impl ObservedSpectra {
     /// List of experiments for which observed peak lists were supplied.
     pub fn acquired_experiments(&self) -> Vec<ElucidationExperimentKind> {
         let mut out = Vec::new();
-        if self.h1_ppm.is_some() {
+        if self.h1_ppm.is_some() || self.h1_peaks.is_some() {
             out.push(ElucidationExperimentKind::H1);
         }
-        if self.c13_ppm.is_some() {
+        if self.c13_ppm.is_some() || self.c13_peaks.is_some() {
             out.push(ElucidationExperimentKind::C13);
         }
         if self.hsqc.is_some() {
@@ -864,6 +1072,94 @@ impl ObservedSpectra {
             ElucidationExperimentKind::H1 | ElucidationExperimentKind::C13 => None,
         }
     }
+}
+
+/// Strictly validate all observed peak fields (fail closed with [`ElucidationError::InvalidInput`]).
+pub fn validate_observed_spectra(observed: &ObservedSpectra) -> Result<(), ElucidationError> {
+    if observed.h1_ppm.is_some() && observed.h1_peaks.is_some() {
+        return Err(ElucidationError::InvalidInput {
+            message: "supply either observed.h1_ppm or observed.h1_peaks, not both".to_string(),
+        });
+    }
+    if observed.c13_ppm.is_some() && observed.c13_peaks.is_some() {
+        return Err(ElucidationError::InvalidInput {
+            message: "supply either observed.c13_ppm or observed.c13_peaks, not both".to_string(),
+        });
+    }
+    if let Some(ref ps) = observed.h1_ppm {
+        if ps.iter().any(|v| !v.is_finite()) {
+            return Err(ElucidationError::InvalidInput {
+                message: "observed.h1_ppm contains a non-finite shift".to_string(),
+            });
+        }
+    }
+    if let Some(ref ps) = observed.c13_ppm {
+        if ps.iter().any(|v| !v.is_finite()) {
+            return Err(ElucidationError::InvalidInput {
+                message: "observed.c13_ppm contains a non-finite shift".to_string(),
+            });
+        }
+    }
+    if let Some(ref ps) = observed.h1_peaks {
+        for (idx, p) in ps.iter().enumerate() {
+            if !p.shift_ppm.is_finite() {
+                return Err(ElucidationError::InvalidInput {
+                    message: format!("observed.h1_peaks[{idx}].shift_ppm must be finite"),
+                });
+            }
+            if let Some(integ) = p.integral {
+                if !integ.is_finite() || integ <= 0.0 {
+                    return Err(ElucidationError::InvalidInput {
+                        message: format!(
+                            "observed.h1_peaks[{idx}].integral must be finite and > 0 (got {integ})"
+                        ),
+                    });
+                }
+            }
+            if let Some(ref mult) = p.multiplicity {
+                parse_h1_multiplicity(mult)?;
+            }
+            if let Some(ref js) = p.j_hz {
+                for (ji, &j) in js.iter().enumerate() {
+                    if !j.is_finite() || j < 0.0 {
+                        return Err(ElucidationError::InvalidInput {
+                            message: format!(
+                                "observed.h1_peaks[{idx}].j_hz[{ji}] must be finite and >= 0 (got {j})"
+                            ),
+                        });
+                    }
+                }
+            }
+        }
+    }
+    if let Some(ref ps) = observed.c13_peaks {
+        for (idx, p) in ps.iter().enumerate() {
+            if !p.shift_ppm.is_finite() {
+                return Err(ElucidationError::InvalidInput {
+                    message: format!("observed.c13_peaks[{idx}].shift_ppm must be finite"),
+                });
+            }
+        }
+    }
+    for exp in ElucidationExperimentKind::ALL_2D {
+        if let Some(ps) = observed.peaks_2d(exp) {
+            for (idx, p) in ps.iter().enumerate() {
+                if !p.f2_ppm.is_finite() || !p.f1_ppm.is_finite() {
+                    return Err(ElucidationError::InvalidInput {
+                        message: format!("observed {exp}[{idx}] contains non-finite f2_ppm/f1_ppm"),
+                    });
+                }
+                if exp == ElucidationExperimentKind::Hsqc && p.carbon_type == Some(CarbonType::C) {
+                    return Err(ElucidationError::InvalidInput {
+                        message: format!(
+                            "observed.hsqc[{idx}].carbon_type cannot be quaternary 'C' (HSQC requires a directly attached proton)"
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Exact global-minimum bipartite assignment result with dummy missing/spurious slots.
@@ -1024,6 +1320,23 @@ pub struct ExperimentMatchScore {
     pub residuals_2d: Vec<PeakResidual2D>,
 }
 
+fn default_evidence_weight() -> f64 {
+    0.5
+}
+
+/// Per-evidence-type contribution record surfaced on [`ElucidationCandidateScore`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvidenceContribution {
+    pub evidence_type: String,
+    pub raw_cost: f64,
+    pub weight: f64,
+    pub weighted_cost: f64,
+    pub log_likelihood_delta: f64,
+    pub evaluated_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
 /// Parameters controlling peak matching tolerances, penalties, and likelihood weights.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoringConfig {
@@ -1040,6 +1353,18 @@ pub struct ScoringConfig {
     pub weight_cosy: f64,
     pub weight_noesy: f64,
     pub weight_roesy: f64,
+    /// Soft evidence weight for `1H` integration (initial default `0.5`; Phase 38 §3 fits on dev).
+    #[serde(default = "default_evidence_weight")]
+    pub weight_h1_integration: f64,
+    /// Soft evidence weight for `1H` multiplicity (initial default `0.5`; Phase 38 §3 fits on dev).
+    #[serde(default = "default_evidence_weight")]
+    pub weight_h1_multiplicity: f64,
+    /// Soft evidence weight for `1H` `J` couplings (initial default `0.5`; Phase 38 §3 fits on dev).
+    #[serde(default = "default_evidence_weight")]
+    pub weight_h1_j_coupling: f64,
+    /// Soft evidence weight for DEPT/HSQC carbon type (initial default `0.5`; Phase 38 §3 fits on dev).
+    #[serde(default = "default_evidence_weight")]
+    pub weight_carbon_type: f64,
     /// Inverse temperature scaling log-likelihood before softmax posterior normalization.
     pub beta: f64,
 }
@@ -1060,6 +1385,10 @@ impl Default for ScoringConfig {
             weight_cosy: 1.25,
             weight_noesy: 1.0,
             weight_roesy: 1.0,
+            weight_h1_integration: default_evidence_weight(),
+            weight_h1_multiplicity: default_evidence_weight(),
+            weight_h1_j_coupling: default_evidence_weight(),
+            weight_carbon_type: default_evidence_weight(),
             beta: 1.0,
         }
     }
@@ -1085,6 +1414,8 @@ pub struct ElucidationCandidateScore {
     pub missing_peaks: usize,
     pub spurious_peaks: usize,
     pub experiment_scores: Vec<ExperimentMatchScore>,
+    #[serde(default)]
+    pub evidence_breakdown: Vec<EvidenceContribution>,
     pub simulated: SimulatedCandidateSpectra,
 }
 
@@ -1113,8 +1444,22 @@ pub fn score_candidate_against_experiment(
             message: "minimum sigma tolerances must be finite and > 0".to_string(),
         });
     }
+    for (name, w) in [
+        ("weight_h1_integration", config.weight_h1_integration),
+        ("weight_h1_multiplicity", config.weight_h1_multiplicity),
+        ("weight_h1_j_coupling", config.weight_h1_j_coupling),
+        ("weight_carbon_type", config.weight_carbon_type),
+    ] {
+        if !w.is_finite() || w < 0.0 {
+            return Err(ElucidationError::InvalidInput {
+                message: format!("{name} must be finite and >= 0 (got {w})"),
+            });
+        }
+    }
+    validate_observed_spectra(observed)?;
 
     let mut experiment_scores = Vec::new();
+    let mut evidence_breakdown = Vec::new();
     let mut total_cost = 0.0;
     let mut total_ll = 0.0;
     let mut matched_peaks = 0usize;
@@ -1125,7 +1470,14 @@ pub fn score_candidate_against_experiment(
     let mut c13_mae_ppm = None;
     let mut c13_rmsd_ppm = None;
 
-    if let Some(ref obs_h1) = observed.h1_ppm {
+    let h1_shift_vec: Option<Vec<f64>> = observed
+        .h1_peaks
+        .as_ref()
+        .map(|ps| ps.iter().map(|p| p.shift_ppm).collect());
+    let obs_h1_shifts = observed.h1_ppm.as_deref().or(h1_shift_vec.as_deref());
+    let mut h1_match_score: Option<ExperimentMatchScore> = None;
+
+    if let Some(obs_h1) = obs_h1_shifts {
         let sc = score_1d_experiment(
             ElucidationExperimentKind::H1,
             &simulated.h1_peaks,
@@ -1137,15 +1489,37 @@ pub fn score_candidate_against_experiment(
         )?;
         h1_mae_ppm = (sc.matched_count > 0).then_some(sc.mae_ppm);
         h1_rmsd_ppm = (sc.matched_count > 0).then_some(sc.rmsd_ppm);
+        let raw_cost = if config.weight_h1 > 0.0 {
+            sc.total_cost / config.weight_h1
+        } else {
+            0.0
+        };
+        evidence_breakdown.push(EvidenceContribution {
+            evidence_type: "h1_shift".to_string(),
+            raw_cost,
+            weight: config.weight_h1,
+            weighted_cost: sc.total_cost,
+            log_likelihood_delta: sc.log_likelihood,
+            evaluated_count: sc.matched_count + sc.missing_count + sc.spurious_count,
+            note: None,
+        });
         total_cost += sc.total_cost;
         total_ll += sc.log_likelihood;
         matched_peaks += sc.matched_count;
         missing_peaks += sc.missing_count;
         spurious_peaks += sc.spurious_count;
+        h1_match_score = Some(sc.clone());
         experiment_scores.push(sc);
     }
 
-    if let Some(ref obs_c13) = observed.c13_ppm {
+    let c13_shift_vec: Option<Vec<f64>> = observed
+        .c13_peaks
+        .as_ref()
+        .map(|ps| ps.iter().map(|p| p.shift_ppm).collect());
+    let obs_c13_shifts = observed.c13_ppm.as_deref().or(c13_shift_vec.as_deref());
+    let mut c13_match_score: Option<ExperimentMatchScore> = None;
+
+    if let Some(obs_c13) = obs_c13_shifts {
         let sc = score_1d_experiment(
             ElucidationExperimentKind::C13,
             &simulated.c13_peaks,
@@ -1157,14 +1531,30 @@ pub fn score_candidate_against_experiment(
         )?;
         c13_mae_ppm = (sc.matched_count > 0).then_some(sc.mae_ppm);
         c13_rmsd_ppm = (sc.matched_count > 0).then_some(sc.rmsd_ppm);
+        let raw_cost = if config.weight_c13 > 0.0 {
+            sc.total_cost / config.weight_c13
+        } else {
+            0.0
+        };
+        evidence_breakdown.push(EvidenceContribution {
+            evidence_type: "c13_shift".to_string(),
+            raw_cost,
+            weight: config.weight_c13,
+            weighted_cost: sc.total_cost,
+            log_likelihood_delta: sc.log_likelihood,
+            evaluated_count: sc.matched_count + sc.missing_count + sc.spurious_count,
+            note: None,
+        });
         total_cost += sc.total_cost;
         total_ll += sc.log_likelihood;
         matched_peaks += sc.matched_count;
         missing_peaks += sc.missing_count;
         spurious_peaks += sc.spurious_count;
+        c13_match_score = Some(sc.clone());
         experiment_scores.push(sc);
     }
 
+    let mut hsqc_match_score: Option<ExperimentMatchScore> = None;
     for exp in ElucidationExperimentKind::ALL_2D {
         let Some(obs_2d) = observed.peaks_2d(exp) else {
             continue;
@@ -1187,12 +1577,108 @@ pub fn score_candidate_against_experiment(
             config.spurious_penalty_2d,
             weight,
         )?;
+        let raw_cost = if weight > 0.0 {
+            sc.total_cost / weight
+        } else {
+            0.0
+        };
+        evidence_breakdown.push(EvidenceContribution {
+            evidence_type: exp.as_str().to_ascii_lowercase(),
+            raw_cost,
+            weight,
+            weighted_cost: sc.total_cost,
+            log_likelihood_delta: sc.log_likelihood,
+            evaluated_count: sc.matched_count + sc.missing_count + sc.spurious_count,
+            note: None,
+        });
         total_cost += sc.total_cost;
         total_ll += sc.log_likelihood;
         matched_peaks += sc.matched_count;
         missing_peaks += sc.missing_count;
         spurious_peaks += sc.spurious_count;
+        if exp == ElucidationExperimentKind::Hsqc {
+            hsqc_match_score = Some(sc.clone());
+        }
         experiment_scores.push(sc);
+    }
+
+    // Soft, bounded rich 1H evidence (integration, multiplicity, J couplings).
+    if let (Some(ref obs_h1_peaks), Some(ref h1_sc)) = (&observed.h1_peaks, &h1_match_score) {
+        if let Some(ev) = score_h1_integration_evidence(
+            &simulated.h1_peaks,
+            obs_h1_peaks,
+            &h1_sc.residuals_1d,
+            config.weight_h1_integration,
+        ) {
+            total_cost += ev.weighted_cost;
+            total_ll += ev.log_likelihood_delta;
+            evidence_breakdown.push(ev);
+        }
+        if let Some(ev) = score_h1_multiplicity_evidence(
+            &simulated.h1_peaks,
+            obs_h1_peaks,
+            &h1_sc.residuals_1d,
+            config.weight_h1_multiplicity,
+        )? {
+            total_cost += ev.weighted_cost;
+            total_ll += ev.log_likelihood_delta;
+            evidence_breakdown.push(ev);
+        }
+        if let Some(ev) = score_h1_j_coupling_evidence(
+            &simulated.h1_peaks,
+            obs_h1_peaks,
+            &h1_sc.residuals_1d,
+            config.weight_h1_j_coupling,
+        )? {
+            total_cost += ev.weighted_cost;
+            total_ll += ev.log_likelihood_delta;
+            evidence_breakdown.push(ev);
+        }
+    }
+
+    // Anti-double-counted carbon_type evidence (c13_peaks DEPT takes precedence over HSQC).
+    let has_c13_ctype = observed
+        .c13_peaks
+        .as_deref()
+        .is_some_and(|ps| ps.iter().any(|p| p.carbon_type.is_some()));
+    let has_hsqc_ctype = observed
+        .hsqc
+        .as_deref()
+        .is_some_and(|ps| ps.iter().any(|p| p.carbon_type.is_some()));
+
+    if has_c13_ctype {
+        if let (Some(ref obs_c13_peaks), Some(ref c13_sc)) = (&observed.c13_peaks, &c13_match_score)
+        {
+            let note = has_hsqc_ctype.then(|| {
+                "scored from c13_peaks (DEPT); skipped hsqc[*].carbon_type to avoid double-counting"
+                    .to_string()
+            });
+            if let Some(ev) = score_c13_carbon_type_evidence(
+                &simulated.c13_peaks,
+                obs_c13_peaks,
+                &c13_sc.residuals_1d,
+                config.weight_carbon_type,
+                note,
+            ) {
+                total_cost += ev.weighted_cost;
+                total_ll += ev.log_likelihood_delta;
+                evidence_breakdown.push(ev);
+            }
+        }
+    } else if has_hsqc_ctype {
+        if let (Some(ref obs_hsqc), Some(ref hsqc_sc)) = (&observed.hsqc, &hsqc_match_score) {
+            if let Some(ev) = score_hsqc_carbon_type_evidence(
+                &simulated.hsqc_peaks,
+                &simulated.c13_peaks,
+                obs_hsqc,
+                &hsqc_sc.residuals_2d,
+                config.weight_carbon_type,
+            ) {
+                total_cost += ev.weighted_cost;
+                total_ll += ev.log_likelihood_delta;
+                evidence_breakdown.push(ev);
+            }
+        }
     }
 
     Ok(ElucidationCandidateScore {
@@ -1213,6 +1699,7 @@ pub fn score_candidate_against_experiment(
         missing_peaks,
         spurious_peaks,
         experiment_scores,
+        evidence_breakdown,
         simulated: simulated.clone(),
     })
 }
@@ -1487,6 +1974,7 @@ pub fn run_elucidation_loop(
     suggestion_config: &SuggestionConfig,
     through_space_by_smiles: Option<&BTreeMap<String, Vec<ThroughSpaceContact>>>,
 ) -> Result<ElucidationSessionResult, ElucidationError> {
+    validate_observed_spectra(observed)?;
     let mut rejected_candidates = Vec::new();
     let mut ranked_candidates = Vec::new();
 
@@ -1640,25 +2128,416 @@ fn prediction_to_peaks(pred: &NmrPrediction, nucleus: NmrNucleus) -> Vec<Simulat
         .signals
         .iter()
         .filter(|s| s.shift_ppm.is_finite())
-        .map(|s| SimulatedPeak1D {
-            nucleus,
-            shift_ppm: s.shift_ppm,
-            sd_ppm: if s.sd_ppm.is_finite() && s.sd_ppm > 0.0 {
-                s.sd_ppm
-            } else if nucleus == NmrNucleus::H1 {
-                0.25
+        .map(|s| {
+            let carbon_type = if nucleus == NmrNucleus::C13 {
+                match s.group_label.as_str() {
+                    "C" => Some(CarbonType::C),
+                    "CH" => Some(CarbonType::CH),
+                    "CH2" => Some(CarbonType::CH2),
+                    "CH3" => Some(CarbonType::CH3),
+                    _ => None,
+                }
             } else {
-                2.5
-            },
-            nuclei_count: s.nuclei.max(1),
-            atom_indices: s.atoms.clone(),
-            group_label: s.group_label.clone(),
-            multiplicity: s.multiplicity(),
-            source: s.source,
+                None
+            };
+            let j_hz = if nucleus == NmrNucleus::H1 && !s.broad {
+                s.couplings.iter().map(|c| c.j_hz).collect()
+            } else {
+                Vec::new()
+            };
+            SimulatedPeak1D {
+                nucleus,
+                shift_ppm: s.shift_ppm,
+                sd_ppm: if s.sd_ppm.is_finite() && s.sd_ppm > 0.0 {
+                    s.sd_ppm
+                } else if nucleus == NmrNucleus::H1 {
+                    0.25
+                } else {
+                    2.5
+                },
+                nuclei_count: s.nuclei.max(1),
+                atom_indices: s.atoms.clone(),
+                group_label: s.group_label.clone(),
+                multiplicity: s.multiplicity(),
+                source: s.source,
+                j_hz,
+                broad: s.broad,
+                carbon_type,
+            }
         })
         .collect();
     peaks.sort_by(|a, b| b.shift_ppm.total_cmp(&a.shift_ppm));
     peaks
+}
+
+fn median_f64(values: &mut [f64]) -> Option<f64> {
+    if values.is_empty() {
+        return None;
+    }
+    values.sort_by(f64::total_cmp);
+    let mid = values.len() / 2;
+    if values.len() % 2 == 1 {
+        Some(values[mid])
+    } else {
+        Some(0.5 * (values[mid - 1] + values[mid]))
+    }
+}
+
+/// Scale-invariant, overlap-tolerant, capped `1H` integration evidence (`<= 2.0` per peak).
+fn score_h1_integration_evidence(
+    pred: &[SimulatedPeak1D],
+    obs: &[ObservedH1Peak],
+    residuals: &[PeakResidual1D],
+    weight: f64,
+) -> Option<EvidenceContribution> {
+    let matched_obs_with_int: BTreeSet<usize> = residuals
+        .iter()
+        .filter(|r| obs[r.obs_index].integral.is_some())
+        .map(|r| r.pred_index)
+        .collect();
+
+    let mut ratios = Vec::new();
+    let mut eval_pairs: Vec<(usize, usize, f64)> = Vec::new();
+    let mut skipped_broad = 0usize;
+    for r in residuals {
+        let Some(integ) = obs[r.obs_index].integral else {
+            continue;
+        };
+        if pred[r.pred_index].broad {
+            skipped_broad += 1;
+            continue;
+        }
+        let sim_self = pred[r.pred_index].nuclei_count.max(1) as f64;
+        ratios.push(integ / sim_self);
+        eval_pairs.push((r.pred_index, r.obs_index, integ));
+    }
+    if eval_pairs.is_empty() {
+        return (skipped_broad > 0).then(|| EvidenceContribution {
+            evidence_type: "h1_integration".to_string(),
+            raw_cost: 0.0,
+            weight,
+            weighted_cost: 0.0,
+            log_likelihood_delta: 0.0,
+            evaluated_count: 0,
+            note: Some(format!(
+                "skipped {skipped_broad} broad/exchangeable peak(s) from integration scaling"
+            )),
+        });
+    }
+    let scale = median_f64(&mut ratios)?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return None;
+    }
+
+    let mut raw_cost = 0.0;
+    for &(pi, oi, obs_int) in &eval_pairs {
+        let sim_self = pred[pi].nuclei_count.max(1) as f64;
+        let is_mult = obs[oi]
+            .multiplicity
+            .as_deref()
+            .and_then(|m| parse_h1_multiplicity(m).ok())
+            .is_some_and(|pm| pm.is_multiplet);
+        let extra_overlap: f64 = pred
+            .iter()
+            .enumerate()
+            .filter(|(p2, pp)| {
+                *p2 != pi
+                    && !pp.broad
+                    && (pp.shift_ppm - pred[pi].shift_ppm).abs() <= 0.15
+                    && (is_mult || !matched_obs_with_int.contains(p2))
+            })
+            .map(|(_, pp)| pp.nuclei_count.max(1) as f64)
+            .sum();
+        let n_obs = obs_int / scale;
+        let n_best = n_obs.clamp(sim_self, sim_self + extra_overlap);
+        let rel_err = (n_obs - n_best).abs() / n_best.max(1.0);
+        raw_cost += ((rel_err / 0.25).powi(2)).min(2.0);
+    }
+    let weighted_cost = weight * raw_cost;
+    let note = (skipped_broad > 0).then(|| {
+        format!(
+            "robust median scale={scale:.3}; skipped {skipped_broad} broad/exchangeable peak(s)"
+        )
+    });
+    Some(EvidenceContribution {
+        evidence_type: "h1_integration".to_string(),
+        raw_cost,
+        weight,
+        weighted_cost,
+        log_likelihood_delta: -weighted_cost,
+        evaluated_count: eval_pairs.len(),
+        note,
+    })
+}
+
+fn splitting_order_diff_cost(obs_orders: &[usize], pred_orders: &[usize]) -> f64 {
+    let mut a = obs_orders.to_vec();
+    let mut b = pred_orders.to_vec();
+    a.sort_unstable_by(|x, y| y.cmp(x));
+    b.sort_unstable_by(|x, y| y.cmp(x));
+    if a == b {
+        return 0.0;
+    }
+    let shared = a.len().min(b.len());
+    let mut cost = 0.0;
+    for k in 0..shared {
+        let diff = (a[k] as i64 - b[k] as i64).unsigned_abs() as f64;
+        if diff > 0.0 {
+            cost += 0.5 + 0.25 * diff;
+        }
+    }
+    let extra = (a.len() as i64 - b.len() as i64).unsigned_abs() as f64;
+    cost += extra;
+    cost.min(1.5)
+}
+
+/// Soft, capped `1H` multiplicity evidence (`<= 1.5` per peak).
+fn score_h1_multiplicity_evidence(
+    pred: &[SimulatedPeak1D],
+    obs: &[ObservedH1Peak],
+    residuals: &[PeakResidual1D],
+    weight: f64,
+) -> Result<Option<EvidenceContribution>, ElucidationError> {
+    let mut evaluated = 0usize;
+    let mut raw_cost = 0.0;
+    let mut skipped_m = 0usize;
+
+    for r in residuals {
+        let Some(ref obs_mult_str) = obs[r.obs_index].multiplicity else {
+            continue;
+        };
+        let obs_m = parse_h1_multiplicity(obs_mult_str)?;
+        let p = &pred[r.pred_index];
+        let pred_m = parse_h1_multiplicity(&p.multiplicity).unwrap_or(ParsedMultiplicity {
+            normalized: "m".to_string(),
+            is_multiplet: true,
+            is_broad: p.broad,
+            orders: Vec::new(),
+        });
+        evaluated += 1;
+
+        if obs_m.is_multiplet {
+            skipped_m += 1;
+            continue;
+        }
+        if (obs_m.is_broad && p.broad) || (p.broad && obs_m.orders.is_empty()) {
+            continue;
+        }
+        if obs_m.is_broad && !p.broad && obs_m.orders.is_empty() {
+            raw_cost += 0.5;
+            continue;
+        }
+
+        let mut obs_sorted = obs_m.orders.clone();
+        let mut pred_sorted = pred_m.orders.clone();
+        obs_sorted.sort_unstable_by(|x, y| y.cmp(x));
+        pred_sorted.sort_unstable_by(|x, y| y.cmp(x));
+        if obs_sorted == pred_sorted {
+            continue;
+        }
+
+        // Partial credit when the only difference is an unresolved small coupling (< 2.5 Hz).
+        let pred_resolved: Vec<usize> = pred_m
+            .orders
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, &ord)| {
+                let j = p.j_hz.get(idx).copied().unwrap_or(7.0);
+                (j >= 2.5).then_some(ord)
+            })
+            .collect();
+        let mut pred_res_sorted = pred_resolved;
+        pred_res_sorted.sort_unstable_by(|x, y| y.cmp(x));
+        if obs_sorted == pred_res_sorted {
+            raw_cost += 0.25;
+            continue;
+        }
+
+        raw_cost += splitting_order_diff_cost(&obs_sorted, &pred_sorted);
+    }
+
+    if evaluated == 0 {
+        return Ok(None);
+    }
+    let weighted_cost = weight * raw_cost;
+    let note =
+        (skipped_m > 0).then(|| format!("{skipped_m} unresolved 'm' peak(s) assigned 0.0 cost"));
+    Ok(Some(EvidenceContribution {
+        evidence_type: "h1_multiplicity".to_string(),
+        raw_cost,
+        weight,
+        weighted_cost,
+        log_likelihood_delta: -weighted_cost,
+        evaluated_count: evaluated,
+        note,
+    }))
+}
+
+/// Exact Hungarian-matched, capped `1H` `J`-coupling evidence (`sigma_j = 1.5 Hz`, `<= 2.0` per peak).
+fn score_h1_j_coupling_evidence(
+    pred: &[SimulatedPeak1D],
+    obs: &[ObservedH1Peak],
+    residuals: &[PeakResidual1D],
+    weight: f64,
+) -> Result<Option<EvidenceContribution>, ElucidationError> {
+    const SIGMA_J_HZ: f64 = 1.5;
+    const SMALL_J_HZ: f64 = 2.2;
+
+    let mut evaluated = 0usize;
+    let mut raw_cost = 0.0;
+
+    for r in residuals {
+        let Some(ref obs_js) = obs[r.obs_index].j_hz else {
+            continue;
+        };
+        if obs_js.is_empty() {
+            continue;
+        }
+        evaluated += 1;
+        let p = &pred[r.pred_index];
+        let pred_js = &p.j_hz;
+        let mut cost_mat = vec![vec![0.0f64; obs_js.len()]; pred_js.len()];
+        for (i, &pj) in pred_js.iter().enumerate() {
+            for (j, &oj) in obs_js.iter().enumerate() {
+                cost_mat[i][j] = ((pj - oj) / SIGMA_J_HZ).powi(2).min(2.0);
+            }
+        }
+        // Use small-J forgiveness (< 2.2 Hz -> 0.2) for unresolved missing/spurious couplings.
+        let dim = pred_js.len() + obs_js.len();
+        let mut peak_cost = if dim == 0 {
+            0.0
+        } else if pred_js.is_empty() {
+            obs_js
+                .iter()
+                .map(|&oj| if oj < SMALL_J_HZ { 0.2 } else { 1.0 })
+                .sum()
+        } else {
+            let mut aug = vec![vec![0.0f64; dim]; dim];
+            for i in 0..pred_js.len() {
+                aug[i][..obs_js.len()].copy_from_slice(&cost_mat[i]);
+                let miss_pen = if pred_js[i] < SMALL_J_HZ { 0.2 } else { 1.0 };
+                for cell in &mut aug[i][obs_js.len()..] {
+                    *cell = miss_pen;
+                }
+            }
+            for j in 0..obs_js.len() {
+                let spur_pen = if obs_js[j] < SMALL_J_HZ { 0.2 } else { 1.0 };
+                for aug_row in &mut aug[pred_js.len()..] {
+                    aug_row[j] = spur_pen;
+                }
+            }
+            let (_, total) = hungarian_min_cost_assignment(&aug)
+                .map_err(|message| ElucidationError::NumericalError { message })?;
+            total
+        };
+        if p.broad {
+            peak_cost = peak_cost.min(1.0);
+        }
+        raw_cost += peak_cost.min(2.0);
+    }
+
+    if evaluated == 0 {
+        return Ok(None);
+    }
+    let weighted_cost = weight * raw_cost;
+    Ok(Some(EvidenceContribution {
+        evidence_type: "h1_j_coupling".to_string(),
+        raw_cost,
+        weight,
+        weighted_cost,
+        log_likelihood_delta: -weighted_cost,
+        evaluated_count: evaluated,
+        note: None,
+    }))
+}
+
+/// DEPT-135 phase-aware carbon-type mismatch penalty (Doddrell, Pegg & Bendall 1982).
+fn carbon_type_mismatch_cost(pred: CarbonType, obs: CarbonType) -> f64 {
+    if pred == obs {
+        return 0.0;
+    }
+    match (pred, obs) {
+        (CarbonType::CH, CarbonType::CH3) | (CarbonType::CH3, CarbonType::CH) => 0.8,
+        (CarbonType::CH2, CarbonType::CH | CarbonType::CH3)
+        | (CarbonType::CH | CarbonType::CH3, CarbonType::CH2) => 1.6,
+        (CarbonType::C, _) | (_, CarbonType::C) => 1.8,
+        (CarbonType::CH, CarbonType::CH)
+        | (CarbonType::CH2, CarbonType::CH2)
+        | (CarbonType::CH3, CarbonType::CH3) => 0.0,
+    }
+}
+
+fn score_c13_carbon_type_evidence(
+    pred: &[SimulatedPeak1D],
+    obs: &[ObservedC13Peak],
+    residuals: &[PeakResidual1D],
+    weight: f64,
+    note: Option<String>,
+) -> Option<EvidenceContribution> {
+    let mut evaluated = 0usize;
+    let mut raw_cost = 0.0;
+    for r in residuals {
+        let Some(oct) = obs[r.obs_index].carbon_type else {
+            continue;
+        };
+        let Some(pct) = pred[r.pred_index].carbon_type else {
+            continue;
+        };
+        evaluated += 1;
+        raw_cost += carbon_type_mismatch_cost(pct, oct);
+    }
+    if evaluated == 0 && note.is_none() {
+        return None;
+    }
+    let weighted_cost = weight * raw_cost;
+    Some(EvidenceContribution {
+        evidence_type: "carbon_type".to_string(),
+        raw_cost,
+        weight,
+        weighted_cost,
+        log_likelihood_delta: -weighted_cost,
+        evaluated_count: evaluated,
+        note,
+    })
+}
+
+fn score_hsqc_carbon_type_evidence(
+    pred_hsqc: &[SimulatedCrossPeak2D],
+    pred_c13: &[SimulatedPeak1D],
+    obs_hsqc: &[ObservedCrossPeak2D],
+    residuals: &[PeakResidual2D],
+    weight: f64,
+) -> Option<EvidenceContribution> {
+    let mut evaluated = 0usize;
+    let mut raw_cost = 0.0;
+    for r in residuals {
+        let Some(oct) = obs_hsqc[r.obs_index].carbon_type else {
+            continue;
+        };
+        let f1_atoms = &pred_hsqc[r.pred_index].f1_atom_indices;
+        let Some(pct) = pred_c13
+            .iter()
+            .find(|c| &c.atom_indices == f1_atoms)
+            .and_then(|c| c.carbon_type)
+        else {
+            continue;
+        };
+        evaluated += 1;
+        raw_cost += carbon_type_mismatch_cost(pct, oct);
+    }
+    if evaluated == 0 {
+        return None;
+    }
+    let weighted_cost = weight * raw_cost;
+    Some(EvidenceContribution {
+        evidence_type: "carbon_type".to_string(),
+        raw_cost,
+        weight,
+        weighted_cost,
+        log_likelihood_delta: -weighted_cost,
+        evaluated_count: evaluated,
+        note: Some("scored from hsqc[*].carbon_type (edited HSQC)".to_string()),
+    })
 }
 
 /// Build heavy-atom parent lookup (for explicit H atoms) and all-pairs heavy-atom BFS distances.

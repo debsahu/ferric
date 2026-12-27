@@ -23,8 +23,9 @@ use serde::{Deserialize, Serialize};
 
 use nmr_core::chem_analyt::elucidation::{
     run_elucidation_loop, simulate_candidate_spectra, validate_candidate_smiles,
-    CandidateValidationSpec, ElucidationSessionResult, ForwardSimulationConfig,
-    ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig, ThroughSpaceContact,
+    CandidateValidationSpec, ElucidationSessionResult, ForwardSimulationConfig, ObservedC13Peak,
+    ObservedCrossPeak2D, ObservedH1Peak, ObservedSpectra, ScoringConfig, SuggestionConfig,
+    ThroughSpaceContact,
 };
 
 /// Maximum JSON input size accepted by `ferric elucidate --input` (`16 MiB`).
@@ -45,6 +46,10 @@ struct ObservedJson {
     h1_ppm: Option<Vec<f64>>,
     #[serde(default)]
     c13_ppm: Option<Vec<f64>>,
+    #[serde(default)]
+    h1_peaks: Option<Vec<ObservedH1Peak>>,
+    #[serde(default)]
+    c13_peaks: Option<Vec<ObservedC13Peak>>,
     #[serde(default)]
     hsqc: Option<Vec<ObservedCrossPeak2D>>,
     #[serde(default)]
@@ -73,6 +78,12 @@ impl ObservedJson {
         if let Some(ref v) = self.c13_ppm {
             check("c13_ppm", v.len())?;
         }
+        if let Some(ref v) = self.h1_peaks {
+            check("h1_peaks", v.len())?;
+        }
+        if let Some(ref v) = self.c13_peaks {
+            check("c13_peaks", v.len())?;
+        }
         if let Some(ref v) = self.hsqc {
             check("hsqc", v.len())?;
         }
@@ -95,6 +106,8 @@ impl ObservedJson {
         ObservedSpectra {
             h1_ppm: self.h1_ppm,
             c13_ppm: self.c13_ppm,
+            h1_peaks: self.h1_peaks,
+            c13_peaks: self.c13_peaks,
             hsqc: self.hsqc,
             hmbc: self.hmbc,
             cosy: self.cosy,
@@ -159,9 +172,11 @@ pub fn elucidate_usage() -> &'static str {
        {\n\
          \"candidates\": [\"CCOC(=O)C\", \"CCC(=O)OC\"],          // required, 1..=256 SMILES strings\n\
          \"observed\": {                                       // omit or null = not acquired; [] = acquired empty; <= 1024 peaks per spectrum\n\
-           \"h1_ppm\":  [4.12, 2.04, 1.26],                    // optional 1H peaks (ppm)\n\
-           \"c13_ppm\": [171.1, 60.4, 21.0, 14.2],             // optional 13C peaks (ppm)\n\
-           \"hsqc\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 60.4}],    // optional 2D (f2=1H, f1=13C)\n\
+           \"h1_ppm\":    [4.12, 2.04, 1.26],                                                 // optional 1H peaks (mutually exclusive with h1_peaks)\n\
+           \"c13_ppm\":   [171.1, 60.4, 21.0, 14.2],                                          // optional 13C peaks (mutually exclusive with c13_peaks)\n\
+           \"h1_peaks\":  [{\"shift_ppm\": 4.12, \"integral\": 2, \"multiplicity\": \"q\", \"j_hz\": [7.1]}], // optional rich 1H peaks\n\
+           \"c13_peaks\": [{\"shift_ppm\": 171.1, \"carbon_type\": \"C\"}],                      // optional rich 13C DEPT peaks (C|CH|CH2|CH3)\n\
+           \"hsqc\":      [{\"f2_ppm\": 4.12, \"f1_ppm\": 60.4, \"carbon_type\": \"CH2\"}],        // optional 2D (f2=1H, f1=13C; optional CH|CH2|CH3)\n\
            \"hmbc\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 171.1}],   // optional 2D (f2=1H, f1=13C)\n\
            \"cosy\":    [{\"f2_ppm\": 4.12, \"f1_ppm\": 1.26}],    // optional 2D (f2=1H, f1=1H)\n\
            \"noesy\":   [{\"f2_ppm\": 4.12, \"f1_ppm\": 1.26}],    // optional 2D (f2=1H, f1=1H)\n\
@@ -333,6 +348,25 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
             c.missing_peaks,
             c.spurious_peaks
         );
+        if !c.evidence_breakdown.is_empty() {
+            for ev in &c.evidence_breakdown {
+                let note_suffix = ev
+                    .note
+                    .as_deref()
+                    .map_or_else(String::new, |n| format!("  ({n})"));
+                let _ = writeln!(
+                    out,
+                    "      evidence {:<16} raw={:.3}  w={:.2}  wcost={:.3}  dLL={:+.3}  n={}{}",
+                    ev.evidence_type,
+                    ev.raw_cost,
+                    ev.weight,
+                    ev.weighted_cost,
+                    ev.log_likelihood_delta,
+                    ev.evaluated_count,
+                    note_suffix
+                );
+            }
+        }
     }
 
     if !s.rejected_candidates.is_empty() {

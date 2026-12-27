@@ -145,9 +145,13 @@ The input JSON schema mirrors the `nmr-core::chem_analyt::elucidation` data stru
 }
 ```
 
-- `observed.h1_ppm`, `observed.c13_ppm`, and each 2D list (`hsqc`, `hmbc`, `cosy`, `noesy`, `roesy`) are optional (`null` = not acquired); 2D cross-peaks use `{ "f2_ppm": <f64>, "f1_ppm": <f64> }`.
-- `validation_spec`, `sim_config`, `score_config`, `suggestion_config`, and `through_space_by_smiles` are optional and fall back to the defaults shown above when omitted. CLI `--formula`, `--solvent`, and `--mhz` apply directly to the validation and simulation context.
-- Output JSON emits `ElucidationSessionResult`: `ranked_candidates`, `rejected_candidates`, `acquired_experiments`, `suggestions`, `top_candidate_posterior`, `posterior_entropy_bits`, `is_degenerate`, and `summary_note`.
+- `observed.h1_ppm`, `observed.c13_ppm`, and each 2D list (`hsqc`, `hmbc`, `cosy`, `noesy`, `roesy`) are optional (`null` = not acquired); 2D cross-peaks use `{ "f2_ppm": <f64>, "f1_ppm": <f64> }` (with optional `"carbon_type": "CH" | "CH2" | "CH3"` on `hsqc`; quaternary `"C"` is rejected on HSQC).
+- Optional rich 1D peak lists (`observed.h1_peaks` and `observed.c13_peaks`) are mutually exclusive with `h1_ppm` and `c13_ppm` respectively:
+  - `h1_peaks`: `{ "shift_ppm": <f64>, "integral": <f64 > 0>, "multiplicity": "s|d|t|q|quin|sext|sept|oct|non|dd|dt|ddt|br s|m", "j_hz": [<f64 >= 0>] }` (all fields except `shift_ppm` optional). Scored with soft, bounded penalties so overlap, `"m"`, exchangeable broad `OH`/`NH`, unnormalized integral ratios (robust median scaling), and single noisy peaks cannot eliminate the true structure.
+  - `c13_peaks`: `{ "shift_ppm": <f64>, "carbon_type": "C|CH|CH2|CH3" }`. Uses DEPT-135 phase-aware penalties (`0.0` exact, `0.8` `CH`↔`CH3`, `1.6` `CH2` vs `CH`/`CH3`, `1.8` `C` vs protonated).
+  - **Anti-double-counting:** if any `c13_peaks` entry supplies `carbon_type`, carbon multiplicity is scored from `c13_peaks` **only** and `hsqc[*].carbon_type` is skipped (recorded explicitly in `evidence_breakdown[*].note`).
+- `validation_spec`, `sim_config`, `score_config` (including `weight_h1_integration`, `weight_h1_multiplicity`, `weight_h1_j_coupling`, and `weight_carbon_type`, defaulting to `0.5`), `suggestion_config`, and `through_space_by_smiles` are optional and fall back to defaults when omitted. CLI `--formula`, `--solvent`, and `--mhz` apply directly to the validation and simulation context.
+- Output JSON emits `ElucidationSessionResult`: `ranked_candidates` (each with `evidence_breakdown` showing `evidence_type`, `raw_cost`, `weight`, `weighted_cost`, `log_likelihood_delta`, `evaluated_count`, and optional `note`), `rejected_candidates`, `acquired_experiments`, `suggestions`, `top_candidate_posterior`, `posterior_entropy_bits`, `is_degenerate`, and `summary_note`.
 
 ---
 

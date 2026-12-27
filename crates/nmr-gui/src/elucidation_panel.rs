@@ -32,8 +32,9 @@ use nmr_core::chem_analyt::conformer_shifts::{
     NoeStrength, DEFAULT_NOE_CUTOFF_ANGSTROM, DEFAULT_TEMPERATURE_K,
 };
 use nmr_core::chem_analyt::elucidation::{
-    run_elucidation_loop, ElucidationSessionResult, ForwardSimulationConfig, ObservedSpectra,
-    ScoringConfig, SuggestionConfig,
+    parse_h1_multiplicity, run_elucidation_loop, CarbonType, ElucidationSessionResult,
+    ForwardSimulationConfig, ObservedC13Peak, ObservedH1Peak, ObservedSpectra, ScoringConfig,
+    SuggestionConfig,
 };
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     assess_hetero_calibration_with_warning, embedded_hetero_gnn_total_bytes,
@@ -243,7 +244,7 @@ impl ElucidationPanelState {
             return;
         }
 
-        let h1_ppm = match parse_optional_ppm_list(&self.h1_shifts_text, "1H") {
+        let (h1_ppm, h1_peaks) = match parse_h1_input(&self.h1_shifts_text) {
             Ok(v) => v,
             Err(e) => {
                 self.session_result = None;
@@ -252,7 +253,7 @@ impl ElucidationPanelState {
                 return;
             }
         };
-        let c13_ppm = match parse_optional_ppm_list(&self.c13_shifts_text, "13C") {
+        let (c13_ppm, c13_peaks) = match parse_c13_input(&self.c13_shifts_text) {
             Ok(v) => v,
             Err(e) => {
                 self.session_result = None;
@@ -265,6 +266,8 @@ impl ElucidationPanelState {
         let observed = ObservedSpectra {
             h1_ppm,
             c13_ppm,
+            h1_peaks,
+            c13_peaks,
             ..Default::default()
         };
         let sim_cfg = ForwardSimulationConfig::default();
@@ -611,23 +614,29 @@ fn render_loop_tab(
         );
 
         cols[1].label(
-            egui::RichText::new("Observed 1H shifts (ppm, comma/space separated)")
-                .strong()
-                .size(TYPE_CAPTION_PX),
+            egui::RichText::new(
+                "Observed 1H shifts (comma/space ppm, or one per line: ppm [integral] [mult] [J1,J2])",
+            )
+            .strong()
+            .size(TYPE_CAPTION_PX),
         );
         cols[1].add(
-            egui::TextEdit::singleline(&mut state.h1_shifts_text)
+            egui::TextEdit::multiline(&mut state.h1_shifts_text)
+                .desired_rows(2)
                 .desired_width(f32::INFINITY)
                 .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
         );
         cols[1].add_space(4.0);
         cols[1].label(
-            egui::RichText::new("Observed 13C shifts (ppm, comma/space separated)")
-                .strong()
-                .size(TYPE_CAPTION_PX),
+            egui::RichText::new(
+                "Observed 13C shifts (comma/space ppm, or one per line: ppm [C|CH|CH2|CH3])",
+            )
+            .strong()
+            .size(TYPE_CAPTION_PX),
         );
         cols[1].add(
-            egui::TextEdit::singleline(&mut state.c13_shifts_text)
+            egui::TextEdit::multiline(&mut state.c13_shifts_text)
+                .desired_rows(2)
                 .desired_width(f32::INFINITY)
                 .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
         );
@@ -767,6 +776,33 @@ fn render_loop_tab(
                 ))
                 .size(TYPE_CAPTION_PX),
             );
+        }
+        if !top.evidence_breakdown.is_empty() {
+            ui.add_space(4.0);
+            ui.label(
+                egui::RichText::new("Per-Evidence Breakdown")
+                    .strong()
+                    .size(TYPE_CAPTION_PX),
+            );
+            for ev in &top.evidence_breakdown {
+                let note = ev
+                    .note
+                    .as_deref()
+                    .map(|n| format!(" ({n})"))
+                    .unwrap_or_default();
+                ui.label(
+                    egui::RichText::new(format!(
+                        "  {}: raw={:.3}, w={:.2}, weighted={:.3}, dLL={:+.3}, n={}{note}",
+                        ev.evidence_type,
+                        ev.raw_cost,
+                        ev.weight,
+                        ev.weighted_cost,
+                        ev.log_likelihood_delta,
+                        ev.evaluated_count
+                    ))
+                    .size(TYPE_CAPTION_PX),
+                );
+            }
         }
     }
 
@@ -1505,6 +1541,163 @@ fn parse_optional_ppm_list(raw: &str, label: &str) -> Result<Option<Vec<f64>>, S
     }
 }
 
+/// Backward-compatible `1H` peak input parser:
+/// - Single comma/space-separated shift list (`"1.25, 3.65, 2.60"`) -> bare `h1_ppm`
+/// - Multiline rich entries (`"ppm [integral] [mult] [J1,J2]"`) -> `h1_peaks`
+#[allow(clippy::type_complexity)]
+fn parse_h1_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedH1Peak>>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let is_rich = lines.len() > 1
+        || trimmed.contains('\n')
+        || trimmed
+            .split_whitespace()
+            .any(|tok| tok.chars().any(|c| c.is_ascii_alphabetic()));
+    if !is_rich {
+        return Ok((parse_optional_ppm_list(trimmed, "1H")?, None));
+    }
+    let mut peaks = Vec::with_capacity(lines.len());
+    for (li, line) in lines.iter().enumerate() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let shift_ppm = toks[0]
+            .trim_end_matches(',')
+            .parse::<f64>()
+            .map_err(|e| format!("Invalid 1H shift on line {}: '{line}': {e}", li + 1))?;
+        if !shift_ppm.is_finite() {
+            return Err(format!("Non-finite 1H shift on line {}.", li + 1));
+        }
+        let mut integral = None;
+        let mut multiplicity = None;
+        let mut j_hz = None;
+        let mut pos = 1usize;
+        if pos < toks.len() {
+            if let Ok(iv) = toks[pos].trim_end_matches(',').parse::<f64>() {
+                if !iv.is_finite() || iv <= 0.0 {
+                    return Err(format!(
+                        "Invalid 1H integral '{iv}' on line {} (must be > 0).",
+                        li + 1
+                    ));
+                }
+                integral = Some(iv);
+                pos += 1;
+            }
+        }
+        if pos < toks.len() {
+            let candidate = if toks[pos].eq_ignore_ascii_case("br")
+                && pos + 1 < toks.len()
+                && toks[pos + 1].chars().all(|c| c.is_ascii_alphabetic())
+            {
+                let m = format!("{} {}", toks[pos], toks[pos + 1]);
+                pos += 2;
+                m
+            } else if toks[pos]
+                .chars()
+                .all(|c| c.is_ascii_alphabetic() || c == ',')
+            {
+                let m = toks[pos].trim_end_matches(',').to_string();
+                pos += 1;
+                m
+            } else {
+                String::new()
+            };
+            if !candidate.is_empty() {
+                parse_h1_multiplicity(&candidate).map_err(|e| format!("Line {}: {e}", li + 1))?;
+                multiplicity = Some(candidate);
+            }
+        }
+        if pos < toks.len() {
+            let j_str = toks[pos..].join(",");
+            let mut js = Vec::new();
+            for jt in j_str.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                let jv = jt
+                    .parse::<f64>()
+                    .map_err(|e| format!("Invalid 1H J coupling '{jt}' on line {}: {e}", li + 1))?;
+                if !jv.is_finite() || jv < 0.0 {
+                    return Err(format!(
+                        "Invalid 1H J coupling '{jv}' on line {} (must be >= 0).",
+                        li + 1
+                    ));
+                }
+                js.push(jv);
+            }
+            if !js.is_empty() {
+                j_hz = Some(js);
+            }
+        }
+        peaks.push(ObservedH1Peak {
+            shift_ppm,
+            integral,
+            multiplicity,
+            j_hz,
+        });
+    }
+    Ok((None, (!peaks.is_empty()).then_some(peaks)))
+}
+
+/// Backward-compatible `13C` peak input parser:
+/// - Single comma/space-separated shift list (`"18.4, 58.3"`) -> bare `c13_ppm`
+/// - Multiline rich entries (`"ppm [C|CH|CH2|CH3]"`) -> `c13_peaks`
+#[allow(clippy::type_complexity)]
+fn parse_c13_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedC13Peak>>), String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok((None, None));
+    }
+    let lines: Vec<&str> = trimmed
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let is_rich = lines.len() > 1
+        || trimmed.contains('\n')
+        || trimmed
+            .split_whitespace()
+            .any(|tok| tok.chars().any(|c| c.is_ascii_alphabetic()));
+    if !is_rich {
+        return Ok((parse_optional_ppm_list(trimmed, "13C")?, None));
+    }
+    let mut peaks = Vec::with_capacity(lines.len());
+    for (li, line) in lines.iter().enumerate() {
+        let toks: Vec<&str> = line.split_whitespace().collect();
+        if toks.is_empty() {
+            continue;
+        }
+        let shift_ppm = toks[0]
+            .trim_end_matches(',')
+            .parse::<f64>()
+            .map_err(|e| format!("Invalid 13C shift on line {}: '{line}': {e}", li + 1))?;
+        if !shift_ppm.is_finite() {
+            return Err(format!("Non-finite 13C shift on line {}.", li + 1));
+        }
+        let carbon_type = if toks.len() >= 2 {
+            if toks.len() > 2 {
+                return Err(format!(
+                    "Too many tokens on 13C line {}: expected 'ppm [C|CH|CH2|CH3]'.",
+                    li + 1
+                ));
+            }
+            Some(CarbonType::parse(toks[1]).map_err(|e| format!("Line {}: {e}", li + 1))?)
+        } else {
+            None
+        };
+        peaks.push(ObservedC13Peak {
+            shift_ppm,
+            carbon_type,
+        });
+    }
+    Ok((None, (!peaks.is_empty()).then_some(peaks)))
+}
+
 /// Construct synthetic 3D chair conformer ensembles for *cis*- and *trans*-4-methylcyclohexanol.
 /// Atoms: `0..6` ring carbons `C1..C6`, `6` hydroxyl `O`, `7` methyl `C`, `8` `H1`, `9` `H4`,
 /// `10` `H2_ax`, `11` `H6_ax`, `12` `H3_ax`, `13` `H5_ax` (key stereodiagnostic protons).
@@ -1715,5 +1908,53 @@ mod tests {
             !texts.contains("Student-t5 calibrated"),
             "missing familiarity table must never display calibrated label: {texts}"
         );
+    }
+
+    #[test]
+    fn phase38_s2_rich_1h_and_c13_peak_parsers_and_breakdown_render() {
+        // Legacy comma-separated single-line inputs stay bare h1_ppm / c13_ppm.
+        let (h1_p, h1_r) = parse_h1_input("1.25, 3.65, 2.60").unwrap();
+        assert!(h1_p.is_some() && h1_r.is_none());
+        let (c13_p, c13_r) = parse_c13_input("18.4, 58.3").unwrap();
+        assert!(c13_p.is_some() && c13_r.is_none());
+
+        // Rich multiline inputs populate h1_peaks / c13_peaks and render breakdown.
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Loop;
+        state.candidates_text = "CCOC(=O)C\nCCC(=O)OC".to_string();
+        state.h1_shifts_text = "4.12 2 q 7.0\n2.04 3 s\n1.26 3 t 7.0".to_string();
+        state.c13_shifts_text = "171.1 C\n60.4 CH2\n21.0 CH3\n14.2 CH3".to_string();
+        state.run_loop();
+        assert!(state.loop_error.is_none(), "{:?}", state.loop_error);
+        let res = state.session_result.as_ref().unwrap();
+        assert_eq!(res.ranked_candidates[0].canonical_smiles, "CCOC(C)=O");
+        assert!(res.ranked_candidates[0]
+            .evidence_breakdown
+            .iter()
+            .any(|e| e.evidence_type == "carbon_type"));
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(texts.contains("Per-Evidence Breakdown"), "{texts}");
+        assert!(texts.contains("h1_integration"), "{texts}");
+        assert!(texts.contains("carbon_type"), "{texts}");
+
+        // Validation errors clear cleanly
+        assert!(parse_h1_input("4.12 -1 q 7.0").is_err());
+        assert!(parse_c13_input("171.1 CH4").is_err());
     }
 }

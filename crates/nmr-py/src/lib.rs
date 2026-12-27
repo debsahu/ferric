@@ -14,6 +14,10 @@ use nmr_core::chem_analyt::conformer_gen::{
     self, conformer_to_sdf_block, conformer_to_xyz, ConformerGenConfig,
 };
 use nmr_core::chem_analyt::conformer_shifts::compute_boltzmann_weights;
+use nmr_core::chem_analyt::elucidation::{
+    self, CandidateValidationSpec, ForwardSimulationConfig, ObservedSpectra, ScoringConfig,
+    SuggestionConfig,
+};
 use nmr_core::chem_analyt::familiarity::SignalFamiliarity;
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     self, HeteroNucleus, HeteroPredictorMode, HeteroShiftPrediction,
@@ -1850,6 +1854,60 @@ fn read_nef(py: Python<'_>, path_or_text: &Bound<'_, PyAny>) -> PyResult<PyObjec
 #[allow(dead_code)]
 fn _assert_xeasy_peak_type(_: &XeasyPeak) {}
 
+/// Run the closed-loop small-molecule CASE elucidation engine with optional rich `1H`
+/// (`integral`, `multiplicity`, `j_hz`) and DEPT/HSQC `carbon_type` evidence.
+#[pyfunction]
+#[pyo3(signature = (candidates, observed, formula=None, solvent="CDCl3", require_neutral=false, beta=1.0))]
+fn elucidate_structure(
+    py: Python<'_>,
+    candidates: Vec<String>,
+    observed: &Bound<'_, PyDict>,
+    formula: Option<String>,
+    solvent: &str,
+    require_neutral: bool,
+    beta: f64,
+) -> PyResult<PyObject> {
+    let json_mod = py.import_bound("json")?;
+    let obs_json_str: String = json_mod.call_method1("dumps", (observed,))?.extract()?;
+    let obs: ObservedSpectra = serde_json::from_str(&obs_json_str)
+        .map_err(|e| PyValueError::new_err(format!("invalid observed spectra: {e}")))?;
+    let sol_owned = solvent.trim().to_string();
+    let val = run_released(py, move || {
+        let sim_cfg = ForwardSimulationConfig {
+            solvent: (!sol_owned.is_empty()).then_some(sol_owned),
+            ..ForwardSimulationConfig::default()
+        };
+        let score_cfg = ScoringConfig {
+            beta,
+            ..ScoringConfig::default()
+        };
+        let sugg_cfg = SuggestionConfig::default();
+        let spec = if formula.is_some() || require_neutral {
+            Some(CandidateValidationSpec {
+                expected_formula: formula,
+                expected_exact_mass_da: None,
+                exact_mass_tol_da: None,
+                require_neutral,
+            })
+        } else {
+            None
+        };
+        let session = elucidation::run_elucidation_loop(
+            &candidates,
+            &obs,
+            spec.as_ref(),
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            None,
+        )
+        .map_err(|e| PyValueError::new_err(format!("{e}")))?;
+        serde_json::to_value(&session)
+            .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))
+    })?;
+    json_to_py(py, &val)
+}
+
 /// Pure-Rust Python bindings for FERRIC (`nmr-core`).
 #[pymodule]
 fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -1857,6 +1915,7 @@ fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(version, m)?)?;
     m.add_function(wrap_pyfunction!(predict_small_molecule_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(predict_heteronucleus_shifts, m)?)?;
+    m.add_function(wrap_pyfunction!(elucidate_structure, m)?)?;
     m.add_function(wrap_pyfunction!(generate_conformers, m)?)?;
     m.add_function(wrap_pyfunction!(predict_protein_coil_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(pick_peaks_2d, m)?)?;

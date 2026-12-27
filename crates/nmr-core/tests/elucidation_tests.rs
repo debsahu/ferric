@@ -48,6 +48,7 @@ fn build_observed_from_sim(
                 .map(|p| ObservedCrossPeak2D {
                     f2_ppm: p.f2_ppm + h1_offset,
                     f1_ppm: p.f1_ppm + c13_offset,
+                    carbon_type: None,
                 })
                 .collect(),
         );
@@ -57,6 +58,7 @@ fn build_observed_from_sim(
                 .map(|p| ObservedCrossPeak2D {
                     f2_ppm: p.f2_ppm + h1_offset,
                     f1_ppm: p.f1_ppm + c13_offset,
+                    carbon_type: None,
                 })
                 .collect(),
         );
@@ -66,6 +68,7 @@ fn build_observed_from_sim(
                 .map(|p| ObservedCrossPeak2D {
                     f2_ppm: p.f2_ppm + h1_offset,
                     f1_ppm: p.f1_ppm - h1_offset,
+                    carbon_type: None,
                 })
                 .collect(),
         );
@@ -743,6 +746,7 @@ fn unfamiliar_high_sigma_wrong_candidate_never_beats_accurate_familiar_candidate
         .map(|p| ObservedCrossPeak2D {
             f2_ppm: p.f2_ppm + 0.05,
             f1_ppm: p.f1_ppm + 0.30,
+            carbon_type: None,
         })
         .collect();
     let obs = ObservedSpectra {
@@ -827,4 +831,379 @@ fn unfamiliar_high_sigma_wrong_candidate_never_beats_accurate_familiar_candidate
         sc_sharp.log_likelihood,
         sc_vague.log_likelihood
     );
+}
+
+#[test]
+fn phase38_s2_backward_compat_and_missing_optional_fields() {
+    use nmr_core::chem_analyt::elucidation::{ObservedC13Peak, ObservedH1Peak};
+
+    let cands = vec!["CCOC(=O)C".to_string(), "CCC(=O)OC".to_string()];
+    let sim_cfg = ForwardSimulationConfig::default();
+    let truth = validate_candidate_smiles(&cands[0], None).unwrap();
+    let sim = simulate_candidate_spectra(&truth, &sim_cfg, None).unwrap();
+    let score_cfg = ScoringConfig::default();
+    let sugg_cfg = SuggestionConfig::default();
+
+    let obs_legacy = ObservedSpectra {
+        h1_ppm: Some(sim.h1_peaks.iter().map(|p| p.shift_ppm).collect()),
+        c13_ppm: Some(sim.c13_peaks.iter().map(|p| p.shift_ppm).collect()),
+        ..Default::default()
+    };
+    let obs_bare_rich = ObservedSpectra {
+        h1_peaks: Some(
+            sim.h1_peaks
+                .iter()
+                .map(|p| ObservedH1Peak {
+                    shift_ppm: p.shift_ppm,
+                    integral: None,
+                    multiplicity: None,
+                    j_hz: None,
+                })
+                .collect(),
+        ),
+        c13_peaks: Some(
+            sim.c13_peaks
+                .iter()
+                .map(|p| ObservedC13Peak {
+                    shift_ppm: p.shift_ppm,
+                    carbon_type: None,
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+
+    let r_leg = run_elucidation_loop(
+        &cands,
+        &obs_legacy,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    let r_rich = run_elucidation_loop(
+        &cands,
+        &obs_bare_rich,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+
+    for (a, b) in r_leg
+        .ranked_candidates
+        .iter()
+        .zip(r_rich.ranked_candidates.iter())
+    {
+        assert_eq!(a.canonical_smiles, b.canonical_smiles);
+        assert!((a.total_cost - b.total_cost).abs() < 1e-12);
+        assert!((a.log_likelihood - b.log_likelihood).abs() < 1e-12);
+        assert!((a.posterior_prob - b.posterior_prob).abs() < 1e-12);
+        assert!(
+            b.evidence_breakdown
+                .iter()
+                .all(|e| matches!(e.evidence_type.as_str(), "h1_shift" | "c13_shift")),
+            "bare rich peaks must not add extra evidence terms: {:?}",
+            b.evidence_breakdown
+        );
+    }
+}
+
+#[test]
+fn phase38_s2_rich_integration_multiplicity_j_and_robustness() {
+    use nmr_core::chem_analyt::elucidation::{ObservedC13Peak, ObservedH1Peak};
+
+    let cands = vec!["CCOC(=O)C".to_string(), "CCC(=O)OC".to_string()];
+    let sim_cfg = ForwardSimulationConfig::default();
+    let truth = validate_candidate_smiles(&cands[0], None).unwrap();
+    let sim = simulate_candidate_spectra(&truth, &sim_cfg, None).unwrap();
+    let score_cfg = ScoringConfig::default();
+    let sugg_cfg = SuggestionConfig::default();
+
+    // Scale-invariant unnormalized integral ratios (10x) produce identical costs.
+    let make_obs = |scale: f64, noise_mult: Option<&str>| ObservedSpectra {
+        h1_peaks: Some(
+            sim.h1_peaks
+                .iter()
+                .enumerate()
+                .map(|(i, p)| ObservedH1Peak {
+                    shift_ppm: p.shift_ppm,
+                    integral: Some(p.nuclei_count as f64 * scale),
+                    multiplicity: if i == 0 && noise_mult.is_some() {
+                        noise_mult.map(str::to_string)
+                    } else {
+                        Some(p.multiplicity.clone())
+                    },
+                    j_hz: (!p.j_hz.is_empty()).then(|| p.j_hz.clone()),
+                })
+                .collect(),
+        ),
+        c13_peaks: Some(
+            sim.c13_peaks
+                .iter()
+                .map(|p| ObservedC13Peak {
+                    shift_ppm: p.shift_ppm,
+                    carbon_type: p.carbon_type,
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+
+    let r1 = run_elucidation_loop(
+        &cands,
+        &make_obs(1.0, None),
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    let r10 = run_elucidation_loop(
+        &cands,
+        &make_obs(10.0, None),
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert_eq!(r1.ranked_candidates[0].canonical_smiles, "CCOC(C)=O");
+    assert!(
+        (r1.ranked_candidates[0].total_cost - r10.ranked_candidates[0].total_cost).abs() < 1e-12
+    );
+    let top_int = r1.ranked_candidates[0]
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "h1_integration")
+        .unwrap();
+    assert!(top_int.raw_cost.abs() < 1e-12);
+
+    // "m" multiplet gives 0.0 multiplicity cost; single odd peak cannot eliminate true isomer.
+    let rm = run_elucidation_loop(
+        &cands,
+        &make_obs(1.0, Some("m")),
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    let m_ev = rm.ranked_candidates[0]
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "h1_multiplicity")
+        .unwrap();
+    assert!(m_ev.raw_cost.abs() < 1e-12);
+    assert!(m_ev.note.as_deref().unwrap_or("").contains("'m'"));
+
+    let mut noisy_obs = make_obs(1.0, Some("q"));
+    if let Some(ref mut ps) = noisy_obs.h1_peaks {
+        ps[0].integral = Some(100.0); // extreme outlier -> capped at 2.0
+    }
+    let rn = run_elucidation_loop(
+        &cands, &noisy_obs, None, &sim_cfg, &score_cfg, &sugg_cfg, None,
+    )
+    .unwrap();
+    assert_eq!(rn.ranked_candidates[0].canonical_smiles, "CCOC(C)=O");
+    let n_int = rn.ranked_candidates[0]
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "h1_integration")
+        .unwrap();
+    assert!(
+        n_int.raw_cost <= 2.0 + 1e-9,
+        "outlier must be capped <= 2.0, got {}",
+        n_int.raw_cost
+    );
+
+    // Exchangeable broad OH/NH compatible with "br s" and skipped from integration scaling.
+    let eth = validate_candidate_smiles("CCO", None).unwrap();
+    let eth_sim = simulate_candidate_spectra(&eth, &sim_cfg, None).unwrap();
+    let eth_obs = ObservedSpectra {
+        h1_peaks: Some(
+            eth_sim
+                .h1_peaks
+                .iter()
+                .map(|p| ObservedH1Peak {
+                    shift_ppm: p.shift_ppm,
+                    integral: Some(if p.broad { 0.2 } else { p.nuclei_count as f64 }),
+                    multiplicity: Some(if p.broad {
+                        "br s".to_string()
+                    } else {
+                        p.multiplicity.clone()
+                    }),
+                    j_hz: None,
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let eth_sc = score_candidate_against_experiment(&eth, &eth_sim, &eth_obs, &score_cfg).unwrap();
+    let eth_int = eth_sc
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "h1_integration")
+        .unwrap();
+    assert!(eth_int.raw_cost.abs() < 1e-12);
+    assert!(eth_int.note.as_deref().unwrap_or("").contains("broad"));
+    let eth_mult = eth_sc
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "h1_multiplicity")
+        .unwrap();
+    assert!(eth_mult.raw_cost.abs() < 1e-12);
+}
+
+#[test]
+fn phase38_s2_dept_hsqc_anti_double_counting_and_validation() {
+    use nmr_core::chem_analyt::elucidation::{
+        parse_h1_multiplicity, CarbonType, ObservedC13Peak, ObservedH1Peak,
+    };
+
+    let cand = validate_candidate_smiles("CCOC(=O)C", None).unwrap();
+    let sim_cfg = ForwardSimulationConfig::default();
+    let sim = simulate_candidate_spectra(&cand, &sim_cfg, None).unwrap();
+    let score_cfg = ScoringConfig::default();
+
+    let obs_both = ObservedSpectra {
+        c13_peaks: Some(
+            sim.c13_peaks
+                .iter()
+                .map(|p| ObservedC13Peak {
+                    shift_ppm: p.shift_ppm,
+                    carbon_type: p.carbon_type,
+                })
+                .collect(),
+        ),
+        hsqc: Some(
+            sim.hsqc_peaks
+                .iter()
+                .map(|p| ObservedCrossPeak2D {
+                    f2_ppm: p.f2_ppm,
+                    f1_ppm: p.f1_ppm,
+                    carbon_type: Some(CarbonType::CH), // deliberately wrong on HSQC; must be skipped!
+                })
+                .collect(),
+        ),
+        ..Default::default()
+    };
+    let sc_both = score_candidate_against_experiment(&cand, &sim, &obs_both, &score_cfg).unwrap();
+    let ctype_entries: Vec<_> = sc_both
+        .evidence_breakdown
+        .iter()
+        .filter(|e| e.evidence_type == "carbon_type")
+        .collect();
+    assert_eq!(ctype_entries.len(), 1, "carbon_type must be counted once");
+    assert!(ctype_entries[0].raw_cost.abs() < 1e-12);
+    assert!(ctype_entries[0]
+        .note
+        .as_deref()
+        .unwrap_or("")
+        .contains("double-counting"));
+
+    // When only HSQC carries carbon_type, score from HSQC.
+    let obs_hsqc_only = ObservedSpectra {
+        hsqc: obs_both.hsqc.clone(),
+        ..Default::default()
+    };
+    let sc_hsqc =
+        score_candidate_against_experiment(&cand, &sim, &obs_hsqc_only, &score_cfg).unwrap();
+    let ct_hsqc = sc_hsqc
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "carbon_type")
+        .unwrap();
+    assert!(ct_hsqc.raw_cost > 0.0);
+
+    // Multiplicity parser sanity
+    assert!(parse_h1_multiplicity("ddt").is_ok());
+    assert!(parse_h1_multiplicity("br s").unwrap().is_broad);
+    assert!(parse_h1_multiplicity("m").unwrap().is_multiplet);
+    assert!(parse_h1_multiplicity("quin").unwrap().orders == vec![5]);
+    assert!(parse_h1_multiplicity("foo").is_err());
+    assert!(CarbonType::parse("ch2").unwrap() == CarbonType::CH2);
+    assert!(CarbonType::parse("CH4").is_err());
+
+    // Strict input rejections
+    let bad_cases = [
+        ObservedSpectra {
+            h1_ppm: Some(vec![1.0]),
+            h1_peaks: Some(vec![ObservedH1Peak {
+                shift_ppm: 1.0,
+                integral: None,
+                multiplicity: None,
+                j_hz: None,
+            }]),
+            ..Default::default()
+        },
+        ObservedSpectra {
+            c13_ppm: Some(vec![20.0]),
+            c13_peaks: Some(vec![ObservedC13Peak {
+                shift_ppm: 20.0,
+                carbon_type: None,
+            }]),
+            ..Default::default()
+        },
+        ObservedSpectra {
+            h1_peaks: Some(vec![ObservedH1Peak {
+                shift_ppm: 1.0,
+                integral: Some(0.0),
+                multiplicity: None,
+                j_hz: None,
+            }]),
+            ..Default::default()
+        },
+        ObservedSpectra {
+            h1_peaks: Some(vec![ObservedH1Peak {
+                shift_ppm: 1.0,
+                integral: Some(f64::NAN),
+                multiplicity: None,
+                j_hz: None,
+            }]),
+            ..Default::default()
+        },
+        ObservedSpectra {
+            h1_peaks: Some(vec![ObservedH1Peak {
+                shift_ppm: 1.0,
+                integral: None,
+                multiplicity: None,
+                j_hz: Some(vec![-1.0]),
+            }]),
+            ..Default::default()
+        },
+        ObservedSpectra {
+            h1_peaks: Some(vec![ObservedH1Peak {
+                shift_ppm: 1.0,
+                integral: None,
+                multiplicity: Some("bogus".to_string()),
+                j_hz: None,
+            }]),
+            ..Default::default()
+        },
+        ObservedSpectra {
+            hsqc: Some(vec![ObservedCrossPeak2D {
+                f2_ppm: 4.1,
+                f1_ppm: 60.0,
+                carbon_type: Some(CarbonType::C),
+            }]),
+            ..Default::default()
+        },
+    ];
+    for (i, bad) in bad_cases.iter().enumerate() {
+        assert!(
+            matches!(
+                score_candidate_against_experiment(&cand, &sim, bad, &score_cfg),
+                Err(ElucidationError::InvalidInput { .. })
+            ),
+            "bad case {i} must fail closed with InvalidInput"
+        );
+    }
 }

@@ -4393,6 +4393,60 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         true
     );
 
+    // Phase 38 §2: rich 1H + DEPT carbon_type evidence & validation in MCP
+    let rich_res = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCOC(=O)C", "CCC(=O)OC"],
+            "observed": {
+                "h1_peaks": [
+                    { "shift_ppm": 4.12, "integral": 2.0, "multiplicity": "q", "j_hz": [7.0] },
+                    { "shift_ppm": 2.04, "integral": 3.0, "multiplicity": "s" },
+                    { "shift_ppm": 1.26, "integral": 3.0, "multiplicity": "t", "j_hz": [7.0] }
+                ],
+                "c13_peaks": [
+                    { "shift_ppm": 171.1, "carbon_type": "C" },
+                    { "shift_ppm": 60.4, "carbon_type": "CH2" }
+                ],
+                "hsqc": [{ "f2_ppm": 4.12, "f1_ppm": 60.4, "carbon_type": "CH2" }]
+            }
+        }),
+    );
+    assert_eq!(rich_res["result"]["isError"], false, "{rich_res}");
+    let rich_bd = rich_res["result"]["structuredContent"]["ranked_candidates"][0]
+        ["evidence_breakdown"]
+        .as_array()
+        .expect("evidence_breakdown array");
+    assert!(rich_bd
+        .iter()
+        .any(|e| e["evidence_type"] == "h1_integration"));
+    assert!(rich_bd.iter().any(|e| e["evidence_type"] == "carbon_type"
+        && e["note"].as_str().unwrap_or("").contains("double-counting")));
+
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({
+                "candidates": ["CCOC(=O)C"],
+                "observed": { "hsqc": [{ "f2_ppm": 4.1, "f1_ppm": 171.1, "carbon_type": "C" }] }
+            }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({
+                "candidates": ["CCOC(=O)C"],
+                "observed": { "h1_ppm": [1.2], "h1_peaks": [{ "shift_ppm": 1.2 }] }
+            }),
+        )["result"]["isError"],
+        true
+    );
+
     // 3. predict_heteronucleus_shifts: valid multi-nucleus + calibrated NMRexp GNN metadata
     let het_all = call(
         &mut server,

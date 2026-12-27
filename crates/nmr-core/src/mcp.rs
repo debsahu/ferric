@@ -67,8 +67,9 @@ use crate::chem_analyt::conformer_shifts::{
 };
 use crate::chem_analyt::elucidation::{
     run_elucidation_loop, simulate_candidate_spectra, validate_candidate_smiles,
-    CandidateValidationSpec, ElucidationExperimentKind, ForwardSimulationConfig,
-    ObservedCrossPeak2D, ObservedSpectra, ScoringConfig, SuggestionConfig,
+    CandidateValidationSpec, CarbonType, ElucidationExperimentKind, ForwardSimulationConfig,
+    ObservedC13Peak, ObservedCrossPeak2D, ObservedH1Peak, ObservedSpectra, ScoringConfig,
+    SuggestionConfig,
 };
 use crate::chem_analyt::heteronuclei_nmrexp::{
     assess_hetero_calibration, assess_hetero_calibration_with_warning,
@@ -9295,9 +9296,34 @@ impl McpServer {
                 let f1 = item.get("f1_ppm").and_then(Value::as_f64);
                 match (f2, f1) {
                     (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
+                        let carbon_type = match item.get("carbon_type") {
+                            None | Some(Value::Null) => None,
+                            Some(Value::String(s)) => match CarbonType::parse(s) {
+                                Ok(ct) => Some(ct),
+                                Err(e) => {
+                                    return Err(McpCallToolResult::domain_error(
+                                        "invalid_arguments",
+                                        format!("'observed.{key}': {e}"),
+                                    ));
+                                }
+                            },
+                            Some(_) => {
+                                return Err(McpCallToolResult::domain_error(
+                                    "invalid_arguments",
+                                    format!("'observed.{key}' carbon_type must be a string (C, CH, CH2, CH3)"),
+                                ));
+                            }
+                        };
+                        if key == "hsqc" && carbon_type == Some(CarbonType::C) {
+                            return Err(McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                "'observed.hsqc' carbon_type cannot be quaternary 'C'",
+                            ));
+                        }
                         out.push(ObservedCrossPeak2D {
                             f2_ppm: x,
                             f1_ppm: y,
+                            carbon_type,
                         });
                     }
                     _ => {
@@ -9310,6 +9336,78 @@ impl McpServer {
             }
             Ok(Some(out))
         };
+
+        let parse_h1_peaks =
+            |obj: &Map<String, Value>| -> Result<Option<Vec<ObservedH1Peak>>, McpCallToolResult> {
+                let Some(val) = obj.get("h1_peaks") else {
+                    return Ok(None);
+                };
+                if val.is_null() {
+                    return Ok(None);
+                }
+                let Some(arr) = val.as_array() else {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'observed.h1_peaks' must be an array of peak objects",
+                    ));
+                };
+                if arr.len() > MAX_MCP_P35_PEAKS {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("'observed.h1_peaks' exceeds maximum length ({MAX_MCP_P35_PEAKS})"),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match serde_json::from_value::<ObservedH1Peak>(item.clone()) {
+                        Ok(pk) => out.push(pk),
+                        Err(e) => {
+                            return Err(McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                format!("invalid entry in 'observed.h1_peaks': {e}"),
+                            ));
+                        }
+                    }
+                }
+                Ok(Some(out))
+            };
+
+        let parse_c13_peaks =
+            |obj: &Map<String, Value>| -> Result<Option<Vec<ObservedC13Peak>>, McpCallToolResult> {
+                let Some(val) = obj.get("c13_peaks") else {
+                    return Ok(None);
+                };
+                if val.is_null() {
+                    return Ok(None);
+                }
+                let Some(arr) = val.as_array() else {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'observed.c13_peaks' must be an array of peak objects",
+                    ));
+                };
+                if arr.len() > MAX_MCP_P35_PEAKS {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!(
+                            "'observed.c13_peaks' exceeds maximum length ({MAX_MCP_P35_PEAKS})"
+                        ),
+                    ));
+                }
+                let mut out = Vec::with_capacity(arr.len());
+                for item in arr {
+                    match serde_json::from_value::<ObservedC13Peak>(item.clone()) {
+                        Ok(pk) => out.push(pk),
+                        Err(e) => {
+                            return Err(McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                format!("invalid entry in 'observed.c13_peaks': {e}"),
+                            ));
+                        }
+                    }
+                }
+                Ok(Some(out))
+            };
 
         let sim_cfg = ForwardSimulationConfig {
             solvent: solvent.clone(),
@@ -9396,6 +9494,14 @@ impl McpServer {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
+                    let h1_peaks = match parse_h1_peaks(obs_obj) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
+                    let c13_peaks = match parse_c13_peaks(obs_obj) {
+                        Ok(v) => v,
+                        Err(e) => return e,
+                    };
                     let hsqc = match parse_2d(obs_obj, "hsqc") {
                         Ok(v) => v,
                         Err(e) => return e,
@@ -9419,6 +9525,8 @@ impl McpServer {
                     ObservedSpectra {
                         h1_ppm,
                         c13_ppm,
+                        h1_peaks,
+                        c13_peaks,
                         hsqc,
                         hmbc,
                         cosy,
@@ -9526,9 +9634,15 @@ impl McpServer {
         ) {
             Ok(s) => s,
             Err(e) => {
+                let code = match e {
+                    crate::chem_analyt::elucidation::ElucidationError::InvalidInput { .. } => {
+                        "invalid_arguments"
+                    }
+                    _ => "elucidation_error",
+                };
                 return McpCallToolResult::domain_error(
-                    "elucidation_error",
-                    structured_parse_error("elucidation_error", &e.to_string()),
+                    code,
+                    structured_parse_error(code, &e.to_string()),
                 );
             }
         };
@@ -9555,6 +9669,7 @@ impl McpServer {
                     "missing_peaks": c.missing_peaks,
                     "spurious_peaks": c.spurious_peaks,
                     "experiment_scores": c.experiment_scores,
+                    "evidence_breakdown": c.evidence_breakdown,
                 })
             })
             .collect();
@@ -13691,13 +13806,40 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
                         "properties": {
                             "h1_ppm": { "type": "array", "items": { "type": "number" } },
                             "c13_ppm": { "type": "array", "items": { "type": "number" } },
+                            "h1_peaks": {
+                                "type": "array",
+                                "description": "Rich 1H peaks (mutually exclusive with h1_ppm).",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "shift_ppm": { "type": "number" },
+                                        "integral": { "type": "number" },
+                                        "multiplicity": { "type": "string" },
+                                        "j_hz": { "type": "array", "items": { "type": "number" } }
+                                    },
+                                    "required": ["shift_ppm"]
+                                }
+                            },
+                            "c13_peaks": {
+                                "type": "array",
+                                "description": "Rich 13C/DEPT peaks (mutually exclusive with c13_ppm; takes precedence over hsqc[*].carbon_type).",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "shift_ppm": { "type": "number" },
+                                        "carbon_type": { "type": "string", "enum": ["C", "CH", "CH2", "CH3"] }
+                                    },
+                                    "required": ["shift_ppm"]
+                                }
+                            },
                             "hsqc": {
                                 "type": "array",
                                 "items": {
                                     "type": "object",
                                     "properties": {
                                         "f2_ppm": { "type": "number" },
-                                        "f1_ppm": { "type": "number" }
+                                        "f1_ppm": { "type": "number" },
+                                        "carbon_type": { "type": "string", "enum": ["CH", "CH2", "CH3"] }
                                     },
                                     "required": ["f2_ppm", "f1_ppm"]
                                 }
