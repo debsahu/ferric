@@ -1857,7 +1857,7 @@ fn _assert_xeasy_peak_type(_: &XeasyPeak) {}
 /// Run the closed-loop small-molecule CASE elucidation engine with optional rich `1H`
 /// (`integral`, `multiplicity`, `j_hz`) and DEPT/HSQC `carbon_type` evidence.
 #[pyfunction]
-#[pyo3(signature = (candidates, observed, formula=None, solvent="CDCl3", require_neutral=false, beta=1.0))]
+#[pyo3(signature = (candidates, observed, formula=None, solvent="CDCl3", require_neutral=false, beta=None))]
 fn elucidate_structure(
     py: Python<'_>,
     candidates: Vec<String>,
@@ -1865,7 +1865,7 @@ fn elucidate_structure(
     formula: Option<String>,
     solvent: &str,
     require_neutral: bool,
-    beta: f64,
+    beta: Option<f64>,
 ) -> PyResult<PyObject> {
     let json_mod = py.import_bound("json")?;
     let obs_json_str: String = json_mod.call_method1("dumps", (observed,))?.extract()?;
@@ -1877,10 +1877,10 @@ fn elucidate_structure(
             solvent: (!sol_owned.is_empty()).then_some(sol_owned),
             ..ForwardSimulationConfig::default()
         };
-        let score_cfg = ScoringConfig {
-            beta,
-            ..ScoringConfig::default()
-        };
+        let mut score_cfg = ScoringConfig::default();
+        if let Some(b) = beta {
+            score_cfg.beta = b;
+        }
         let sugg_cfg = SuggestionConfig::default();
         let spec = if formula.is_some() || require_neutral {
             Some(CandidateValidationSpec {

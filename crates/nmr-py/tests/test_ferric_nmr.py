@@ -1496,6 +1496,19 @@ def test_elucidate_structure_rich_evidence():
     assert top["canonical_smiles"] == "CCOC(C)=O"
     ev_types = {e["evidence_type"] for e in top["evidence_breakdown"]}
     assert {"h1_integration", "h1_multiplicity", "h1_j_coupling", "carbon_type"} <= ev_types
+    assert "relative to the supplied candidate pool" in res["probability_scope_note"]
+    assert res["none_of_these_fit"] is False
+    assert res["verdict"] in ("converged", "refine_connectivity")
+
+    nof = ferric_nmr.elucidate_structure(
+        ["CCCC", "CC(C)C"],
+        {
+            "h1_ppm": [7.85, 7.62, 7.48, 7.41, 10.02],
+            "c13_ppm": [192.4, 136.2, 134.5, 129.8, 129.1],
+        },
+    )
+    assert nof["none_of_these_fit"] is True
+    assert nof["verdict"] == "scaffold_restart_required"
 
     with pytest.raises(ValueError):
         ferric_nmr.elucidate_structure(

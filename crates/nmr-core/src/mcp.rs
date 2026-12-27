@@ -9181,7 +9181,7 @@ impl McpServer {
             },
         };
         let beta = match args.get("beta") {
-            None | Some(Value::Null) => 1.0,
+            None | Some(Value::Null) => ScoringConfig::default().beta,
             Some(v) => match v.as_f64() {
                 Some(x) if x.is_finite() && x > 0.0 => x,
                 _ => {
@@ -9683,6 +9683,11 @@ impl McpServer {
         McpCallToolResult::ok_json(&json!({
             "source": source,
             "synthetic_demo": synthetic_demo,
+            "verdict": session.verdict.as_str(),
+            "none_of_these_fit": session.none_of_these_fit,
+            "none_of_these_fit_prob": session.none_of_these_fit_prob,
+            "none_of_these_fit_reason": session.none_of_these_fit_reason,
+            "probability_scope_note": session.probability_scope_note,
             "formula_constraint": effective_formula,
             "solvent": solvent,
             "mhz": mhz,
@@ -13924,7 +13929,7 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
                     },
                     "beta": {
                         "type": "number",
-                        "description": "Optional softmax inverse temperature > 0 (default: 1.0)."
+                        "description": "Optional softmax inverse temperature > 0 (default: 0.47, dev-calibrated)."
                     }
                 },
                 "additionalProperties": false

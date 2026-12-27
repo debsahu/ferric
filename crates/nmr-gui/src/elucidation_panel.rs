@@ -687,9 +687,25 @@ fn render_loop_tab(
         ui.add_space(6.0);
     }
 
+    if res.none_of_these_fit {
+        let reason = res.none_of_these_fit_reason.as_deref().unwrap_or(
+            "Best candidate does not adequately explain the observed spectra; consider restarting with a broader scaffold set.",
+        );
+        render_amber_banner(
+            ui,
+            &format!(
+                "None of these fit — Scaffold restart recommended (p_none={:.2})",
+                res.none_of_these_fit_prob
+            ),
+            reason,
+        );
+        ui.add_space(6.0);
+    }
+
     ui.label(
         egui::RichText::new(format!(
-            "Ranked Hypotheses — entropy {:.3} bits{}",
+            "Ranked Hypotheses — verdict: {} | entropy {:.3} bits{}",
+            res.verdict,
             res.posterior_entropy_bits,
             if res.is_degenerate {
                 " (degenerate pool)"
@@ -699,6 +715,11 @@ fn render_loop_tab(
         ))
         .strong()
         .size(TYPE_BODY_PX),
+    );
+    ui.label(
+        egui::RichText::new(&res.probability_scope_note)
+            .size(TYPE_CAPTION_PX)
+            .color(egui::Color32::from_gray(95)),
     );
     egui::Grid::new("elucidation_ranked_grid")
         .striped(true)
@@ -1956,5 +1977,35 @@ mod tests {
         // Validation errors clear cleanly
         assert!(parse_h1_input("4.12 -1 q 7.0").is_err());
         assert!(parse_c13_input("171.1 CH4").is_err());
+        assert!(
+            texts.contains("relative to the supplied candidate pool"),
+            "{texts}"
+        );
+        assert!(texts.contains("verdict:"), "{texts}");
+
+        // Phase 38 §3: mismatched pool renders amber Scaffold restart banner
+        state.candidates_text = "CCCC\nCC(C)C".to_string();
+        state.h1_shifts_text = "7.85, 7.62, 7.48, 7.41, 10.02".to_string();
+        state.c13_shifts_text = "192.4, 136.2, 134.5, 129.8, 129.1".to_string();
+        state.run_loop();
+        assert!(state.session_result.as_ref().unwrap().none_of_these_fit);
+        let mut out_nof = egui::FullOutput::default();
+        for _ in 0..2 {
+            out_nof = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out_nof.textures_delta.clear();
+        }
+        let nof_texts = collect_rendered_text(&out_nof.shapes).join("\n");
+        assert!(
+            nof_texts.contains("None of these fit — Scaffold restart recommended"),
+            "{nof_texts}"
+        );
     }
 }

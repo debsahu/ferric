@@ -16,6 +16,9 @@
 //!   (DEPT-135 carbon multiplicity phase: `CH`/`CH3` positive, `CH2` negative, `C` absent).
 //! - Huber, P. J., *Ann. Math. Stat.* **1964**, 35, 73–101 (robust bounded/capped loss terms
 //!   for overlap, exchange broadening, and noisy peak evidence).
+//! - Guo, C., Pleiss, G., Sun, Y. & Weinberger, K. Q., *ICML* **2017** (temperature scaling
+//!   and expected calibration error, ECE).
+//! - Brier, G. W., *Mon. Weather Rev.* **1950**, 78, 1–3 (Brier proper scoring rule).
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -1320,8 +1323,155 @@ pub struct ExperimentMatchScore {
     pub residuals_2d: Vec<PeakResidual2D>,
 }
 
-fn default_evidence_weight() -> f64 {
-    0.5
+/// Dev-calibrated defaults fitted strictly on the 60% scaffold-split Dev-Fit subset of
+/// `dev_unseen_v2.jsonl` (`n = 179` same-formula isomer pools, `45` omitted-truth pools;
+/// acyclic molecules split by `inchikey14` hash; see `scripts/calibrate_elucidation_dev.py`).
+pub const DEFAULT_CALIBRATED_BETA: f64 = 0.47;
+pub const DEFAULT_WEIGHT_H1_INTEGRATION: f64 = 0.5;
+pub const DEFAULT_WEIGHT_H1_MULTIPLICITY: f64 = 0.6;
+pub const DEFAULT_WEIGHT_H1_J_COUPLING: f64 = 0.6;
+pub const DEFAULT_WEIGHT_CARBON_TYPE: f64 = 0.7;
+pub const DEFAULT_NOF_INTERCEPT: f64 = -3.0355;
+pub const DEFAULT_NOF_W_SHIFT_COST_PER_PEAK: f64 = 1.7292;
+pub const DEFAULT_NOF_W_UNEXPLAINED_FRAC: f64 = 0.4142;
+pub const DEFAULT_NOF_W_MAX_PEAK_Z: f64 = 0.5504;
+pub const DEFAULT_NOF_THRESHOLD: f64 = 0.5;
+
+/// Explicit scope note reminding callers that candidate posteriors are normalized
+/// strictly over the supplied pool (use `none_of_these_fit` for absolute fit).
+pub const PROBABILITY_SCOPE_NOTE: &str =
+    "Posterior probabilities are relative to the supplied candidate pool and sum to 1.0 across supplied candidates; use none_of_these_fit / none_of_these_fit_prob to assess absolute fit.";
+
+fn default_weight_h1_integration() -> f64 {
+    DEFAULT_WEIGHT_H1_INTEGRATION
+}
+fn default_weight_h1_multiplicity() -> f64 {
+    DEFAULT_WEIGHT_H1_MULTIPLICITY
+}
+fn default_weight_h1_j_coupling() -> f64 {
+    DEFAULT_WEIGHT_H1_J_COUPLING
+}
+fn default_weight_carbon_type() -> f64 {
+    DEFAULT_WEIGHT_CARBON_TYPE
+}
+fn default_nof_intercept() -> f64 {
+    DEFAULT_NOF_INTERCEPT
+}
+fn default_nof_w_shift_cost_per_peak() -> f64 {
+    DEFAULT_NOF_W_SHIFT_COST_PER_PEAK
+}
+fn default_nof_w_unexplained_frac() -> f64 {
+    DEFAULT_NOF_W_UNEXPLAINED_FRAC
+}
+fn default_nof_w_max_peak_z() -> f64 {
+    DEFAULT_NOF_W_MAX_PEAK_Z
+}
+fn default_nof_threshold() -> f64 {
+    DEFAULT_NOF_THRESHOLD
+}
+
+/// Overall CASE session verdict derived from absolute goodness-of-fit and pool separation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ElucidationVerdict {
+    Converged,
+    #[default]
+    RefineConnectivity,
+    ScaffoldRestartRequired,
+}
+
+impl ElucidationVerdict {
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Converged => "converged",
+            Self::RefineConnectivity => "refine_connectivity",
+            Self::ScaffoldRestartRequired => "scaffold_restart_required",
+        }
+    }
+}
+
+impl fmt::Display for ElucidationVerdict {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// One reliability-diagram bin for calibration diagnostics (Guo et al., *ICML* **2017**).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ReliabilityBin {
+    pub lo: f64,
+    pub hi: f64,
+    pub count: usize,
+    pub mean_confidence: f64,
+    pub empirical_accuracy: f64,
+}
+
+/// Brier proper scoring rule `mean((p_i - y_i)^2)` (Brier, *Mon. Weather Rev.* **1950**, 78, 1–3).
+pub fn brier_score(probs: &[f64], labels: &[bool]) -> f64 {
+    let n = probs.len().min(labels.len());
+    if n == 0 {
+        return 0.0;
+    }
+    let sum: f64 = probs[..n]
+        .iter()
+        .zip(&labels[..n])
+        .map(|(&p, &y)| {
+            let yf = if y { 1.0 } else { 0.0 };
+            (p - yf) * (p - yf)
+        })
+        .sum();
+    sum / n as f64
+}
+
+/// Equal-width reliability-diagram bins over `[0, 1]` (Guo et al., *ICML* **2017**).
+pub fn reliability_bins(probs: &[f64], labels: &[bool], n_bins: usize) -> Vec<ReliabilityBin> {
+    let k = n_bins.max(1);
+    let n = probs.len().min(labels.len());
+    let mut bins = Vec::with_capacity(k);
+    for b in 0..k {
+        let lo = b as f64 / k as f64;
+        let hi = (b + 1) as f64 / k as f64;
+        let mut count = 0usize;
+        let mut conf_sum = 0.0;
+        let mut acc_sum = 0.0;
+        for i in 0..n {
+            let p = probs[i];
+            let in_bin = (p >= lo && p < hi) || (b + 1 == k && (p - hi).abs() <= 1e-12);
+            if in_bin {
+                count += 1;
+                conf_sum += p;
+                if labels[i] {
+                    acc_sum += 1.0;
+                }
+            }
+        }
+        let (mean_confidence, empirical_accuracy) = if count > 0 {
+            (conf_sum / count as f64, acc_sum / count as f64)
+        } else {
+            (0.0, 0.0)
+        };
+        bins.push(ReliabilityBin {
+            lo,
+            hi,
+            count,
+            mean_confidence,
+            empirical_accuracy,
+        });
+    }
+    bins
+}
+
+/// Expected Calibration Error (ECE) over equal-width bins (Guo et al., *ICML* **2017**).
+pub fn expected_calibration_error(probs: &[f64], labels: &[bool], n_bins: usize) -> f64 {
+    let n = probs.len().min(labels.len());
+    if n == 0 {
+        return 0.0;
+    }
+    reliability_bins(probs, labels, n_bins)
+        .into_iter()
+        .filter(|b| b.count > 0)
+        .map(|b| (b.count as f64 / n as f64) * (b.empirical_accuracy - b.mean_confidence).abs())
+        .sum()
 }
 
 /// Per-evidence-type contribution record surfaced on [`ElucidationCandidateScore`].
@@ -1337,7 +1487,8 @@ pub struct EvidenceContribution {
     pub note: Option<String>,
 }
 
-/// Parameters controlling peak matching tolerances, penalties, and likelihood weights.
+/// Parameters controlling peak matching tolerances, penalties, likelihood weights,
+/// temperature scaling, and the pool-size-independent `"none of these fit"` detector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoringConfig {
     pub min_sigma_h1_ppm: f64,
@@ -1353,20 +1504,36 @@ pub struct ScoringConfig {
     pub weight_cosy: f64,
     pub weight_noesy: f64,
     pub weight_roesy: f64,
-    /// Soft evidence weight for `1H` integration (initial default `0.5`; Phase 38 §3 fits on dev).
-    #[serde(default = "default_evidence_weight")]
+    /// Dev-calibrated soft weight for `1H` integration (`0.5`).
+    #[serde(default = "default_weight_h1_integration")]
     pub weight_h1_integration: f64,
-    /// Soft evidence weight for `1H` multiplicity (initial default `0.5`; Phase 38 §3 fits on dev).
-    #[serde(default = "default_evidence_weight")]
+    /// Dev-calibrated soft weight for `1H` multiplicity (`0.6`).
+    #[serde(default = "default_weight_h1_multiplicity")]
     pub weight_h1_multiplicity: f64,
-    /// Soft evidence weight for `1H` `J` couplings (initial default `0.5`; Phase 38 §3 fits on dev).
-    #[serde(default = "default_evidence_weight")]
+    /// Dev-calibrated soft weight for `1H` `J` couplings (`0.6`).
+    #[serde(default = "default_weight_h1_j_coupling")]
     pub weight_h1_j_coupling: f64,
-    /// Soft evidence weight for DEPT/HSQC carbon type (initial default `0.5`; Phase 38 §3 fits on dev).
-    #[serde(default = "default_evidence_weight")]
+    /// Dev-calibrated soft weight for DEPT/HSQC carbon type (`0.7`).
+    #[serde(default = "default_weight_carbon_type")]
     pub weight_carbon_type: f64,
-    /// Inverse temperature scaling log-likelihood before softmax posterior normalization.
+    /// Inverse temperature scaling log-likelihood before softmax posterior normalization
+    /// (dev-calibrated default `0.47`; Guo et al., *ICML* **2017**).
     pub beta: f64,
+    /// Monotone logistic intercept for `"none of these fit"` detection (fitted on Dev-Fit).
+    #[serde(default = "default_nof_intercept")]
+    pub nof_intercept: f64,
+    /// Logistic weight on best candidate's per-peak 1D shift residual cost.
+    #[serde(default = "default_nof_w_shift_cost_per_peak")]
+    pub nof_w_shift_cost_per_peak: f64,
+    /// Logistic weight on best candidate's unexplained missing/spurious peak fraction.
+    #[serde(default = "default_nof_w_unexplained_frac")]
+    pub nof_w_unexplained_frac: f64,
+    /// Logistic weight on best candidate's worst matched 1D peak z-score (capped at `10.0`).
+    #[serde(default = "default_nof_w_max_peak_z")]
+    pub nof_w_max_peak_z: f64,
+    /// Probability threshold for flagging `none_of_these_fit = true`.
+    #[serde(default = "default_nof_threshold")]
+    pub nof_threshold: f64,
 }
 
 impl Default for ScoringConfig {
@@ -1385,11 +1552,16 @@ impl Default for ScoringConfig {
             weight_cosy: 1.25,
             weight_noesy: 1.0,
             weight_roesy: 1.0,
-            weight_h1_integration: default_evidence_weight(),
-            weight_h1_multiplicity: default_evidence_weight(),
-            weight_h1_j_coupling: default_evidence_weight(),
-            weight_carbon_type: default_evidence_weight(),
-            beta: 1.0,
+            weight_h1_integration: DEFAULT_WEIGHT_H1_INTEGRATION,
+            weight_h1_multiplicity: DEFAULT_WEIGHT_H1_MULTIPLICITY,
+            weight_h1_j_coupling: DEFAULT_WEIGHT_H1_J_COUPLING,
+            weight_carbon_type: DEFAULT_WEIGHT_CARBON_TYPE,
+            beta: DEFAULT_CALIBRATED_BETA,
+            nof_intercept: DEFAULT_NOF_INTERCEPT,
+            nof_w_shift_cost_per_peak: DEFAULT_NOF_W_SHIFT_COST_PER_PEAK,
+            nof_w_unexplained_frac: DEFAULT_NOF_W_UNEXPLAINED_FRAC,
+            nof_w_max_peak_z: DEFAULT_NOF_W_MAX_PEAK_Z,
+            nof_threshold: DEFAULT_NOF_THRESHOLD,
         }
     }
 }
@@ -1961,7 +2133,113 @@ pub struct ElucidationSessionResult {
     pub top_candidate_posterior: f64,
     pub posterior_entropy_bits: f64,
     pub is_degenerate: bool,
+    #[serde(default)]
+    pub none_of_these_fit: bool,
+    #[serde(default)]
+    pub none_of_these_fit_prob: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub none_of_these_fit_reason: Option<String>,
+    #[serde(default)]
+    pub probability_scope_note: String,
+    #[serde(default)]
+    pub verdict: ElucidationVerdict,
     pub summary_note: String,
+}
+
+fn sigmoid_f64(x: f64) -> f64 {
+    if x >= 40.0 {
+        1.0
+    } else if x <= -40.0 {
+        0.0
+    } else {
+        1.0 / (1.0 + (-x).exp())
+    }
+}
+
+/// Pool-size-independent `"none of these fit"` evaluation using only the top-ranked
+/// candidate's absolute fit features (shift cost/peak, unexplained fraction, worst peak z).
+fn evaluate_none_of_these_fit(
+    top: Option<&ElucidationCandidateScore>,
+    observed: &ObservedSpectra,
+    cfg: &ScoringConfig,
+) -> (bool, f64, Option<String>) {
+    let Some(best) = top else {
+        return (
+            true,
+            1.0,
+            Some("No valid candidates remained after validation.".to_string()),
+        );
+    };
+    let n_obs_h1 = observed
+        .h1_ppm
+        .as_ref()
+        .map(Vec::len)
+        .or_else(|| observed.h1_peaks.as_ref().map(Vec::len))
+        .unwrap_or(0);
+    let n_obs_c13 = observed
+        .c13_ppm
+        .as_ref()
+        .map(Vec::len)
+        .or_else(|| observed.c13_peaks.as_ref().map(Vec::len))
+        .unwrap_or(0);
+    let n_obs_2d: usize = ElucidationExperimentKind::ALL_2D
+        .iter()
+        .filter_map(|&e| observed.peaks_2d(e).map(|ps| ps.len()))
+        .sum();
+    if n_obs_h1 + n_obs_c13 + n_obs_2d == 0 {
+        return (false, 0.0, None);
+    }
+
+    let shift_raw: f64 = best
+        .evidence_breakdown
+        .iter()
+        .filter(|e| matches!(e.evidence_type.as_str(), "h1_shift" | "c13_shift"))
+        .map(|e| e.raw_cost)
+        .sum();
+    let denom_shift = if n_obs_h1 + n_obs_c13 > 0 {
+        (n_obs_h1 + n_obs_c13) as f64
+    } else {
+        n_obs_2d.max(1) as f64
+    };
+    let shift_cost_per_peak = if n_obs_h1 + n_obs_c13 > 0 {
+        shift_raw / denom_shift
+    } else {
+        best.total_cost / denom_shift
+    };
+    let total_peaks = (best.matched_peaks + best.missing_peaks + best.spurious_peaks).max(1);
+    let unexplained_frac = (best.missing_peaks + best.spurious_peaks) as f64 / total_peaks as f64;
+    let mut max_z = 0.0f64;
+    let mut matched_1d = 0usize;
+    for es in &best.experiment_scores {
+        for r in &es.residuals_1d {
+            matched_1d += 1;
+            max_z = max_z.max(r.z_score);
+        }
+        if es.experiment.is_2d() {
+            for r in &es.residuals_2d {
+                max_z = max_z.max(r.z_distance);
+            }
+        }
+    }
+    if matched_1d == 0 && (n_obs_h1 + n_obs_c13 > 0) && best.matched_peaks == 0 {
+        max_z = cfg.missing_penalty_1d;
+    }
+    max_z = max_z.min(10.0);
+
+    let logit = cfg.nof_intercept
+        + cfg.nof_w_shift_cost_per_peak * shift_cost_per_peak
+        + cfg.nof_w_unexplained_frac * unexplained_frac
+        + cfg.nof_w_max_peak_z * max_z;
+    let prob = sigmoid_f64(logit);
+    let flagged = prob >= cfg.nof_threshold;
+    let reason = flagged.then(|| {
+        format!(
+            "Best candidate {} fits poorly (p_none={prob:.3}, cost/peak={shift_cost_per_peak:.2}, unexplained={:.0}%, max_z={max_z:.2}); scaffold restart recommended.",
+            best.canonical_smiles,
+            unexplained_frac * 100.0
+        )
+    });
+    (flagged, prob, reason)
 }
 
 /// Run one full `validate -> simulate -> score -> rank -> suggest_next_2d_experiments` cycle.
@@ -2055,6 +2333,23 @@ pub fn run_elucidation_loop(
         }
     }
 
+    let (none_of_these_fit, none_of_these_fit_prob, none_of_these_fit_reason) =
+        evaluate_none_of_these_fit(ranked_candidates.first(), observed, score_config);
+    let verdict = if none_of_these_fit {
+        ElucidationVerdict::ScaffoldRestartRequired
+    } else if ranked_candidates.len() == 1 || (top_candidate_posterior >= 0.75 && !is_degenerate) {
+        ElucidationVerdict::Converged
+    } else {
+        ElucidationVerdict::RefineConnectivity
+    };
+    let probability_scope_note = PROBABILITY_SCOPE_NOTE.to_string();
+
+    if none_of_these_fit {
+        if let Some(ref reason) = none_of_these_fit_reason {
+            summary_note.push_str(&format!(" WARNING: {reason}"));
+        }
+    }
+
     Ok(ElucidationSessionResult {
         ranked_candidates,
         rejected_candidates,
@@ -2063,6 +2358,11 @@ pub fn run_elucidation_loop(
         top_candidate_posterior,
         posterior_entropy_bits,
         is_degenerate,
+        none_of_these_fit,
+        none_of_these_fit_prob,
+        none_of_these_fit_reason,
+        probability_scope_note,
+        verdict,
         summary_note,
     })
 }

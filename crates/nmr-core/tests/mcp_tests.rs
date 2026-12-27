@@ -4447,6 +4447,28 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         true
     );
 
+    // Phase 38 §3: none_of_these_fit, verdict, and probability_scope_note surfaced in MCP
+    let nof_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCCC", "CC(C)C"],
+            "observed": {
+                "h1_ppm": [7.85, 7.62, 7.48, 7.41, 10.02],
+                "c13_ppm": [192.4, 136.2, 134.5, 129.8, 129.1]
+            }
+        }),
+    );
+    assert_eq!(nof_mcp["result"]["isError"], false, "{nof_mcp}");
+    let nsc = &nof_mcp["result"]["structuredContent"];
+    assert_eq!(nsc["none_of_these_fit"], true);
+    assert_eq!(nsc["verdict"], "scaffold_restart_required");
+    assert!(nsc["probability_scope_note"]
+        .as_str()
+        .unwrap()
+        .contains("relative to the supplied candidate pool"));
+    assert!(nsc["none_of_these_fit_reason"].as_str().is_some());
+
     // 3. predict_heteronucleus_shifts: valid multi-nucleus + calibrated NMRexp GNN metadata
     let het_all = call(
         &mut server,

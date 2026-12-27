@@ -386,6 +386,33 @@ fn test_phase38_s2_elucidate_cli_rich_evidence_and_rejections() {
         .output()
         .expect("run bad hsqc");
     assert!(!bad.status.success());
+
+    // Phase 38 §3: mismatched pool triggers none_of_these_fit + scaffold_restart_required
+    let nof_path = tmp.path.join("nof.json");
+    fs::write(
+        &nof_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCCC", "CC(C)C"],
+            "observed": {
+                "h1_ppm": [7.85, 7.62, 7.48, 7.41, 10.02],
+                "c13_ppm": [192.4, 136.2, 134.5, 129.8, 129.1]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let nof_out = Command::new(ferric_bin())
+        .args(["elucidate", "--input", nof_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run nof elucidate");
+    assert!(nof_out.status.success());
+    let nj: Value = serde_json::from_slice(&nof_out.stdout).expect("parse nof json");
+    assert_eq!(nj["session"]["none_of_these_fit"], true);
+    assert_eq!(nj["session"]["verdict"], "scaffold_restart_required");
+    assert!(nj["session"]["probability_scope_note"]
+        .as_str()
+        .unwrap()
+        .contains("relative to the supplied candidate pool"));
 }
 
 #[test]

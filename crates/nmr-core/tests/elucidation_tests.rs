@@ -1207,3 +1207,119 @@ fn phase38_s2_dept_hsqc_anti_double_counting_and_validation() {
         );
     }
 }
+
+#[test]
+fn phase38_s3_calibration_metrics_none_of_these_fit_and_beta_override() {
+    use nmr_core::chem_analyt::elucidation::{
+        brier_score, expected_calibration_error, reliability_bins, ElucidationVerdict,
+        DEFAULT_CALIBRATED_BETA,
+    };
+
+    // Calibration metric helpers
+    let probs = [0.9, 0.8, 0.2, 0.1];
+    let labels = [true, true, false, false];
+    let bs = brier_score(&probs, &labels);
+    assert!((bs - ((0.01 + 0.04 + 0.04 + 0.01) / 4.0)).abs() < 1e-12);
+    let bins = reliability_bins(&probs, &labels, 5);
+    assert_eq!(bins.len(), 5);
+    let ece = expected_calibration_error(&probs, &labels, 5);
+    assert!((0.0..=1.0).contains(&ece));
+    assert!((brier_score(&[], &[]) - 0.0).abs() < 1e-12);
+    assert!((expected_calibration_error(&[], &[], 10) - 0.0).abs() < 1e-12);
+
+    // Good pool -> none_of_these_fit == false, Converged, relative scope note present
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+    assert!((score_cfg.beta - DEFAULT_CALIBRATED_BETA).abs() < 1e-12);
+    let sugg_cfg = SuggestionConfig::default();
+    let good_obs = build_observed_from_sim("CCOC(=O)C", &sim_cfg, 0.03, 0.4, false);
+    let good_res = run_elucidation_loop(
+        &["CCOC(=O)C".to_string(), "CCC(=O)OC".to_string()],
+        &good_obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(!good_res.none_of_these_fit);
+    assert!(good_res.none_of_these_fit_prob < 0.5);
+    assert_eq!(good_res.verdict, ElucidationVerdict::Converged);
+    assert!(good_res
+        .probability_scope_note
+        .contains("relative to the supplied candidate pool"));
+
+    // Mismatched pool (aromatic spectra vs aliphatic decoys) -> ScaffoldRestartRequired
+    let bad_obs = ObservedSpectra {
+        h1_ppm: Some(vec![7.85, 7.62, 7.48, 7.41, 10.02]),
+        c13_ppm: Some(vec![192.4, 136.2, 134.5, 129.8, 129.1]),
+        ..Default::default()
+    };
+    let bad_small = run_elucidation_loop(
+        &["CCCC".to_string(), "CC(C)C".to_string()],
+        &bad_obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(bad_small.none_of_these_fit);
+    assert!(bad_small.none_of_these_fit_prob >= 0.5);
+    assert!(bad_small.none_of_these_fit_reason.is_some());
+    assert_eq!(
+        bad_small.verdict,
+        ElucidationVerdict::ScaffoldRestartRequired
+    );
+
+    // Pool-size independence: adding worse decoys must NOT change none_of_these_fit_prob
+    let bad_large = run_elucidation_loop(
+        &[
+            "CCCC".to_string(),
+            "CC(C)C".to_string(),
+            "CCCCCC".to_string(),
+            "CCCCC(C)C".to_string(),
+        ],
+        &bad_obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert!((bad_small.none_of_these_fit_prob - bad_large.none_of_these_fit_prob).abs() < 1e-12);
+
+    // Explicit beta override honored
+    let sharp_cfg = ScoringConfig {
+        beta: 2.0,
+        ..ScoringConfig::default()
+    };
+    let soft_cfg = ScoringConfig {
+        beta: 0.1,
+        ..ScoringConfig::default()
+    };
+    let r_sharp = run_elucidation_loop(
+        &["CCOC(=O)C".to_string(), "CCC(=O)OC".to_string()],
+        &good_obs,
+        None,
+        &sim_cfg,
+        &sharp_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    let r_soft = run_elucidation_loop(
+        &["CCOC(=O)C".to_string(), "CCC(=O)OC".to_string()],
+        &good_obs,
+        None,
+        &sim_cfg,
+        &soft_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(r_sharp.top_candidate_posterior > r_soft.top_candidate_posterior);
+}

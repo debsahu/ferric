@@ -188,7 +188,7 @@ pub fn elucidate_usage() -> &'static str {
          \"exact_mass_da\": 88.05243,                          // optional monoisotopic mass filter (Da)\n\
          \"exact_mass_tol_da\": 0.005,                         // optional mass tolerance (Da, default: 0.005)\n\
          \"require_neutral\": false,                           // optional neutrality gate (default: false)\n\
-         \"beta\": 1.0,                                        // optional softmax inverse temperature (> 0)\n\
+         \"beta\": 0.47,                                       // optional softmax inverse temperature (> 0; dev-calibrated default: 0.47)\n\
          \"through_space_contacts\": {                         // optional per-SMILES 3D H-H contacts (Angstrom)\n\
            \"CCOC(=O)C\": [{\"atom_a\": 0, \"atom_b\": 1, \"distance_angstrom\": 2.4}]\n\
          }\n\
@@ -278,7 +278,7 @@ fn demo_synthetic_input(solvent: Option<&str>) -> Result<(ElucidateJsonInput, St
         exact_mass_da: None,
         exact_mass_tol_da: None,
         require_neutral: true,
-        beta: Some(1.0),
+        beta: None,
         through_space_contacts: None,
     };
     Ok((
@@ -323,6 +323,17 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         "  Entropy / top P:  H={:.3} bits, P_top={:.3}, degenerate={}",
         s.posterior_entropy_bits, s.top_candidate_posterior, s.is_degenerate
     );
+    let _ = writeln!(
+        out,
+        "  Verdict:          {}  (none_of_these_fit={}, p_none={:.3})",
+        s.verdict, s.none_of_these_fit, s.none_of_these_fit_prob
+    );
+    if s.none_of_these_fit {
+        if let Some(ref r) = s.none_of_these_fit_reason {
+            let _ = writeln!(out, "  WARNING:          {r}");
+        }
+    }
+    let _ = writeln!(out, "  Scope note:       {}", s.probability_scope_note);
     let _ = writeln!(out, "  Summary:          {}", s.summary_note);
 
     let _ = writeln!(out, "\nRanked candidates ({}):", s.ranked_candidates.len());
