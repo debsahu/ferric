@@ -24,6 +24,12 @@ use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::chem_mol::{parse_smiles, read_mol, read_sdf};
 use serde::Serialize;
 
+/// Maximum `--max-attempts` accepted by `ferric conformers` (`4 * MAX_CONFORMER_GEN_COUNT` = 256).
+/// Neither MCP (`mcp.rs`) nor Python (`nmr-py/src/lib.rs`) accepts caller-supplied `max_attempts`
+/// (both hardcode `24usize.max(n_conformers)` with `n_conformers <= 64`, while GUI uses
+/// `(n_conf * 3).max(24)` <= 192); capping CLI at 256 covers all oversampling ranges safely.
+const MAX_CLI_CONFORMER_ATTEMPTS: usize = MAX_CONFORMER_GEN_COUNT * 4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ConformerOutputFormat {
     Sdf,
@@ -86,7 +92,7 @@ Options:
   --n-conformers <N>           Target number of deduplicated conformers (1..=64, default: 8).
   --seed <u64>                 Deterministic PRNG seed (default: 42).
   --temp-k <K>                 Temperature in Kelvin for Boltzmann weights (default: 298.15).
-  --max-attempts <N>           Distance-geometry embedding attempts (default: max(24, n_conformers)).
+  --max-attempts <N>           Distance-geometry embedding attempts (1..=256, default: max(24, n_conformers)).
   --rmsd-threshold <A>         Heavy-atom Kabsch RMSD pruning threshold in Å (default: 0.35).
   --energy-window <kcal/mol>   Energy window above lowest conformer (default: 5.0).
   --format <sdf|xyz|json>      Output format (default: sdf).
@@ -254,8 +260,10 @@ pub fn run_conformers_cli(args: &[String]) -> Result<(), String> {
                 let v: usize = raw
                     .parse()
                     .map_err(|e| format!("invalid --max-attempts {raw:?}: {e}"))?;
-                if v == 0 {
-                    return Err("--max-attempts must be >= 1".to_string());
+                if v == 0 || v > MAX_CLI_CONFORMER_ATTEMPTS {
+                    return Err(format!(
+                        "--max-attempts must be in 1..={MAX_CLI_CONFORMER_ATTEMPTS}, got {v}"
+                    ));
                 }
                 max_attempts_override = Some(v);
             }

@@ -20,7 +20,7 @@ use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     assess_hetero_calibration_with_warning, predict_all_heteronucleus_shifts_in_solvent,
     HeteroShiftPrediction,
 };
-use nmr_core::chem_analyt::{AnalytAtom, AnalytBond, AnalytMol};
+use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::chem_assign::AutoAssign1DResult;
 use nmr_core::chem_mol;
 use nmr_core::chem_render::{
@@ -44,8 +44,7 @@ const ARROW_SNAP_DEG: f64 = 15.0;
 const DEFAULT_PIXELS_PER_BOND: f32 = 38.0;
 
 /// Provenance note rendered for single-env calibrated heteronuclear GNN predictions.
-pub const HETERO_GNN_NOTE: &str =
-    "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)";
+pub use nmr_core::chem_analyt::heteronuclei_nmrexp::NMREXP_CALIBRATED_UNCERTAINTY_LABEL as HETERO_GNN_NOTE;
 
 /// Provenance note rendered for rule-based / fallback heteronuclear shift predictions.
 pub const HETERO_RULE_NOTE: &str = "literature-estimate ±σ (uncalibrated)";
@@ -659,7 +658,7 @@ impl ChemDrawPanel {
             cached_hetero_is_calibrated: false,
             show_conformers_modal: false,
             conformer_count_target: 8,
-            conformer_seed: 0,
+            conformer_seed: 42,
             conformer_export_format: ConformerExportFormat::Sdf,
             conformer_summary: None,
             conformer_error: None,
@@ -844,6 +843,7 @@ impl ChemDrawPanel {
         self.redo_stack.clear();
         self.auto_assign_result = None;
         self.pending_swap_source = None;
+        self.clear_conformer_state();
         self.scene_dirty = true;
     }
 
@@ -1423,6 +1423,9 @@ impl ChemDrawPanel {
         let sel: BTreeSet<u32> = self.selected_atoms.iter().map(|&i| i as u32).collect();
         let (active_scene, active_idx, total_mols) =
             extract_active_molecule_subgraph(&self.scene, &sel, self.active_molecule_index);
+        if active_idx != self.active_molecule_index {
+            self.clear_conformer_state();
+        }
         self.active_molecule_index = active_idx;
         self.total_molecules = total_mols;
         let props_target = properties_target_scene(&self.scene, &active_scene, active_idx);
@@ -2294,6 +2297,11 @@ impl ChemDrawPanel {
         Ok((spec, format!("{report}{active_note}")))
     }
 
+    fn clear_conformer_state(&mut self) {
+        self.conformer_summary = None;
+        self.conformer_error = None;
+    }
+
     fn clear_transient_state(&mut self) {
         self.selected_atoms.clear();
         self.highlighted_nmr_atoms.clear();
@@ -2302,6 +2310,7 @@ impl ChemDrawPanel {
         self.hovered_peak_idx = None;
         self.auto_assign_result = None;
         self.pending_swap_source = None;
+        self.clear_conformer_state();
     }
 
     fn hit_test(&self, mol_pos: [f64; 2]) -> Option<HoverTarget> {
@@ -4620,7 +4629,8 @@ impl ChemDrawPanel {
             self.status_msg = "3D conformer generation failed: empty molecule.".to_string();
             return;
         }
-        let amol = active_scene_to_analyt_mol(&active_scene);
+        let cm = scene_to_chem_mol(&active_scene);
+        let amol = AnalytMol::from(&cm);
         let n_conf = self
             .conformer_count_target
             .clamp(1, MAX_CONFORMER_GEN_COUNT);
@@ -4654,11 +4664,20 @@ impl ChemDrawPanel {
                 } else {
                     1.0
                 };
-                let title_base = if self.name_or_smiles_input.trim().is_empty() {
-                    "ferric_mol"
-                } else {
-                    self.name_or_smiles_input.trim()
-                };
+                let title_base = chem_analyt::iupac_naming::mol_to_iupac_name(&amol)
+                    .ok()
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        let mut expanded = cm.clone();
+                        if expanded.atoms.iter().any(|a| a.superatom_label.is_some()) {
+                            let _ = chem_mol::abbreviations::expand_abbreviations(&mut expanded);
+                        }
+                        let formula = expanded.hill_formula();
+                        let trimmed = formula.trim();
+                        (!trimmed.is_empty()).then(|| trimmed.to_string())
+                    })
+                    .unwrap_or_else(|| "ferric_mol".to_string());
                 let mut sdf_text = String::new();
                 let mut xyz_text = String::new();
                 for (idx, conf) in conformers.iter().enumerate() {
@@ -5162,37 +5181,8 @@ fn normalize_nmr_group_label(raw: &str) -> Option<&'static str> {
 }
 
 fn active_scene_to_analyt_mol(scene: &RenderScene) -> AnalytMol {
-    let mut mol = AnalytMol::default();
-    for a in &scene.atoms {
-        let el = if a.label == "*" {
-            a.text.as_deref().unwrap_or("*")
-        } else {
-            a.label.as_str()
-        };
-        let mut aa = AnalytAtom::new(el)
-            .with_coords(a.x, a.y)
-            .with_charge(a.charge);
-        if let Some(iso) = a.isotope {
-            aa = aa.with_isotope(iso);
-        }
-        if let Some(eh) = a.explicit_h {
-            aa = aa.with_implicit_h(eh);
-        }
-        mol.atoms.push(aa);
-    }
-    for b in &scene.bonds {
-        if b.a >= mol.atoms.len() || b.b >= mol.atoms.len() || b.a == b.b {
-            continue;
-        }
-        let ab = match b.order {
-            BondOrder::Double => AnalytBond::double(b.a, b.b),
-            BondOrder::Triple => AnalytBond::triple(b.a, b.b),
-            BondOrder::Aromatic => AnalytBond::aromatic_bond(b.a, b.b, 1),
-            _ => AnalytBond::single(b.a, b.b),
-        };
-        mol.bonds.push(ab);
-    }
-    mol
+    let cm = scene_to_chem_mol(scene);
+    AnalytMol::from(&cm)
 }
 
 fn predict_hetero_shifts_for_scene(
@@ -5233,7 +5223,9 @@ fn scene_to_chem_mol(scene: &RenderScene) -> chem_mol::graph::Molecule {
         atom.y = a.y;
         atom.z_coord = if any_3d { Some(a.z) } else { None };
         atom.formal_charge = a.charge;
-        atom.isotope = a.isotope;
+        if a.isotope.is_some() {
+            atom.isotope = a.isotope;
+        }
         atom.explicit_hydrogens = a.explicit_h;
         atom.radical = match a.radical {
             1 => chem_mol::graph::Radical::Doublet,
@@ -6125,5 +6117,141 @@ mod tests {
             !texts.contains("(calibrated)") && texts.contains("not calibrated"),
             "unfamiliar signal must never be labeled calibrated: {texts}"
         );
+    }
+
+    #[test]
+    fn active_scene_to_analyt_mol_preserves_cip_stereo_from_smiles_and_mol() {
+        let cases = [
+            ("L-serine", "N[C@@H](CO)C(=O)O", 1usize),
+            (
+                "D-glucose",
+                "OC[C@H]1OC(O)[C@H](O)[C@@H](O)[C@@H]1O",
+                4usize,
+            ),
+            ("(S)-2-butylbenzene", "CC[C@H](C)c1ccccc1", 1usize),
+            ("(S)-ibuprofen", "CC(C)Cc1ccc([C@H](C)C(=O)O)cc1", 1usize),
+        ];
+
+        for (label, smi, min_centers) in cases {
+            // 1. Load from SMILES via ChemDrawPanel.
+            let mut ref_mol = chem_mol::smiles_inchi::parse_smiles(smi)
+                .unwrap_or_else(|e| panic!("{label} SMILES parse failed: {}", e.message));
+            if ref_mol.needs_2d_coords() {
+                chem_mol::layout::clean_2d_with_bond_length(&mut ref_mol, 1.0);
+            }
+            let expected_cip = AnalytMol::from(&ref_mol).perceive_cip_stereo();
+            assert!(
+                expected_cip.atom_rs.len() >= min_centers,
+                "{label} expected >= {min_centers} CIP stereocenters, got {:?}",
+                expected_cip.atom_rs
+            );
+
+            let mut panel = ChemDrawPanel::new();
+            panel.name_or_smiles_input = smi.to_string();
+            panel.convert_name_or_smiles_to_structure();
+            let from_smiles = active_scene_to_analyt_mol(&panel.scene).perceive_cip_stereo();
+            assert_eq!(
+                from_smiles.atom_rs, expected_cip.atom_rs,
+                "{label} (SMILES): active_scene_to_analyt_mol dropped/changed CIP centers"
+            );
+            assert_eq!(
+                from_smiles.bond_ez, expected_cip.bond_ez,
+                "{label} (SMILES): active_scene_to_analyt_mol dropped/changed E/Z stereo"
+            );
+
+            // 2. Round-trip through V2000 .mol and load via import_from_buffer.
+            let molfile = chem_mol::mol_sdf::write_mol_v2000(&ref_mol)
+                .unwrap_or_else(|e| panic!("{label} .mol write failed: {}", e.message));
+            let parsed_mol = chem_mol::read_mol(&molfile)
+                .unwrap_or_else(|e| panic!("{label} .mol parse failed: {}", e.message));
+            let expected_mol_cip = AnalytMol::from(&parsed_mol).perceive_cip_stereo();
+            assert_eq!(
+                expected_mol_cip.atom_rs, expected_cip.atom_rs,
+                "{label} (.mol fixture): round-trip lost CIP centers"
+            );
+
+            let mut mol_panel = ChemDrawPanel::new();
+            mol_panel.selected_io_format = IoFormat::MolV2000;
+            mol_panel.io_text_buffer = molfile;
+            mol_panel.import_from_buffer();
+            let from_mol = active_scene_to_analyt_mol(&mol_panel.scene).perceive_cip_stereo();
+            assert_eq!(
+                from_mol.atom_rs, expected_mol_cip.atom_rs,
+                "{label} (.mol): active_scene_to_analyt_mol dropped/changed CIP centers"
+            );
+            assert_eq!(
+                from_mol.bond_ez, expected_mol_cip.bond_ez,
+                "{label} (.mol): active_scene_to_analyt_mol dropped/changed E/Z stereo"
+            );
+        }
+    }
+
+    #[test]
+    fn conformer_state_clears_on_edits_and_sdf_title_matches_active_molecule() {
+        let mut panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        assert_eq!(panel.conformer_seed, 42, "GUI default seed must be 42");
+        panel.conformer_count_target = 2;
+        panel.generate_3d_conformers();
+        assert!(panel.conformer_summary.is_some());
+
+        // Load ethanol after the ethyl 2-acetoxybenzoate demo: stale conformers must clear.
+        panel.name_or_smiles_input = "CCO".to_string();
+        panel.convert_name_or_smiles_to_structure();
+        assert!(
+            panel.conformer_summary.is_none(),
+            "loading ethanol must clear stale conformer_summary"
+        );
+        assert!(
+            panel.conformer_error.is_none(),
+            "loading ethanol must clear stale conformer_error"
+        );
+
+        // Generate conformers for ethanol and verify SDF title reflects ethanol, not the demo.
+        panel.generate_3d_conformers();
+        let summary = panel
+            .conformer_summary
+            .as_ref()
+            .expect("ethanol conformer summary");
+        let title_line = summary.sdf_text.lines().next().unwrap_or("");
+        assert!(
+            !title_line.to_ascii_lowercase().contains("acetoxybenzoate")
+                && !title_line.to_ascii_lowercase().contains("aspirin"),
+            "SDF title leaked stale demo name: {title_line:?}"
+        );
+        assert!(
+            title_line.to_ascii_lowercase().contains("ethanol") || title_line.contains("C2H6O"),
+            "SDF title should reflect ethanol or C2H6O, got: {title_line:?}"
+        );
+
+        // Render modal headlessly and always clear textures_delta.
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = ctx.run_ui(
+            egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            },
+            |ui| {
+                panel.draw_conformers_modal(ui.ctx());
+            },
+        );
+        out.textures_delta.clear();
+
+        // Load another molecule -> conformer_summary must clear again.
+        panel.name_or_smiles_input = "CCC".to_string();
+        panel.convert_name_or_smiles_to_structure();
+        assert!(panel.conformer_summary.is_none());
+
+        // Structural edit (push_undo), undo, redo, and clear canvas all clear conformers.
+        panel.generate_3d_conformers();
+        assert!(panel.conformer_summary.is_some());
+        panel.undo();
+        assert!(panel.conformer_summary.is_none());
+        panel.redo();
+        assert!(panel.conformer_summary.is_none());
+        panel.generate_3d_conformers();
+        assert!(panel.conformer_summary.is_some());
+        panel.set_scene(RenderScene::new());
+        assert!(panel.conformer_summary.is_none());
     }
 }

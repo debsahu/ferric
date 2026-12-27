@@ -149,12 +149,34 @@ fn test_conformers_cli_json_sdf_xyz_and_determinism() {
             == 14
     );
 
-    // 4. Reject invalid --n-conformers and missing input
+    // 4. Reject invalid --n-conformers, --max-attempts, and missing input
     let bad_n = Command::new(ferric_bin())
         .args(["conformers", "--smiles", "CC", "--n-conformers", "999"])
         .output()
         .unwrap();
     assert!(!bad_n.status.success());
+
+    let bad_attempts_zero = Command::new(ferric_bin())
+        .args(["conformers", "--smiles", "CC", "--max-attempts", "0"])
+        .output()
+        .unwrap();
+    assert!(!bad_attempts_zero.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_attempts_zero.stderr).contains("1..=256"),
+        "expected cap error message: {}",
+        String::from_utf8_lossy(&bad_attempts_zero.stderr)
+    );
+
+    let bad_attempts_over = Command::new(ferric_bin())
+        .args(["conformers", "--smiles", "CC", "--max-attempts", "257"])
+        .output()
+        .unwrap();
+    assert!(!bad_attempts_over.status.success());
+    assert!(
+        String::from_utf8_lossy(&bad_attempts_over.stderr).contains("1..=256"),
+        "expected cap error message: {}",
+        String::from_utf8_lossy(&bad_attempts_over.stderr)
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }
