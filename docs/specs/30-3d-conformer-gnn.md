@@ -1,7 +1,7 @@
 # Spec 30: Pure-Rust 3D Conformer Generator, Unfamiliar-Chemistry Uncertainty Guard & Experimental `FNMR3D01` 3D Spatial GNN Codec
 
 - **Status:** Phase 37 **Option 1** (ship `conformer_gen`, `REQUEST_02` unfamiliar-chemistry check, and zero-weight experimental `FNMR3D01` codec; **2D remains the default and no 3D GNN weights are bundled or promoted**).
-- **Target Release:** `v0.25.0` (pending `commit=GO release=GO` and maintainer approval).
+- **Target Release:** `v0.25.0` (approved `commit=GO release=GO` in `VERDICT_R8.md` @ `52a31bb`).
 - **Scope Rule:** `docs/specs/03-assignment.md` is unmodified (`0`-byte diff).
 
 ## 1. Pure-Rust 3D Conformer Generator (`crates/nmr-core/src/chem_analyt/conformer_gen.rs`)

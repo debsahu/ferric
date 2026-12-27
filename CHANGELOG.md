@@ -4,6 +4,42 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.25.0]: 2026-12-27
+
+### Pure-Rust 3D Conformer Generator & Per-Atom Unfamiliar-Chemistry Check (Phase 37 Option 1)
+
+> **Important scope note:** This release adds a pure-Rust 3D conformer generator and a calibrated per-atom unfamiliar-chemistry check for `19F`/`31P` and other heteronuclei. **It does not change the default chemical-shift predictor, and no 3D shift model is shipped.** An experimental 3D Spatial GNN (`FNMR3D01` codec, zero-weight stub included for future research) underperformed the shipped `v0.24.1` 2D GNN on virgin `Holdout D` and `Set A2-350` and was held back under the frozen stop rule.
+
+- **Pure-Rust 3D Conformer Generator (`crates/nmr-core/src/chem_analyt/conformer_gen.rs`):**
+  - Deterministic seeded (`seed = 42`) distance-geometry embedding, real CIP ligand ranking (tetrahedral `R`/`S`, 3-coord pyramidal `S`/`P`, `E`/`Z` double bonds incl. oximes & tetrasubstituted alkenes), RMS-gradient-converged L-BFGS (`rms_grad <= 0.05 kcal/(mol·Å)`), class-specific conjugated planar torsion barriers with *ortho*-steric relief, symmetry-aware `SO(3)` Kabsch RMSD deduplication, Boltzmann weighting (`N_eff`), V2000 `"3D"` header, `M  ISO` isotope preservation, and `SDF`/`XYZ`/`JSON` export.
+  - Exposed across CLI (`ferric conformers`), Python (`ferric_nmr.generate_conformers`), MCP (`generate_3d_conformers`), and GUI (`Generate 3D Conformers (SDF/XYZ)` in `File` menu and `Inspector` drawer).
+  - Enforced strict `--n-conformers` cap (`1→1, 2→2, 3→3` across core, CLI, Python, and RDKit referee), center-to-neighbor triple-product chirality verification, `sp3` tetrahedron containment (`MAX_TET_BARYCENTRIC_OUTSIDE = -0.18`), analytic center-to-face restoring force, and a minimum 8-candidate convergence floor on large molecules (`n > 80`).
+  - Separated **fused** 3-ring centers (two 3-rings sharing a bond, e.g. `bicyclo[1.1.0]butane`, `benzvalene`, `tetrahedrane`, `[1.1.1]propellane`) from **spiro[2.2]** centers (`spiropentane`, `dispiro[2.0.2.1]heptane`), keeping strict stereo/containment checks and `137°` inter-ring target angles on spiro[2.2] centers (**`624/624`** correct, `0` wrong, `0` refused across 33 small-ring families; `89–90°` perpendicular spiro rings).
+  - Small-ring & bridgehead enamine/aniline N planarization excluded for 3-/4-membered rings and bridgeheads (`N-vinylaziridine`, `N-phenylaziridine`, `2-azetine`, `dehydroquinuclidine`), keeping 5-ring `N-vinylpyrrolidine` planar.
+  - Verified against external RDKit referee across `153` PubChem molecules and cages (`n=1`, 6 seeds: `918` built, `0` refused) and `6` bulky natural products (`n=1`, 16 seeds: `0/96` wrong, avg `142–353 ms`).
+- **Ring `E/Z` Stereochemistry Bug Fix (fixes `v0.24.0` / `v0.24.1`):**
+  - Fixed reading ring `E/Z` stereochemistry from **2D and 3D molfiles with explicit hydrogens** (`stereo.rs`, `smiles_inchi.rs`; `v0.24.0` and R4 misread 10/122 2D and 11/122 3D explicit-H molfiles; `v0.25.0` gets **`0` wrong** across `1,084` fuzzed SMILES and molfiles).
+  - Fixed closing-digit ring-closure stereo inversion in `AnalytMol::from_smiles` and aligned `chem_mol::parse_smiles` to reject contradictory `(Up, Up)` / `(Down, Down)` ring-closure directional tags (`C/1=C/CCCCCC/1`).
+- **Per-Atom Unfamiliar-Chemistry Check (`crates/nmr-core/src/chem_analyt/familiarity.rs`, `nmr_familiarity_v1.bin`):**
+  - Added compact `FAMV0001` local environment support table (`6,718` bytes, lazy-loaded via `WebModelKey::Familiarity` on `wasm32`, **not** embedded in `ferric_gui_bg.wasm`).
+  - Active strictly where dev evidence supports it: **`19F`** (`support_r0_r1_r2`, `2.5×`, `val_19F` `n=4,880`: raw `2σ` `63.6% → 95.5%` on flagged sites; catches extreme outliers though only `10/97` of worst 2%) and **`31P`** (`epistemic_abs_q98`, `2.0×`, `val_31P` `n=2,713`: raw `2σ` `78.5% → 92.4%`, catching **`47/54`** of worst 2%). **`29Si`** surfaces an `insufficient_data` notice only (`n=210 < 500`). **`1H`, `13C`, and `11B`** familiarity checks are disabled (≤ chance on zero-leakage `dev_unseen_v2`; `0/52` everyday molecules flagged).
+  - Surfaced across CLI (`chem info|nmr|hetero`), Python, MCP, and GUI (amber badges/column). Never alters predicted `shift_ppm`.
+- **Known Limits:**
+  - **Congested polycyclic natural products:** On a few highly congested polycycles (`ryanodine`, `delphinine`, `α-copaene`, and rare `hopane` seeds), stereochemistry is preserved while a non-cage `sp3` carbon can retain a distorted bond angle (`165–178°`). FERRIC emits an explicit geometry warning (1-based SDF atom index, advising relaxation with another force field or QM) in CLI stderr/JSON, Python `UserWarning`/`warnings`, MCP, and GUI whenever any non-3-ring `sp3` angle exceeds `150°`.
+  - **Impossible bicyclobutane isomers:** Geometrically impossible *trans*-bridgehead `bicyclo[1.1.0]butane` input stereoisomers (e.g. `CNC(=O)[C@@]12C[C@H]1[C@@H]2C`) are not currently rejected and return the realizable *cis* isomer.
+  - **Missing torsion classes (Spec 30 §1.3):** `t-butyl phenyl ether`, `aryl-OCF3`, `phenylboronic acid`, and `acetylacetone enol` do not currently have dedicated torsion classes.
+  - **Data-hygiene caveat (`test_300`):** `3/300` `test_300` molecules appear in the shipped `v0.24.1` 2D/HOSE key list (documented in Spec 30 §1.3).
+- **Review & Verified Release Gates:**
+  - Slice `phase37_v0250_option1` R8 **`commit=GO, release=GO`** (`52a31bb`), `docs/specs/03-assignment.md` **0-byte diff**.
+  - Release `--workspace` (`nmr-gpu` run alone): **`167 suites, 1,938 passed, 0 failed, 9 ignored`** (`ws`: `151 suites, 1,869 passed, 0 failed, 7 ignored`; `nmr-gpu`: `16 suites, 69 passed, 0 failed, 2 ignored`).
+  - `nmr-core --no-default-features --lib chem_analyt::heteronuclei_nmrexp`: **`2 passed, 0 failed`**.
+  - `ferric-nmr` (`0.25.0`) clean `uv` venv (Python 3.12): **`19 passed in 2.79s`** (`3` expected mixed-root `UserWarning`s).
+  - `fmt`, native/`wasm32` (default & `--no-default-features`) `clippy -D warnings`, `build_web_demo.sh` (`ferric_gui_bg.wasm`: `19,674,246` B raw / `6,360,748` B `gzip -9`; `nmr_familiarity_v1.bin` `6,718` B, `in_wasm: False`), manual (`16` pages, `250` sections, `437` links), and CLI flags (`1,658` mentions, `62` constants, `53` subcommands) all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4%`, `rec=70.2%`, `HC_prec=95.8% (181/189)`, `8.330 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed (raw Bruker FIDs): `standard` WebGPU `58.8% (94/160)` (`rec=36.9%`, `HC_prec=96.6% [57/59]`, `4.4 s`), `standard` CPU `62.5% (100/160)` (`rec=39.2%`, `HC_prec=92.9% [52/56]`, `2.3 s`), `evo-graph` `64.4% (103/160)` (`rec=40.4%`, `HC_prec=100.0% [59/59]`, `2.6 s`).
+
+---
+
 ## [0.24.1]: 2026-12-26
 
 ### Patch Release: Closing All 17 `v0.24.0` Review Follow-Ups (Core, DAG, Python, IUPAC, GUI & Web UX)
