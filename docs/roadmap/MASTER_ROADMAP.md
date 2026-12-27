@@ -922,35 +922,35 @@ Every task is scoped with **strictly disjoint file ownership**, **peer-reviewed 
 
 ---
 
-## Phase 37: Pure-Rust 3D Conformer Generator & Trained 3D Spatial NMR GNN (`v0.25.0`, `specs/30`)
+## Phase 37: Pure-Rust 3D Conformer Generator, Unfamiliar-Chemistry Guard & Experimental 3D GNN Codec (`v0.25.0`, Option 1, `specs/30`)
 
-### T37.1: Pure-Rust Clean-Room 3D Conformer Generator (`v0.25.0`, in progress) `[ ]`
+### T37.1: Pure-Rust Clean-Room 3D Conformer Generator (`v0.25.0`, Option 1 complete) `[x]`
 - **Task ID**: `T37.1`
 - **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/conformer_gen.rs`, `crates/nmr-core/examples/export_3d_conformers.rs`, `crates/nmr-core/tests/`
 - **Clean-Room Literature Citations**: Crippen & Havel (*Distance Geometry and Molecular Conformation*, 1988); Riniker & Landrum (*J. Chem. Inf. Model.* 2015, 55, 2562–2574, ETKDG); Rappé et al. (*J. Am. Chem. Soc.* 1992, 114, 10024–10035, UFF); Horn (*J. Opt. Soc. Am. A* 1987, 4, 629–642, quaternion Kabsch RMSD). Zero RDKit/OpenBabel source consulted.
 - **User/CLI/GUI Contract**: Pure-Rust, `wasm32`-clean distance-geometry conformer generator with Floyd–Warshall triangle bounds smoothing, 4D→3D metric embedding, chiral/planar/UFF+ETKDG torsion L-BFGS minimization, Horn quaternion RMSD pruning, automatic `AromaticRing3D`/`AnisotropicGroup3D` detection, SDF/XYZ export, and multi-core parallel dataset exporter (`export_3d_conformers`).
-- **Quantitative Done Gate**: Bond-length/angle geometry, ring planarity, chair cyclohexane, stereocenter retention, and latency benchmarked against RDKit ETKDGv3+MMFF94 on 50 diverse molecules; compiles cleanly on native and `wasm32-unknown-unknown`. `[ ]`
+- **Quantitative Done Gate**: `53/53` (`100%`) geometry benchmark vs RDKit ETKDGv3+MMFF94 (`0.00994 Å` bond MAE, `2.24°` angle MAE, `19/19` chiral + `4/4` `E/Z` = `100%`); compiles cleanly on native and `wasm32-unknown-unknown`. `[x]`
 
-### T37.2: SE(3)-Invariant 3D Spatial-Edge Residual NMR GNN & MPS Trainer (`v0.25.0`, in progress) `[ ]`
+### T37.2: SE(3)-Invariant 3D Spatial-Edge GNN Codec (Experimental, Zero Weights) & `REQUEST_02` Familiarity Check (`v0.25.0`, Option 1 complete) `[x]`
 - **Task ID**: `T37.2`
-- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/conformer_gnn_3d.rs`, `scripts/train_conformer_gnn_3d.py`, `crates/nmr-core/data/nmr_gnn_3d_v1.bin`
-- **Clean-Room Literature Citations**: Hu et al. (*ICLR* 2020, GINE edge-conditioned message passing); Zhou et al. (*ICLR* 2023, 3D distance-RBF spatial molecular representations); Grant & Cheney (1967, steric H–H shielding); McConnell (1957, bond magnetic anisotropy); open `NMRShiftDB2` (`CC0`) + `NMRexp` (`CC-BY-4.0`).
-- **User/CLI/GUI Contract**: Pure-Rust `FNMR3D01` int8 codec (`<= 4.0 MB`) implementing `ConformerShiftPlugin` with `5.5 Å` spatial edges + 12 RBF + smooth cosine envelope, 16-dim heavy 3D block, per-explicit-proton `1H` readout head resolving diastereotopic `CH2`s, and Boltzmann ensemble averaging with calibrated heteroscedastic uncertainty. Trained on Apple M5 Pro MPS GPU over strictly firewalled `NMRShiftDB2` (`CC0`) + `NMRexp` (`CC-BY-4.0`).
-- **Quantitative Done Gate**: Verified `0` `InChIKey-14` overlap with Holdout C, `google_nmr_20`, and `test_300_checked.csv`; SE(3) invariance `< 1e-6`; PyTorch↔Rust parity `< 1e-4 ppm`; bundle size `<= 4.0 MB`. `[ ]`
+- **Owned Files/Modules**: `crates/nmr-core/src/chem_analyt/{conformer_gnn_3d.rs,familiarity.rs}`, `crates/nmr-core/data/nmr_familiarity_v1.bin`, `scripts/train_conformer_gnn_3d.py`
+- **Clean-Room Literature Citations**: Hu et al. (*ICLR* 2020, GINE edge-conditioned message passing); Schütt et al. (*NeurIPS* 2017, Gaussian RBF distance expansion); Grant & Cheney (1967, steric H–H shielding); McConnell (1957, bond magnetic anisotropy); open `NMRShiftDB2` (`CC0`) + `NMRexp` (`CC-BY-4.0`).
+- **User/CLI/GUI Contract**: Zero-weight experimental `FNMR3D01` codec implementing `ConformerShiftPlugin` plus `REQUEST_02` per-atom unfamiliar-chemistry support table (`FAMV0001`, `167.27 KiB`, widens `sd_ppm` without altering `shift_ppm`, normalized elucidation NLL). **No 3D GNN weights are shipped; 2D stays the default.**
+- **Quantitative Done Gate**: Verified `0` `InChIKey-14` overlap vs all eval sets; PyTorch↔Rust parity `2.86e-5` (`no-3D`) / `2.91e-5 ppm` (`3D`). Both v1 and `REQUEST_05` Option 2 controlled retry failed promotion (`Dev Unseen` set `α=0.0, 0.0`; `3D` pure `48.38%` on `Set A2-350`, `3.542 ppm` `13C` / `0.307 ppm` `1H` on `Holdout D`, despite real local diastereotopic `CH2` signal `Δ=-0.078 ppm`); retraining stopped per frozen rule. `[x]`
 
-### T37.3: CLI, Python, MCP & GUI/WASM Lazy-Load Wiring (`v0.25.0`, depends on `T37.1`-`T37.2`) `[ ]`
+### T37.3: CLI, Python, MCP & GUI/WASM Lazy-Load Wiring (`v0.25.0`, Option 1 complete) `[x]`
 - **Task ID**: `T37.3`
 - **Owned Files/Modules**: `crates/nmr-cli/`, `crates/nmr-py/`, `crates/nmr-core/src/mcp.rs`, `crates/nmr-gui/`, `scripts/build_web_demo.sh`
 - **Clean-Room Literature Citations**: Original clean-room integration over `T37.1`–`T37.2` and `T34.2` lazy-loading architecture.
-- **User/CLI/GUI Contract**: Exposes `ferric conformers`, `ferric chem info --3d`, `ferric elucidate --3d`, Python `ferric-nmr` (`generate_conformers`, `predict_shifts(..., use_3d=True)`), MCP (`generate_3d_conformers`, `elucidate_structure_loop(use_3d=True)`), and GUI `"3D Conformers (Pure Rust)"` toggle with lazy on-demand `nmr_gnn_3d_v1.bin` loading (`web_models.rs`, `build_web_demo.sh`).
-- **Quantitative Done Gate**: Zero default startup or WASM gzip bloat when 3D mode is unused; `egui_kittest` UI tests, Python wheel/sdist tests, `check_docs_cli_flags.py --check`, and `wasm32` build all pass. `[ ]`
+- **User/CLI/GUI Contract**: Exposes `ferric conformers`, `ferric chem info|nmr|hetero --json` familiarity warnings, Python `generate_conformers` + familiarity fields, MCP `generate_3d_conformers` + familiarity passthrough, and GUI `"Generate 3D Conformers (SDF/XYZ)"` modal + amber familiarity warnings with lazy-loaded `nmr_familiarity_v1.bin` (`web_models.rs`, `build_web_demo.sh`).
+- **Quantitative Done Gate**: `nmr_familiarity_v1.bin` confirmed NOT in WASM (`+37.57 KiB` gzip delta for `conformer_gen` + GUI); `nmr-gui` tests (`142` lib + `117` bin), `nmr-cli` tests, Python wheel `pytest` (`19/19`), `check_docs_cli_flags.py --check`, and `wasm32` build all pass. `[x]`
 
-### T37.4: Spec 30, Manual Docs & Honest Holdout Validation (`v0.25.0`, depends on `T37.1`-`T37.3`) `[ ]`
+### T37.4: Spec 30, Manual Docs & Honest Single-Shot Validation (`v0.25.0`, Option 1 complete) `[x]`
 - **Task ID**: `T37.4`
 - **Owned Files/Modules**: `docs/specs/30-3d-conformer-gnn.md`, `docs/manual/`, `crates/nmr-core/tests/`
 - **Clean-Room Literature Citations**: All peer-reviewed citations from `T37.1`–`T37.3`.
-- **User/CLI/GUI Contract**: Author clean-room Spec 30 and Manual documentation covering 3D conformer generation, `FNMR3D01` training/firewall provenance, and honest single-shot benchmarks on Holdout C (`250` mols), `DP4+` stereoisomer discrimination, and Google-20 (`Eval 1A` + `Eval 1B`, esp. `T3` & `T4`).
-- **Quantitative Done Gate**: Promote as default/opt-in strictly per measured improvement over `v0.24.1` 2D; `build_docs_manual.py --check`, `AGENTS.md` release gates (Ubiquitin + `CISD3` + `nmr-gpu` alone), and `0`-byte diff on `docs/specs/03-assignment.md`. `[ ]`
+- **User/CLI/GUI Contract**: Authored clean-room Spec 30 and Manual documentation covering 3D conformer generation, `REQUEST_02`, and honest single-shot benchmarks (`Holdout C`, `Set A v1`, `Holdout D`, `Dev Unseen`, `Set A2-350`, Google-20 sanity check; `Set B` untouched for Phase 38).
+- **Quantitative Done Gate**: Honest Option 1 decision recorded (2D default, zero 3D weights shipped); `build_docs_manual.py --check`, `AGENTS.md` release gates, and `0`-byte diff on `docs/specs/03-assignment.md`. `[x]`
 
 ---
 
