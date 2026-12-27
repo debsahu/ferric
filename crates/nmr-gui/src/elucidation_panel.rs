@@ -295,10 +295,12 @@ impl ElucidationPanelState {
             expand_and_rank_regioisomers(
                 &candidates,
                 &observed,
+                None,
                 &exp_cfg,
                 &sim_cfg,
                 &score_cfg,
                 &sugg_cfg,
+                None,
             )
             .map(|(exp, res)| (Some(exp), res))
         } else {
@@ -739,13 +741,30 @@ fn render_loop_tab(
         ui.add_space(6.0);
     }
 
+    if let Some(ref exp) = state.expansion_result {
+        if exp.truncated {
+            render_amber_banner(
+                ui,
+                "Regioisomer expansion truncated",
+                &format!(
+                    "Candidate cap ({}) reached; all valid supplied seeds were kept and scored, \
+                     but additional generated isomers were omitted.",
+                    state.expand_max_candidates
+                ),
+            );
+            ui.add_space(6.0);
+        }
+    }
+
     if res.none_of_these_fit {
         let mut body = res.none_of_these_fit_reason.clone().unwrap_or_else(|| {
             "Best candidate does not adequately explain the observed spectra; consider restarting with a broader scaffold set.".to_string()
         });
         if let Some(ref crit) = state.residual_critique {
             if let Some(ref scaf) = crit.banned_scaffold_signature {
-                body.push_str(&format!("\nBanned Murcko scaffold: {scaf}"));
+                body.push_str(&format!(
+                    "\nSuggested excluded Murcko scaffold (expand regioisomers first): {scaf}"
+                ));
             }
             if !crit.unexplained_shift_regions.is_empty() {
                 body.push_str(&format!(
@@ -1631,7 +1650,7 @@ fn parse_optional_ppm_list(raw: &str, label: &str) -> Result<Option<Vec<f64>>, S
     }
     let mut vals = Vec::new();
     for tok in trimmed
-        .split([',', ';', ' ', '\t'])
+        .split([',', ';', ' ', '\t', '\r', '\n'])
         .filter(|t| !t.is_empty())
     {
         let v = tok
@@ -1650,8 +1669,8 @@ fn parse_optional_ppm_list(raw: &str, label: &str) -> Result<Option<Vec<f64>>, S
 }
 
 /// Backward-compatible `1H` peak input parser:
-/// - Single comma/space-separated shift list (`"1.25, 3.65, 2.60"`) -> bare `h1_ppm`
-/// - Multiline rich entries (`"ppm [integral] [mult] [J1,J2]"`) -> `h1_peaks`
+/// - Plain comma/space-separated shift list (single- or multi-line, no letters) -> bare `h1_ppm`
+/// - Rich entries (`"ppm [integral] [mult] [J1,J2]"`) -> `h1_peaks`
 #[allow(clippy::type_complexity)]
 fn parse_h1_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedH1Peak>>), String> {
     let trimmed = raw.trim();
@@ -1663,12 +1682,14 @@ fn parse_h1_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedH1P
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let is_rich = lines.len() > 1
-        || trimmed.contains('\n')
-        || trimmed
-            .split_whitespace()
-            .any(|tok| tok.chars().any(|c| c.is_ascii_alphabetic()));
-    if !is_rich {
+    let has_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    let looks_like_plain_shift_list = !has_alpha
+        && (trimmed.contains(',')
+            || trimmed.contains(';')
+            || lines.len() == 1
+            || lines.iter().all(|l| l.split_whitespace().count() == 1)
+            || lines.iter().any(|l| l.split_whitespace().count() >= 3));
+    if looks_like_plain_shift_list {
         return Ok((parse_optional_ppm_list(trimmed, "1H")?, None));
     }
     let mut peaks = Vec::with_capacity(lines.len());
@@ -1701,23 +1722,28 @@ fn parse_h1_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedH1P
             }
         }
         if pos < toks.len() {
-            let candidate = if toks[pos].eq_ignore_ascii_case("br")
-                && pos + 1 < toks.len()
-                && toks[pos + 1].chars().all(|c| c.is_ascii_alphabetic())
-            {
-                let m = format!("{} {}", toks[pos], toks[pos + 1]);
-                pos += 2;
-                m
-            } else if toks[pos]
-                .chars()
-                .all(|c| c.is_ascii_alphabetic() || c == ',')
-            {
-                let m = toks[pos].trim_end_matches(',').to_string();
-                pos += 1;
-                m
-            } else {
-                String::new()
+            let tok_clean = toks[pos].trim_end_matches(',');
+            let tok_lower = tok_clean.to_ascii_lowercase();
+            let is_mult_prefix = matches!(
+                tok_lower.as_str(),
+                "br" | "br." | "broad" | "app" | "app." | "ap" | "ap."
+            );
+            let is_alpha_dot_tok = |s: &str| {
+                let c = s.trim_end_matches(',');
+                c.chars().any(|ch| ch.is_ascii_alphabetic())
+                    && c.chars().all(|ch| ch.is_ascii_alphabetic() || ch == '.')
             };
+            let candidate =
+                if is_mult_prefix && pos + 1 < toks.len() && is_alpha_dot_tok(toks[pos + 1]) {
+                    let next_clean = toks[pos + 1].trim_end_matches(',');
+                    pos += 2;
+                    format!("{tok_clean} {next_clean}")
+                } else if is_alpha_dot_tok(tok_clean) {
+                    pos += 1;
+                    tok_clean.to_string()
+                } else {
+                    String::new()
+                };
             if !candidate.is_empty() {
                 parse_h1_multiplicity(&candidate).map_err(|e| format!("Line {}: {e}", li + 1))?;
                 multiplicity = Some(candidate);
@@ -1753,7 +1779,7 @@ fn parse_h1_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedH1P
 }
 
 /// Backward-compatible `13C` peak input parser:
-/// - Single comma/space-separated shift list (`"18.4, 58.3"`) -> bare `c13_ppm`
+/// - Plain comma/space-separated shift list (single- or multi-line, no letters) -> bare `c13_ppm`
 /// - Multiline rich entries (`"ppm [C|CH|CH2|CH3]"`) -> `c13_peaks`
 #[allow(clippy::type_complexity)]
 fn parse_c13_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedC13Peak>>), String> {
@@ -1766,12 +1792,8 @@ fn parse_c13_input(raw: &str) -> Result<(Option<Vec<f64>>, Option<Vec<ObservedC1
         .map(str::trim)
         .filter(|l| !l.is_empty())
         .collect();
-    let is_rich = lines.len() > 1
-        || trimmed.contains('\n')
-        || trimmed
-            .split_whitespace()
-            .any(|tok| tok.chars().any(|c| c.is_ascii_alphabetic()));
-    if !is_rich {
+    let has_alpha = trimmed.chars().any(|c| c.is_ascii_alphabetic());
+    if !has_alpha {
         return Ok((parse_optional_ppm_list(trimmed, "13C")?, None));
     }
     let mut peaks = Vec::with_capacity(lines.len());
@@ -2094,5 +2116,90 @@ mod tests {
             nof_texts.contains("None of these fit — Scaffold restart recommended"),
             "{nof_texts}"
         );
+    }
+
+    #[test]
+    fn phase38_r2_a1_a2_a6_gui_expansion_and_parsers() {
+        // A6: multi-line comma-separated plain shift lists stay bare h1_ppm / c13_ppm.
+        let (h1_p, h1_r) = parse_h1_input("7.26, 7.17\n1.25").unwrap();
+        assert_eq!(h1_p.unwrap(), vec![7.26, 7.17, 1.25]);
+        assert!(h1_r.is_none());
+
+        let (h1_p2, h1_r2) = parse_h1_input("7.26, 7.17, 4.10\n1.25").unwrap();
+        assert_eq!(h1_p2.unwrap(), vec![7.26, 7.17, 4.10, 1.25]);
+        assert!(h1_r2.is_none());
+
+        let (c13_p, c13_r) = parse_c13_input("171.1, 60.4\n21.0, 14.2").unwrap();
+        assert_eq!(c13_p.unwrap(), vec![171.1, 60.4, 21.0, 14.2]);
+        assert!(c13_r.is_none());
+
+        // A6: br. s, br.s, and app t multiplicity labels accepted.
+        let (_, r_brs1) = parse_h1_input("4.12 br. s").unwrap();
+        assert_eq!(r_brs1.unwrap()[0].multiplicity.as_deref(), Some("br. s"));
+        let (_, r_brs2) = parse_h1_input("4.12 br.s").unwrap();
+        assert_eq!(r_brs2.unwrap()[0].multiplicity.as_deref(), Some("br.s"));
+        let (_, r_appt) = parse_h1_input("4.12 2 app t 7.0").unwrap();
+        let p = &r_appt.unwrap()[0];
+        assert_eq!(p.integral, Some(2.0));
+        assert_eq!(p.multiplicity.as_deref(), Some("app t"));
+        assert_eq!(p.j_hz.as_deref(), Some(&[7.0][..]));
+
+        // A1: invalid seed rejected and surfaced during expand_isomers=true.
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Loop;
+        state.expand_isomers = true;
+        state.expand_max_candidates = 8;
+        state.candidates_text = "Cc1ccc(O)cc1\nNOT_VALID!!!".to_string();
+        state.h1_shifts_text = "7.01, 6.72, 2.26".to_string();
+        state.c13_shifts_text = "153.4, 130.1, 130.0, 115.2, 20.5".to_string();
+        state.run_loop();
+        assert!(state.loop_error.is_none(), "{:?}", state.loop_error);
+        let res = state.session_result.as_ref().unwrap();
+        assert_eq!(res.rejected_candidates.len(), 1);
+        assert_eq!(
+            state.expansion_result.as_ref().unwrap().rejected_seed_count,
+            1
+        );
+
+        // A2: 5 valid seeds with expand_max_candidates=4 keeps all 5 and renders truncation banner.
+        state.expand_max_candidates = 4;
+        state.candidates_text =
+            "CCC(=O)OC\nCCCC(=O)O\nCC(C)C(=O)O\nC1COCCO1\nCCOC(=O)C".to_string();
+        state.h1_shifts_text = "4.12, 2.04, 1.26".to_string();
+        state.c13_shifts_text = "171.1, 60.4, 21.0, 14.2".to_string();
+        state.run_loop();
+        assert!(state.loop_error.is_none(), "{:?}", state.loop_error);
+        assert!(state.expansion_result.as_ref().unwrap().truncated);
+        assert_eq!(
+            state
+                .session_result
+                .as_ref()
+                .unwrap()
+                .ranked_candidates
+                .len(),
+            5
+        );
+        assert_eq!(
+            state.session_result.as_ref().unwrap().ranked_candidates[0].canonical_smiles,
+            "CCOC(C)=O"
+        );
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(texts.contains("Regioisomer expansion truncated"), "{texts}");
     }
 }

@@ -45,6 +45,7 @@ const MAX_ELUCIDATE_PEAKS_PER_SPECTRUM: usize = 1_024;
 const DEFAULT_SPECTROMETER_MHZ: f64 = 400.0;
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ObservedJson {
     #[serde(default)]
     h1_ppm: Option<Vec<f64>>,
@@ -122,6 +123,7 @@ impl ObservedJson {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct ElucidateJsonInput {
     candidates: Vec<String>,
     #[serde(default)]
@@ -155,6 +157,8 @@ struct ExpansionProvenanceEntry {
 #[derive(Clone, Debug, Serialize)]
 struct ElucidateExpansionSummary {
     generated_count: usize,
+    rejected_seed_count: usize,
+    truncated: bool,
     provenance: BTreeMap<String, ExpansionProvenanceEntry>,
 }
 
@@ -368,14 +372,19 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
     {
         let _ = writeln!(out, "  Critique:         {}", out_obj.critique.summary);
         if let Some(ref scaf) = out_obj.critique.banned_scaffold_signature {
-            let _ = writeln!(out, "  Banned scaffold:  {scaf}");
+            let _ = writeln!(out, "  Excluded scaffold: {scaf} (suggestion only)");
         }
     }
     if let Some(ref exp) = out_obj.expansion {
+        let trunc_note = if exp.truncated {
+            " [truncated=true: candidate cap reached]"
+        } else {
+            ""
+        };
         let _ = writeln!(
             out,
-            "  Isomer expansion: {} unique candidates generated",
-            exp.generated_count
+            "  Isomer expansion: {} unique candidates generated ({} seed(s) rejected){trunc_note}",
+            exp.generated_count, exp.rejected_seed_count
         );
     }
     let _ = writeln!(out, "  Summary:          {}", s.summary_note);
@@ -632,10 +641,12 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         let (exp_res, sess) = expand_and_rank_regioisomers(
             &payload.candidates,
             &observed,
+            validation_spec.as_ref(),
             &exp_cfg,
             &sim_cfg,
             &score_cfg,
             &sugg_cfg,
+            payload.through_space_contacts.as_ref(),
         )
         .map_err(|e| format!("elucidation expansion failed: {e}"))?;
         let mut provenance = BTreeMap::new();
@@ -653,6 +664,8 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             sess,
             Some(ElucidateExpansionSummary {
                 generated_count: exp_res.candidates.len(),
+                rejected_seed_count: exp_res.rejected_seed_count,
+                truncated: exp_res.truncated,
                 provenance,
             }),
         )

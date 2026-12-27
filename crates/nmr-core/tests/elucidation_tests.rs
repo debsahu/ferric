@@ -1399,3 +1399,143 @@ fn commit_a_acs_multiplicity_aliases_and_outlier_nll_bound() {
         "outlier NLL must stay bounded near miss+spur=8.0, got {nll}"
     );
 }
+
+#[test]
+fn phase38_r2_a3_a4_a5_b4_canonical_dedup_verdict_2d_outlier_and_strict_fields() {
+    use nmr_core::chem_analyt::elucidation::{ElucidationVerdict, ObservedH1Peak};
+
+    // A3: permutation- and ring-direction-invariant canonicalization + deduplication in loop.
+    for group in [
+        vec!["Cc1cccnc1", "Cc1cnccc1", "c1cc(C)cnc1"],
+        vec!["CCOC(C)=O", "CC(=O)OCC", "O=C(C)OCC"],
+        vec!["NC(c1cccnc1)c1ccccc1O", "Oc1ccccc1C(N)c1cnccc1"],
+    ] {
+        let keys: Vec<String> = group
+            .iter()
+            .map(|s| validate_candidate_smiles(s, None).unwrap().canonical_smiles)
+            .collect();
+        for k in &keys[1..] {
+            assert_eq!(k, &keys[0], "respellings diverged: {group:?} -> {keys:?}");
+        }
+    }
+
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+    let sugg_cfg = SuggestionConfig::default();
+    let obs_ea = build_observed_from_sim("CCOC(=O)C", &sim_cfg, 0.02, 0.3, false);
+    let dup_res = run_elucidation_loop(
+        &[
+            "CCOC(C)=O".to_string(),
+            "CC(=O)OCC".to_string(),
+            "O=C(C)OCC".to_string(),
+        ],
+        &obs_ea,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        dup_res.ranked_candidates.len(),
+        1,
+        "duplicate respellings must collapse to 1 candidate"
+    );
+    assert!((dup_res.ranked_candidates[0].posterior_prob - 1.0).abs() < 1e-12);
+
+    // A4: Empty observed spectra or single uncompared candidate must NEVER emit Converged.
+    let empty_obs = ObservedSpectra::default();
+    let empty_res = run_elucidation_loop(
+        &["CCOC(=O)C".to_string()],
+        &empty_obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert_ne!(empty_res.verdict, ElucidationVerdict::Converged);
+    assert!(empty_res.summary_note.contains("No usable observed peaks"));
+
+    let empty_lists_obs = ObservedSpectra {
+        h1_ppm: Some(vec![]),
+        c13_ppm: Some(vec![]),
+        ..Default::default()
+    };
+    let empty_lists_res = run_elucidation_loop(
+        &["CCOC(=O)C".to_string(), "CCC(=O)OC".to_string()],
+        &empty_lists_obs,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert_ne!(empty_lists_res.verdict, ElucidationVerdict::Converged);
+
+    let single_res = run_elucidation_loop(
+        &["CCOC(=O)C".to_string()],
+        &obs_ea,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sugg_cfg,
+        None,
+    )
+    .unwrap();
+    assert_ne!(single_res.verdict, ElucidationVerdict::Converged);
+    assert!(single_res.summary_note.contains("--expand-isomers"));
+
+    // A5: One 8-sigma outlier in HSQC must stay unmatched at bounded miss+spur cost (~9),
+    // never paying 0.5 * 8^2 = 32.
+    let ea = validate_candidate_smiles("CCOC(=O)C", None).unwrap();
+    let sim = simulate_candidate_spectra(&ea, &sim_cfg, None).unwrap();
+    assert!(!sim.hsqc_peaks.is_empty());
+    let mut hsqc_obs: Vec<ObservedCrossPeak2D> = sim
+        .hsqc_peaks
+        .iter()
+        .map(|p| ObservedCrossPeak2D {
+            f2_ppm: p.f2_ppm,
+            f1_ppm: p.f1_ppm,
+            carbon_type: None,
+        })
+        .collect();
+    let sd_f1 = sim.hsqc_peaks[0].f1_sd_ppm.max(1.5);
+    hsqc_obs[0].f1_ppm += 8.0 * sd_f1;
+
+    let obs_2d = ObservedSpectra {
+        hsqc: Some(hsqc_obs),
+        ..Default::default()
+    };
+    let sc_2d = score_candidate_against_experiment(&ea, &sim, &obs_2d, &score_cfg).unwrap();
+    let hsqc_es = sc_2d
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::Hsqc)
+        .unwrap();
+    assert_eq!(
+        hsqc_es.missing_count, 1,
+        "8-sigma 2D outlier must be left unmatched (missing)"
+    );
+    assert_eq!(
+        hsqc_es.spurious_count, 1,
+        "8-sigma 2D outlier must be left unmatched (spurious)"
+    );
+    let nll_2d = -hsqc_es.log_likelihood / score_cfg.weight_hsqc;
+    assert!(
+        nll_2d <= 12.0,
+        "8-sigma 2D outlier NLL must stay bounded near miss+spur, got {nll_2d}"
+    );
+
+    // B4: unknown field 'integration' rejected by serde(deny_unknown_fields).
+    let bad_h1 = serde_json::from_str::<ObservedH1Peak>(r#"{"shift_ppm": 4.12, "integration": 2}"#);
+    assert!(
+        bad_h1.is_err(),
+        "expected unknown field 'integration' error"
+    );
+    let bad_obs = serde_json::from_str::<ObservedSpectra>(r#"{"unknown_spectrum": []}"#);
+    assert!(bad_obs.is_err(), "expected unknown spectrum key error");
+}

@@ -586,7 +586,7 @@ fn t38_3_gui_expand_regioisomers_and_critique_banner() {
     });
     let bad_txt = collect_texts(&out_bad.shapes).join("\n");
     assert!(
-        bad_txt.contains("Banned Murcko scaffold: ACYCLIC"),
+        bad_txt.contains("Suggested excluded Murcko scaffold (expand regioisomers first): ACYCLIC"),
         "{bad_txt}"
     );
     assert!(bad_txt.contains("Scaffold restart required"), "{bad_txt}");

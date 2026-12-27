@@ -5,6 +5,14 @@ Strictly operates on a caller-supplied dev JSONL file (e.g. dev_unseen_v2.jsonl)
 deterministic 60/40 scaffold split (hashing inchikey14 when scaffold == "ACYCLIC").
 Never reads or references Set B, Holdout C, Holdout D, or Google-20.
 
+IMPORTANT HONESTY NOTE (Circularity Disclosure):
+Only the 1H and 13C chemical shifts in dev_unseen_v2.jsonl are experimental.
+The "observed" multiplicities, J couplings, integrals, and carbon types used in
+the +2 and +3 ablation steps are generated from FERRIC's own forward predictions
+for the true structure plus synthetic noise. Consequently, Dev-Val gains from +2
+and +3 are partly circular and must NOT be presented as experimental accuracy gains.
+Real-spectrum evidence comes strictly from independent external holdouts.
+
 Literature provenance:
 - Guo, C., Pleiss, G., Sun, Y. & Weinberger, K. Q., ICML 2017 (temperature scaling & ECE).
 - Brier, G. W., Mon. Weather Rev. 1950, 78, 1-3 (Brier score).

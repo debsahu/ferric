@@ -9335,11 +9335,25 @@ impl McpServer {
             }
             let mut out = Vec::with_capacity(arr.len());
             for item in arr {
-                let f2 = item.get("f2_ppm").and_then(Value::as_f64);
-                let f1 = item.get("f1_ppm").and_then(Value::as_f64);
+                let Some(pk_obj) = item.as_object() else {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("'observed.{key}' entries must be {{f2_ppm, f1_ppm}} objects"),
+                    ));
+                };
+                for k in pk_obj.keys() {
+                    if !matches!(k.as_str(), "f2_ppm" | "f1_ppm" | "carbon_type") {
+                        return Err(McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("unknown field '{k}' in 'observed.{key}' entry"),
+                        ));
+                    }
+                }
+                let f2 = pk_obj.get("f2_ppm").and_then(Value::as_f64);
+                let f1 = pk_obj.get("f1_ppm").and_then(Value::as_f64);
                 match (f2, f1) {
                     (Some(x), Some(y)) if x.is_finite() && y.is_finite() => {
-                        let carbon_type = match item.get("carbon_type") {
+                        let carbon_type = match pk_obj.get("carbon_type") {
                             None | Some(Value::Null) => None,
                             Some(Value::String(s)) => match CarbonType::parse(s) {
                                 Ok(ct) => Some(ct),
@@ -9529,6 +9543,25 @@ impl McpServer {
             let obs = match args.get("observed") {
                 None | Some(Value::Null) => ObservedSpectra::default(),
                 Some(Value::Object(obs_obj)) => {
+                    for k in obs_obj.keys() {
+                        if !matches!(
+                            k.as_str(),
+                            "h1_ppm"
+                                | "c13_ppm"
+                                | "h1_peaks"
+                                | "c13_peaks"
+                                | "hsqc"
+                                | "hmbc"
+                                | "cosy"
+                                | "noesy"
+                                | "roesy"
+                        ) {
+                            return McpCallToolResult::domain_error(
+                                "invalid_arguments",
+                                format!("unknown field '{k}' in 'observed'"),
+                            );
+                        }
+                    }
                     let h1_ppm = match parse_1d(obs_obj, "h1_ppm") {
                         Ok(v) => v,
                         Err(e) => return e,
@@ -9679,10 +9712,12 @@ impl McpServer {
             match expand_and_rank_regioisomers(
                 &candidates,
                 &observed,
+                validation_spec.as_ref(),
                 &exp_cfg,
                 &sim_cfg,
                 &score_cfg,
                 &sugg_cfg,
+                None,
             ) {
                 Ok((exp_res, sess)) => {
                     let mut prov = Map::new();
@@ -9700,6 +9735,8 @@ impl McpServer {
                         sess,
                         Some(json!({
                             "generated_count": exp_res.candidates.len(),
+                            "rejected_seed_count": exp_res.rejected_seed_count,
+                            "truncated": exp_res.truncated,
                             "provenance": prov,
                         })),
                     )

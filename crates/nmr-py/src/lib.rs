@@ -1933,10 +1933,12 @@ fn elucidate_structure(
             let (exp_res, sess) = isomer_search::expand_and_rank_regioisomers(
                 &candidates,
                 &obs,
+                spec.as_ref(),
                 &exp_cfg,
                 &sim_cfg,
                 &score_cfg,
                 &sugg_cfg,
+                None,
             )
             .map_err(|e| PyValueError::new_err(format!("{e}")))?;
             let mut prov = serde_json::Map::new();
@@ -1954,6 +1956,8 @@ fn elucidate_structure(
                 sess,
                 Some(serde_json::json!({
                     "generated_count": exp_res.candidates.len(),
+                    "rejected_seed_count": exp_res.rejected_seed_count,
+                    "truncated": exp_res.truncated,
                     "provenance": prov,
                 })),
             )
@@ -1997,7 +2001,10 @@ fn elucidate_structure(
     allow_ring_shifts=true,
     allow_linker_reversals=true,
     allow_fg_swaps=true,
+    formula=None,
+    require_neutral=true,
 ))]
+#[allow(clippy::too_many_arguments)]
 fn enumerate_regioisomers(
     py: Python<'_>,
     seeds: Vec<String>,
@@ -2006,6 +2013,8 @@ fn enumerate_regioisomers(
     allow_ring_shifts: bool,
     allow_linker_reversals: bool,
     allow_fg_swaps: bool,
+    formula: Option<String>,
+    require_neutral: bool,
 ) -> PyResult<PyObject> {
     if seeds.is_empty() {
         return Err(PyValueError::new_err("seeds must not be empty"));
@@ -2024,9 +2033,19 @@ fn enumerate_regioisomers(
             enable_cross_ring_swap: true,
             enable_linker_reversal: allow_linker_reversals,
             enable_functional_group_swap: allow_fg_swaps,
-            require_neutral: true,
+            require_neutral,
         };
-        let res = isomer_search::enumerate_regioisomers(&seeds, &cfg);
+        let spec = if formula.is_some() || require_neutral {
+            Some(CandidateValidationSpec {
+                expected_formula: formula,
+                expected_exact_mass_da: None,
+                exact_mass_tol_da: None,
+                require_neutral,
+            })
+        } else {
+            None
+        };
+        let res = isomer_search::enumerate_regioisomers(&seeds, spec.as_ref(), &cfg);
         serde_json::to_value(&res)
             .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))
     })?;

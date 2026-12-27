@@ -15,9 +15,10 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::chem_analyt::elucidation::{
-    run_elucidation_loop, validate_candidate_smiles, CandidateValidationSpec, ElucidationError,
-    ElucidationExperimentKind, ElucidationSessionResult, ElucidationVerdict,
-    ForwardSimulationConfig, ObservedSpectra, ScoringConfig, SuggestionConfig,
+    canonicalize_elucidation_smiles, run_elucidation_loop, validate_candidate_smiles,
+    CandidateValidationSpec, ElucidationError, ElucidationExperimentKind, ElucidationSessionResult,
+    ElucidationVerdict, ForwardSimulationConfig, ObservedSpectra, RejectedCandidate, ScoringConfig,
+    SuggestionConfig, ThroughSpaceContact,
 };
 use crate::chem_analyt::{atomic_number, AnalytBond, AnalytMol};
 
@@ -96,14 +97,20 @@ pub struct GeneratedIsomerCandidate {
 pub struct IsomerExpansionResult {
     pub candidates: Vec<GeneratedIsomerCandidate>,
     pub rejected_seed_count: usize,
+    #[serde(default)]
+    pub rejected_seeds: Vec<RejectedCandidate>,
     pub duplicates_skipped: usize,
+    #[serde(default)]
+    pub truncated: bool,
     pub move_counts: BTreeMap<String, usize>,
 }
 
 /// Extract the Bemis–Murcko molecular scaffold (Bemis & Murcko 1996) as canonical SMILES.
 ///
 /// Recursively prunes all terminal acyclic heavy atoms (`degree <= 1` and not in any SSSR ring),
-/// preserving all rings and inter-ring linkers. Returns `"ACYCLIC"` when the molecule has no rings.
+/// preserving all rings, inter-ring linkers, and terminal double-bonded exocyclic heteroatoms
+/// (such as `=O`, `=S`, `=NH`) attached directly to a ring or linker atom. Returns `"ACYCLIC"`
+/// when the molecule has no rings.
 pub fn extract_murcko_scaffold_smiles(mol: &AnalytMol) -> String {
     let n = mol.atoms.len();
     let is_heavy: Vec<bool> = mol
@@ -125,7 +132,7 @@ pub fn extract_murcko_scaffold_smiles(mol: &AnalytMol) -> String {
         return "ACYCLIC".to_string();
     }
 
-    let mut alive = is_heavy;
+    let mut alive = is_heavy.clone();
     let adj = mol.adjacency();
     loop {
         let mut pruned = false;
@@ -144,10 +151,30 @@ pub fn extract_murcko_scaffold_smiles(mol: &AnalytMol) -> String {
         }
     }
 
+    // Standard Bemis–Murcko carbonyl/heteroatom-preserving convention: keep terminal
+    // heavy atoms double-bonded directly to an alive ring or linker atom (e.g. C=O, C=S, C=N).
+    let mut keep = alive.clone();
+    for i in 0..n {
+        if keep[i] || !is_heavy[i] {
+            continue;
+        }
+        let heavy_nbs: Vec<(usize, usize)> = adj[i]
+            .iter()
+            .copied()
+            .filter(|&(nb, _)| is_heavy[nb])
+            .collect();
+        if heavy_nbs.len() == 1 {
+            let (nb, bi) = heavy_nbs[0];
+            if alive[nb] && mol.bonds[bi].order == 2 && !mol.bonds[bi].aromatic {
+                keep[i] = true;
+            }
+        }
+    }
+
     let mut old_to_new: Vec<Option<usize>> = vec![None; n];
     let mut scaf = AnalytMol::new();
     for i in 0..n {
-        if !alive[i] {
+        if !keep[i] {
             continue;
         }
         let mut atom = mol.atoms[i].clone();
@@ -174,7 +201,7 @@ pub fn extract_murcko_scaffold_smiles(mol: &AnalytMol) -> String {
     if scaf.atoms.is_empty() {
         "ACYCLIC".to_string()
     } else {
-        scaf.to_smiles()
+        canonicalize_elucidation_smiles(&scaf.to_smiles())
     }
 }
 
@@ -285,7 +312,7 @@ pub fn diagnose_elucidation_residuals(session: &ElucidationSessionResult) -> Res
     let outlier_atoms: Vec<usize> = outlier_atoms.into_iter().collect();
     let summary = match (verdict, banned_scaffold_signature.as_deref()) {
         (ElucidationVerdict::ScaffoldRestartRequired, Some(scaf)) => format!(
-            "Scaffold restart required (none_of_these_fit={}, p_none={:.2}): ban scaffold '{scaf}'; unexplained={:.0}%, max_z={max_1d_z_score:.2}, regions=[{}].",
+            "Scaffold restart required (none_of_these_fit={}, p_none={:.2}): consider expanding regioisomers first; if none fit, consider excluding scaffold '{scaf}'; unexplained={:.0}%, max_z={max_1d_z_score:.2}, regions=[{}].",
             session.none_of_these_fit,
             session.none_of_these_fit_prob,
             unexplained_peak_fraction * 100.0,
@@ -322,31 +349,41 @@ pub fn diagnose_elucidation_residuals(session: &ElucidationSessionResult) -> Res
 }
 
 /// Deterministically expand seed SMILES into exact-formula, valence-valid constitutional isomers.
+///
+/// Always validates and preserves every valid supplied seed even when `seeds.len() > cfg.max_candidates`
+/// (setting `truncated = true` instead of silently dropping user seeds). Enforces `validation_spec`
+/// (formula, exact mass, neutrality) on both seeds and generated expansions, and records every
+/// rejected seed in `rejected_seeds`.
 pub fn enumerate_regioisomers(
     seeds: &[String],
+    validation_spec: Option<&CandidateValidationSpec>,
     cfg: &IsomerExpansionConfig,
 ) -> IsomerExpansionResult {
     let mut candidates = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut move_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut queue: VecDeque<(String, AnalytMol, CandidateValidationSpec, usize)> = VecDeque::new();
-    let mut rejected_seed_count = 0usize;
+    let mut rejected_seeds: Vec<RejectedCandidate> = Vec::new();
     let mut duplicates_skipped = 0usize;
+    let mut truncated = false;
 
+    let base_spec = CandidateValidationSpec {
+        expected_formula: validation_spec.and_then(|s| s.expected_formula.clone()),
+        expected_exact_mass_da: validation_spec.and_then(|s| s.expected_exact_mass_da),
+        exact_mass_tol_da: validation_spec.and_then(|s| s.exact_mass_tol_da),
+        require_neutral: cfg.require_neutral || validation_spec.is_some_and(|s| s.require_neutral),
+    };
+
+    // Always validate and retain every valid supplied seed (never drop seeds at max_candidates).
     for raw in seeds {
-        if candidates.len() >= cfg.max_candidates {
-            break;
-        }
-        let base_spec = CandidateValidationSpec {
-            expected_formula: None,
-            expected_exact_mass_da: None,
-            exact_mass_tol_da: None,
-            require_neutral: cfg.require_neutral,
-        };
         let validated = match validate_candidate_smiles(raw, Some(&base_spec)) {
             Ok(v) => v,
-            Err(_) => {
-                rejected_seed_count += 1;
+            Err(e) => {
+                rejected_seeds.push(RejectedCandidate {
+                    smiles: raw.clone(),
+                    error_code: e.code().to_string(),
+                    reason: e.to_string(),
+                });
                 continue;
             }
         };
@@ -356,9 +393,9 @@ pub fn enumerate_regioisomers(
         }
         let spec = CandidateValidationSpec {
             expected_formula: Some(validated.formula.clone()),
-            expected_exact_mass_da: None,
-            exact_mass_tol_da: None,
-            require_neutral: cfg.require_neutral,
+            expected_exact_mass_da: base_spec.expected_exact_mass_da,
+            exact_mass_tol_da: base_spec.exact_mass_tol_da,
+            require_neutral: base_spec.require_neutral,
         };
         *move_counts
             .entry(IsomerMoveKind::Seed.as_str().to_string())
@@ -376,8 +413,12 @@ pub fn enumerate_regioisomers(
         queue.push_back((validated.canonical_smiles, validated.mol, spec, 0));
     }
 
+    if candidates.len() > cfg.max_candidates {
+        truncated = true;
+    }
+
     while let Some((parent_can, parent_mol, spec, depth)) = queue.pop_front() {
-        if depth >= cfg.max_depth || candidates.len() >= cfg.max_candidates {
+        if depth >= cfg.max_depth {
             continue;
         }
         let mut proposals: Vec<(IsomerMoveKind, String, AnalytMol)> = Vec::new();
@@ -395,9 +436,6 @@ pub fn enumerate_regioisomers(
         }
 
         for (kind, desc, mut mol_cand) in proposals {
-            if candidates.len() >= cfg.max_candidates {
-                break;
-            }
             for a in &mut mol_cand.atoms {
                 a.implicit_h = None;
                 a.smiles_neighbor_order.clear();
@@ -406,10 +444,15 @@ pub fn enumerate_regioisomers(
             let Ok(val) = validate_candidate_smiles(&raw_smi, Some(&spec)) else {
                 continue;
             };
-            if !seen.insert(val.canonical_smiles.clone()) {
+            if seen.contains(&val.canonical_smiles) {
                 duplicates_skipped += 1;
                 continue;
             }
+            if candidates.len() >= cfg.max_candidates {
+                truncated = true;
+                break;
+            }
+            seen.insert(val.canonical_smiles.clone());
             *move_counts.entry(kind.as_str().to_string()).or_insert(0) += 1;
             candidates.push(GeneratedIsomerCandidate {
                 smiles: raw_smi,
@@ -425,40 +468,76 @@ pub fn enumerate_regioisomers(
                 queue.push_back((val.canonical_smiles, val.mol, spec.clone(), depth + 1));
             }
         }
+        if truncated {
+            break;
+        }
     }
 
+    let rejected_seed_count = rejected_seeds.len();
     IsomerExpansionResult {
         candidates,
         rejected_seed_count,
+        rejected_seeds,
         duplicates_skipped,
+        truncated,
         move_counts,
     }
 }
 
 /// Expand seed SMILES into regioisomers and rank them with [`run_elucidation_loop`],
-/// preserving move provenance, calibrated posteriors, and `none_of_these_fit` status.
+/// preserving `validation_spec`, rejected seeds, `through_space_by_smiles`, move provenance,
+/// calibrated posteriors, and `none_of_these_fit` status.
+#[allow(clippy::too_many_arguments)]
 pub fn expand_and_rank_regioisomers(
     seeds: &[String],
     observed: &ObservedSpectra,
+    validation_spec: Option<&CandidateValidationSpec>,
     cfg: &IsomerExpansionConfig,
     sim_cfg: &ForwardSimulationConfig,
     score_cfg: &ScoringConfig,
     sugg_cfg: &SuggestionConfig,
+    through_space_by_smiles: Option<&BTreeMap<String, Vec<ThroughSpaceContact>>>,
 ) -> Result<(IsomerExpansionResult, ElucidationSessionResult), ElucidationError> {
-    let expansion = enumerate_regioisomers(seeds, cfg);
-    if expansion.candidates.is_empty() {
+    if seeds.is_empty() {
         return Err(ElucidationError::InvalidInput {
-            message: "no valid seed structures remained for isomer expansion".to_string(),
+            message: "no seed structures supplied for isomer expansion".to_string(),
         });
     }
+    let expansion = enumerate_regioisomers(seeds, validation_spec, cfg);
+    // Preserve raw seed SMILES for depth-0 entries so raw-keyed `through_space_by_smiles` matches.
     let smi_list: Vec<String> = expansion
         .candidates
         .iter()
-        .map(|c| c.canonical_smiles.clone())
+        .map(|c| {
+            if c.depth == 0 {
+                c.smiles.clone()
+            } else {
+                c.canonical_smiles.clone()
+            }
+        })
         .collect();
-    let session = run_elucidation_loop(
-        &smi_list, observed, None, sim_cfg, score_cfg, sugg_cfg, None,
+    let mut session = run_elucidation_loop(
+        &smi_list,
+        observed,
+        validation_spec,
+        sim_cfg,
+        score_cfg,
+        sugg_cfg,
+        through_space_by_smiles,
     )?;
+    if !expansion.rejected_seeds.is_empty() {
+        let mut merged = expansion.rejected_seeds.clone();
+        merged.append(&mut session.rejected_candidates);
+        session.rejected_candidates = merged;
+        let rej_n = session.rejected_candidates.len();
+        if session.ranked_candidates.is_empty() {
+            session.summary_note = format!("No valid candidates remained ({rej_n} rejected).");
+        } else if !session.summary_note.contains("rejected during validation") {
+            session.summary_note.push_str(&format!(
+                " {rej_n} candidate(s) rejected during validation."
+            ));
+        }
+    }
     Ok((expansion, session))
 }
 
@@ -723,9 +802,11 @@ fn generate_functional_group_swaps(mol: &AnalytMol) -> Vec<(IsomerMoveKind, Stri
     //    Rewire (u, C=O) and (O_eth, R) -> (u, N_am) and (O_eth, C=O) and (C=O, R) via
     //    cleanly swapping the single-bonded substituent R onto C=O and detaching N from C=O.
     let mut amides: Vec<(usize, usize, usize)> = Vec::new(); // (c_carb, n_am, u_attach)
+    let mut amines: Vec<(usize, usize, usize)> = Vec::new(); // (n_am, u_attach, bi_un)
     let mut ethers: Vec<(usize, usize, usize)> = Vec::new(); // (o_eth, r_sub, bi_or)
     let mut acids: Vec<(usize, usize, usize)> = Vec::new(); // (c_carb, o_oh, bi_co)
-    let mut esters: Vec<(usize, usize, usize, usize)> = Vec::new(); // (c_carb, o_or, r_sub, bi_or)
+                                                            // (c_carb, o_or, r_sub, bi_or, v_att, bi_vc, bi_co)
+    let mut esters: Vec<(usize, usize, usize, usize, usize, usize, usize)> = Vec::new();
     let mut alcohols: Vec<(usize, usize)> = Vec::new(); // (o_oh, bi_to_u)
 
     for (i, a) in mol.atoms.iter().enumerate() {
@@ -758,6 +839,7 @@ fn generate_functional_group_swaps(mol: &AnalytMol) -> Vec<(IsomerMoveKind, Stri
             }
             if single_o.len() == 1 && other.len() == 1 {
                 let (o_idx, bi_co) = single_o[0];
+                let (v_att, bi_vc) = other[0];
                 let o_nbs: Vec<(usize, usize)> = adj[o_idx]
                     .iter()
                     .copied()
@@ -766,8 +848,16 @@ fn generate_functional_group_swaps(mol: &AnalytMol) -> Vec<(IsomerMoveKind, Stri
                 if o_nbs.is_empty() && mol.total_h_count(o_idx) == 1 {
                     acids.push((i, o_idx, bi_co));
                 } else if o_nbs.len() == 1 && !ring_atoms.contains(&o_idx) {
-                    esters.push((i, o_idx, o_nbs[0].0, o_nbs[0].1));
+                    esters.push((i, o_idx, o_nbs[0].0, o_nbs[0].1, v_att, bi_vc, bi_co));
                 }
+            }
+        } else if a.element == "N" && heavy_nbs.len() == 1 && mol.total_h_count(i) == 2 {
+            let (u_att, bi_un) = heavy_nbs[0];
+            if !is_carbonyl_c(mol, u_att, &adj)
+                && !mol.bonds[bi_un].aromatic
+                && mol.bonds[bi_un].order == 1
+            {
+                amines.push((i, u_att, bi_un));
             }
         } else if a.element == "O" && heavy_nbs.len() == 1 && mol.total_h_count(i) == 1 {
             let (parent, bi) = heavy_nbs[0];
@@ -813,9 +903,44 @@ fn generate_functional_group_swaps(mol: &AnalytMol) -> Vec<(IsomerMoveKind, Stri
         }
     }
 
-    // OH + CO2R <-> CO2H + OR (swap R between alcohol O and ester O)
+    // NH2 + CO2R -> CONH2 + OR (reverse: move C=O from v-CO2R onto u-NH2)
+    for &(n_am, u_att, bi_un) in &amines {
+        for &(c_carb, o_est, r_sub, bi_or, v_att, bi_vc, bi_co) in &esters {
+            if n_am == c_carb
+                || n_am == o_est
+                || n_am == r_sub
+                || u_att == c_carb
+                || u_att == o_est
+                || u_att == r_sub
+                || u_att == v_att
+            {
+                continue;
+            }
+            let comp_r = reachable_without_edge(mol, r_sub, bi_or);
+            if comp_r.contains(&n_am)
+                || comp_r.contains(&u_att)
+                || comp_r.contains(&v_att)
+                || comp_r.contains(&c_carb)
+                || comp_r.contains(&o_est)
+            {
+                continue;
+            }
+            let mut m2 = mol.clone();
+            // u-N -> u-C, v-C -> v-O, C-O -> C-N (keep O-R intact)
+            rewire_bond_endpoint(&mut m2, bi_un, n_am, c_carb);
+            rewire_bond_endpoint(&mut m2, bi_vc, c_carb, o_est);
+            rewire_bond_endpoint(&mut m2, bi_co, o_est, n_am);
+            out.push((
+                IsomerMoveKind::FunctionalGroupSwap,
+                format!("swap NH2 at {u_att} + CO2R at {v_att} -> CONH2 + OR"),
+                m2,
+            ));
+        }
+    }
+
+    // OH + CO2R -> CO2H + OR (swap R between alcohol O and ester O)
     for &(o_oh, _bi_oh) in &alcohols {
-        for &(_c_carb, o_est, r_sub, bi_or) in &esters {
+        for &(_c_carb, o_est, r_sub, bi_or, _v_att, _bi_vc, _bi_co) in &esters {
             if o_oh == o_est || o_oh == r_sub {
                 continue;
             }
@@ -833,9 +958,25 @@ fn generate_functional_group_swaps(mol: &AnalytMol) -> Vec<(IsomerMoveKind, Stri
         }
     }
 
-    // NH2 + CO2R -> CONH2 + OR (reverse: move R from ester O to amine N? Skip to keep exact valences;
-    // acids + ethers covered symmetrically via OH/CO2R swap above.)
-    let _ = acids;
+    // CO2H + OR -> OH + CO2R (reverse: move R from ether O onto carboxylic acid O)
+    for &(c_carb, o_acid, _bi_co) in &acids {
+        for &(o_eth, r_sub, bi_or) in &ethers {
+            if o_eth == o_acid || r_sub == c_carb || r_sub == o_acid {
+                continue;
+            }
+            let comp_r = reachable_without_edge(mol, r_sub, bi_or);
+            if comp_r.contains(&c_carb) || comp_r.contains(&o_acid) || comp_r.contains(&o_eth) {
+                continue;
+            }
+            let mut m2 = mol.clone();
+            rewire_bond_endpoint(&mut m2, bi_or, o_eth, o_acid);
+            out.push((
+                IsomerMoveKind::FunctionalGroupSwap,
+                format!("swap CO2H ({c_carb}-{o_acid}) + OR ({o_eth}-{r_sub}) -> OH + CO2R"),
+                m2,
+            ));
+        }
+    }
 
     out
 }
@@ -853,8 +994,9 @@ mod tests {
         };
 
         // 1. Ring position shift on p-cresol -> o-, m-, p-cresol (exact C7H8O, RDBE 4)
-        let cresol = enumerate_regioisomers(&["Cc1ccc(O)cc1".to_string()], &cfg);
+        let cresol = enumerate_regioisomers(&["Cc1ccc(O)cc1".to_string()], None, &cfg);
         assert_eq!(cresol.rejected_seed_count, 0);
+        assert!(!cresol.truncated);
         assert!(
             cresol.candidates.len() >= 3,
             "expected o/m/p cresols, got {:?}",
@@ -872,17 +1014,33 @@ mod tests {
             .move_counts
             .contains_key(IsomerMoveKind::RingPositionShift.as_str()));
 
+        // A3: 3-methylpyridine expansion has zero duplicate canonical isomers.
+        let pic = enumerate_regioisomers(&["Cc1cccnc1".to_string()], None, &cfg);
+        let pic_uniq: BTreeSet<&str> = pic
+            .candidates
+            .iter()
+            .map(|c| c.canonical_smiles.as_str())
+            .collect();
+        assert_eq!(
+            pic_uniq.len(),
+            pic.candidates.len(),
+            "duplicate 3-methylpyridine isomers: {:?}",
+            pic.candidates
+                .iter()
+                .map(|c| &c.canonical_smiles)
+                .collect::<Vec<_>>()
+        );
+
         // 2. Cross-ring swap on 4-chloro-4'-methylbiphenyl
-        let biph = enumerate_regioisomers(&["Cc1ccc(-c2ccc(Cl)cc2)cc1".to_string()], &cfg);
+        let biph = enumerate_regioisomers(&["Cc1ccc(-c2ccc(Cl)cc2)cc1".to_string()], None, &cfg);
         assert!(biph
             .candidates
             .iter()
             .all(|c| c.formula == "C13H11Cl" && (c.rdbe - 8.0).abs() < 1e-9));
-        // Ring-position shifts produce distinct canonical isomers across the two rings
         assert!(biph.candidates.len() >= 3);
 
-        // Distinct asymmetric cross-ring swap: toluene + chlorobenzene linked by CH2
-        let multi = enumerate_regioisomers(&["Cc1ccc(OCc2ccc(Cl)cc2)cc1".to_string()], &cfg);
+        // Distinct asymmetric cross-ring swap: toluene + chlorobenzene linked by CH2O
+        let multi = enumerate_regioisomers(&["Cc1ccc(OCc2ccc(Cl)cc2)cc1".to_string()], None, &cfg);
         assert!(multi
             .move_counts
             .contains_key(IsomerMoveKind::CrossRingSwap.as_str()));
@@ -896,7 +1054,7 @@ mod tests {
             ("amine", "CNCCc1ccccc1", "C9H13N"),
             ("sulfonamide", "CS(=O)(=O)Nc1ccccc1", "C7H9NO2S"),
         ] {
-            let res = enumerate_regioisomers(&[smi.to_string()], &cfg);
+            let res = enumerate_regioisomers(&[smi.to_string()], None, &cfg);
             assert!(
                 res.move_counts
                     .contains_key(IsomerMoveKind::LinkerReversal.as_str()),
@@ -909,8 +1067,8 @@ mod tests {
             );
         }
 
-        // 4. Functional-group swap: OH + CO2Me <-> CO2H + OMe (methyl salicylate-like)
-        let fg = enumerate_regioisomers(&["COC(=O)c1ccc(O)cc1".to_string()], &cfg);
+        // 4. Functional-group swap forward: OH + CO2Me -> CO2H + OMe
+        let fg = enumerate_regioisomers(&["COC(=O)c1ccc(O)cc1".to_string()], None, &cfg);
         assert!(
             fg.move_counts
                 .contains_key(IsomerMoveKind::FunctionalGroupSwap.as_str()),
@@ -920,8 +1078,8 @@ mod tests {
         assert!(
             fg.candidates.iter().any(|c| {
                 c.move_kind == IsomerMoveKind::FunctionalGroupSwap
-                    && c.canonical_smiles.contains("C(=O)O")
-                    && (c.canonical_smiles.contains("COc") || c.canonical_smiles.contains("OC"))
+                    && (c.canonical_smiles.contains("C(=O)O")
+                        || c.canonical_smiles.contains("C(O)=O"))
             }),
             "expected CO2H + OMe isomer in {:?}",
             fg.candidates
@@ -930,7 +1088,6 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(fg.candidates.iter().all(|c| c.formula == "C8H8O3"));
-        // Verify canonical deduplication
         let uniq: BTreeSet<&str> = fg
             .candidates
             .iter()
@@ -938,12 +1095,64 @@ mod tests {
             .collect();
         assert_eq!(uniq.len(), fg.candidates.len());
 
-        // Also test CONH2 + OR -> NH2 + CO2R swap
-        let fg_am = enumerate_regioisomers(&["NC(=O)c1ccc(OC)cc1".to_string()], &cfg);
+        // B1 reverse: CO2H + OMe -> OH + CO2Me
+        let expected_rev_acid = validate_candidate_smiles("COC(=O)c1ccc(O)cc1", None)
+            .unwrap()
+            .canonical_smiles;
+        let fg_rev_acid = enumerate_regioisomers(&["OC(=O)c1ccc(OC)cc1".to_string()], None, &cfg);
+        assert!(
+            fg_rev_acid
+                .move_counts
+                .contains_key(IsomerMoveKind::FunctionalGroupSwap.as_str()),
+            "missing reverse CO2H+OR swap in {:?}",
+            fg_rev_acid.move_counts
+        );
+        assert!(
+            fg_rev_acid
+                .candidates
+                .iter()
+                .any(|c| c.canonical_smiles == expected_rev_acid),
+            "expected {expected_rev_acid} from OC(=O)c1ccc(OC)cc1, got {:?}",
+            fg_rev_acid
+                .candidates
+                .iter()
+                .map(|c| &c.canonical_smiles)
+                .collect::<Vec<_>>()
+        );
+        assert!(fg_rev_acid.candidates.iter().all(|c| c.formula == "C8H8O3"));
+
+        // 5. Functional-group swap forward: CONH2 + OR -> NH2 + CO2R
+        let fg_am = enumerate_regioisomers(&["NC(=O)c1ccc(OC)cc1".to_string()], None, &cfg);
         assert!(fg_am
             .move_counts
             .contains_key(IsomerMoveKind::FunctionalGroupSwap.as_str()));
         assert!(fg_am.candidates.iter().all(|c| c.formula == "C8H9NO2"));
+
+        // B1 reverse: NH2 + CO2R -> CONH2 + OR
+        let expected_rev_am = validate_candidate_smiles("NC(=O)c1ccc(OC)cc1", None)
+            .unwrap()
+            .canonical_smiles;
+        let fg_rev_am = enumerate_regioisomers(&["Nc1ccc(C(=O)OC)cc1".to_string()], None, &cfg);
+        assert!(
+            fg_rev_am
+                .move_counts
+                .contains_key(IsomerMoveKind::FunctionalGroupSwap.as_str()),
+            "missing reverse NH2+CO2R swap in {:?}",
+            fg_rev_am.move_counts
+        );
+        assert!(
+            fg_rev_am
+                .candidates
+                .iter()
+                .any(|c| c.canonical_smiles == expected_rev_am),
+            "expected {expected_rev_am} from Nc1ccc(C(=O)OC)cc1, got {:?}",
+            fg_rev_am
+                .candidates
+                .iter()
+                .map(|c| &c.canonical_smiles)
+                .collect::<Vec<_>>()
+        );
+        assert!(fg_rev_am.candidates.iter().all(|c| c.formula == "C8H9NO2"));
     }
 
     #[test]
@@ -954,11 +1163,32 @@ mod tests {
         let toluene = AnalytMol::from_smiles("Cc1ccccc1").unwrap();
         assert_eq!(extract_murcko_scaffold_smiles(&toluene), "c1ccccc1");
 
+        // B3: Carbonyl-preserving Bemis-Murcko scaffold
+        let benzophenone = AnalytMol::from_smiles("O=C(c1ccccc1)c1ccccc1").unwrap();
+        let diphenylmethane = AnalytMol::from_smiles("c1ccc(Cc2ccccc2)cc1").unwrap();
+        let scaf_bp = extract_murcko_scaffold_smiles(&benzophenone);
+        let scaf_dpm = extract_murcko_scaffold_smiles(&diphenylmethane);
+        assert_ne!(
+            scaf_bp, scaf_dpm,
+            "benzophenone scaffold must differ from diphenylmethane: {scaf_bp} vs {scaf_dpm}"
+        );
+        assert!(
+            scaf_bp.contains('O'),
+            "benzophenone must keep =O: {scaf_bp}"
+        );
+        let caffeine = AnalytMol::from_smiles("Cn1cnc2c1c(=O)n(C)c(=O)n2C").unwrap();
+        let scaf_caf = extract_murcko_scaffold_smiles(&caffeine);
+        assert_eq!(
+            scaf_caf.matches('O').count(),
+            2,
+            "caffeine scaffold must retain both carbonyl oxygens: {scaf_caf}"
+        );
+
         let diphenylethane = AnalytMol::from_smiles("COc1ccc(CCc2ccc(Cl)cc2)cc1").unwrap();
         let scaf = extract_murcko_scaffold_smiles(&diphenylethane);
         assert!(
-            scaf.contains("c1")
-                && scaf.contains("c2")
+            scaf.matches("c1").count() == 4
+                && scaf.contains("CC")
                 && !scaf.contains("Cl")
                 && !scaf.contains('O'),
             "scaf={scaf}"
@@ -980,6 +1210,7 @@ mod tests {
         let (exp_res, good_sess) = expand_and_rank_regioisomers(
             &["Cc1ccc(O)cc1".to_string()],
             &good_obs,
+            None,
             &IsomerExpansionConfig {
                 max_candidates: 8,
                 max_depth: 1,
@@ -988,6 +1219,7 @@ mod tests {
             &sim_cfg,
             &score_cfg,
             &sugg_cfg,
+            None,
         )
         .unwrap();
         assert!(exp_res.candidates.len() >= 3);
@@ -995,7 +1227,7 @@ mod tests {
         assert!(!good_crit.none_of_these_fit);
         assert!(good_crit.banned_scaffold_signature.is_none());
 
-        // Mismatched spectrum -> ScaffoldRestartRequired with banned Murcko scaffold
+        // Mismatched spectrum -> ScaffoldRestartRequired with advisory excluded scaffold (B2)
         let bad_obs = ObservedSpectra {
             h1_ppm: Some(vec![7.85, 7.62, 7.48, 10.02]),
             c13_ppm: Some(vec![192.4, 136.2, 134.5, 129.8]),
@@ -1004,6 +1236,7 @@ mod tests {
         let (_, bad_sess) = expand_and_rank_regioisomers(
             &["CCCC".to_string()],
             &bad_obs,
+            None,
             &IsomerExpansionConfig {
                 max_candidates: 4,
                 max_depth: 1,
@@ -1012,6 +1245,7 @@ mod tests {
             &sim_cfg,
             &score_cfg,
             &sugg_cfg,
+            None,
         )
         .unwrap();
         let bad_crit = diagnose_elucidation_residuals(&bad_sess);
@@ -1025,5 +1259,137 @@ mod tests {
             Some("ACYCLIC")
         );
         assert!(bad_crit.summary.contains("Scaffold restart required"));
+        assert!(bad_crit
+            .summary
+            .contains("consider expanding regioisomers first"));
+        assert!(bad_crit.summary.contains("consider excluding scaffold"));
+        assert!(!bad_crit.summary.contains("ban scaffold"));
+    }
+
+    #[test]
+    fn phase38_r2_a1_a2_validation_spec_rejected_seeds_contacts_and_cap() {
+        let sim_cfg = ForwardSimulationConfig::default();
+        let score_cfg = ScoringConfig::default();
+        let sugg_cfg = SuggestionConfig::default();
+        let spec = CandidateValidationSpec {
+            expected_formula: Some("C4H8O2".to_string()),
+            require_neutral: true,
+            ..Default::default()
+        };
+        let truth = validate_candidate_smiles("CCOC(=O)C", None).unwrap();
+        let sim =
+            crate::chem_analyt::elucidation::simulate_candidate_spectra(&truth, &sim_cfg, None)
+                .unwrap();
+        let obs = ObservedSpectra {
+            h1_ppm: Some(sim.h1_peaks.iter().map(|p| p.shift_ppm).collect()),
+            c13_ppm: Some(sim.c13_peaks.iter().map(|p| p.shift_ppm).collect()),
+            ..Default::default()
+        };
+
+        // A1: wrong-formula and unparsable seeds are rejected and preserved.
+        let (exp, sess) = expand_and_rank_regioisomers(
+            &[
+                "CCOC(C)=O".to_string(),
+                "CCCCO".to_string(),
+                "NOT_A_SMILES!!!".to_string(),
+            ],
+            &obs,
+            Some(&spec),
+            &IsomerExpansionConfig {
+                max_candidates: 16,
+                max_depth: 1,
+                ..Default::default()
+            },
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exp.rejected_seed_count, 2);
+        assert_eq!(sess.rejected_candidates.len(), 2);
+        assert!(sess.ranked_candidates.iter().all(|c| c.formula == "C4H8O2"));
+        assert!(sess.summary_note.contains("2 candidate(s) rejected"));
+
+        // A1: only wrong-formula seed returns 0 ranked, 1 rejected.
+        let (exp_empty, sess_empty) = expand_and_rank_regioisomers(
+            &["Cc1ccc(O)cc1".to_string()],
+            &obs,
+            Some(&spec),
+            &IsomerExpansionConfig::default(),
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            None,
+        )
+        .unwrap();
+        assert_eq!(exp_empty.candidates.len(), 0);
+        assert_eq!(sess_empty.ranked_candidates.len(), 0);
+        assert_eq!(sess_empty.rejected_candidates.len(), 1);
+        assert_eq!(
+            sess_empty.verdict,
+            ElucidationVerdict::ScaffoldRestartRequired
+        );
+
+        // A2: 5 valid C4H8O2 seeds with max_candidates=4 keeps ALL 5 (ethyl acetate last ranks #1)
+        // and sets truncated=true.
+        let seeds5 = vec![
+            "CCC(=O)OC".to_string(),
+            "CCCC(=O)O".to_string(),
+            "CC(C)C(=O)O".to_string(),
+            "CCOC=O".to_string(), // wrong formula if spec set, so use C4H8O2 methyl propanoate alt
+            "CCOC(=O)C".to_string(),
+        ];
+        // Replace 4th with valid C4H8O2 isomer (1,4-dioxane: C4H8O2).
+        let mut seeds5_valid = seeds5;
+        seeds5_valid[3] = "C1COCCO1".to_string();
+        let (exp_cap, sess_cap) = expand_and_rank_regioisomers(
+            &seeds5_valid,
+            &obs,
+            Some(&spec),
+            &IsomerExpansionConfig {
+                max_candidates: 4,
+                max_depth: 1,
+                ..Default::default()
+            },
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            None,
+        )
+        .unwrap();
+        assert!(
+            exp_cap.truncated,
+            "expected truncated=true when cap < seeds"
+        );
+        assert_eq!(sess_cap.ranked_candidates.len(), 5);
+        assert_eq!(sess_cap.ranked_candidates[0].canonical_smiles, "CCOC(C)=O");
+
+        // A1: through_space_contacts are forwarded through expand_and_rank_regioisomers.
+        let mut contacts = BTreeMap::new();
+        contacts.insert(
+            "CCOC(=O)C".to_string(),
+            vec![ThroughSpaceContact {
+                atom_a: 0,
+                atom_b: 5,
+                distance_angstrom: 2.3,
+            }],
+        );
+        let (_, sess_with_ts) = expand_and_rank_regioisomers(
+            &["CCOC(=O)C".to_string()],
+            &obs,
+            Some(&spec),
+            &IsomerExpansionConfig {
+                max_candidates: 8,
+                max_depth: 1,
+                ..Default::default()
+            },
+            &sim_cfg,
+            &score_cfg,
+            &sugg_cfg,
+            Some(&contacts),
+        )
+        .unwrap();
+        assert!(sess_with_ts.ranked_candidates[0].simulated.used_3d_contacts);
     }
 }

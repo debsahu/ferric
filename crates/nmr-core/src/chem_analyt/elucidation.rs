@@ -405,7 +405,7 @@ pub fn validate_candidate_smiles(
         }
     }
 
-    let canonical_smiles = mol.to_smiles();
+    let canonical_smiles = canonicalize_elucidation_smiles(&mol.to_smiles());
     let num_bonds = mol.bonds.len();
     Ok(ValidatedCandidate {
         smiles: trimmed.to_string(),
@@ -419,6 +419,20 @@ pub fn validate_candidate_smiles(
         num_bonds,
         mol,
     })
+}
+
+/// Produce an atom-order- and ring-direction-invariant canonical SMILES using
+/// `chem_mol::smiles_inchi::write_canonical_smiles`, verifying that the result
+/// round-trips through [`AnalytMol::from_smiles`]. Falls back to `raw_mol_smi`
+/// only if `chem_mol` parsing or round-trip fails on an unsupported edge case.
+pub(crate) fn canonicalize_elucidation_smiles(raw_mol_smi: &str) -> String {
+    if let Ok(cm) = crate::chem_mol::parse_smiles(raw_mol_smi) {
+        let can = crate::chem_mol::smiles_inchi::write_canonical_smiles(&cm);
+        if !can.is_empty() && AnalytMol::from_smiles(&can).is_ok() {
+            return can;
+        }
+    }
+    raw_mol_smi.to_string()
 }
 
 /// Optional caller-supplied 3D through-space `H···H` contact for NOESY/ROESY simulation.
@@ -1021,6 +1035,7 @@ pub fn simulate_candidate_spectra(
 
 /// One rich experimental `1H` NMR peak with optional integration, multiplicity, and `J` couplings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedH1Peak {
     pub shift_ppm: f64,
     #[serde(default)]
@@ -1033,6 +1048,7 @@ pub struct ObservedH1Peak {
 
 /// One rich experimental `13C` NMR peak with optional DEPT/multiplicity carbon type.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedC13Peak {
     pub shift_ppm: f64,
     #[serde(default)]
@@ -1041,6 +1057,7 @@ pub struct ObservedC13Peak {
 
 /// Experimental 2D cross-peak `(f2_ppm, f1_ppm)` observed in a spectrum.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedCrossPeak2D {
     pub f2_ppm: f64,
     pub f1_ppm: f64,
@@ -1050,6 +1067,7 @@ pub struct ObservedCrossPeak2D {
 
 /// Collection of acquired experimental 1D/2D peak lists (`None` = not acquired).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ObservedSpectra {
     pub h1_ppm: Option<Vec<f64>>,
     pub c13_ppm: Option<Vec<f64>>,
@@ -1090,6 +1108,19 @@ impl ObservedSpectra {
             out.push(ElucidationExperimentKind::Roesy);
         }
         out
+    }
+
+    /// Return `true` iff at least one 1D or 2D experiment contains at least one observed peak.
+    pub fn has_usable_peaks(&self) -> bool {
+        self.h1_ppm.as_ref().is_some_and(|v| !v.is_empty())
+            || self.c13_ppm.as_ref().is_some_and(|v| !v.is_empty())
+            || self.h1_peaks.as_ref().is_some_and(|v| !v.is_empty())
+            || self.c13_peaks.as_ref().is_some_and(|v| !v.is_empty())
+            || self.hsqc.as_ref().is_some_and(|v| !v.is_empty())
+            || self.hmbc.as_ref().is_some_and(|v| !v.is_empty())
+            || self.cosy.as_ref().is_some_and(|v| !v.is_empty())
+            || self.noesy.as_ref().is_some_and(|v| !v.is_empty())
+            || self.roesy.as_ref().is_some_and(|v| !v.is_empty())
     }
 
     /// Return the observed 2D peak slice for `exp` if acquired.
@@ -2270,6 +2301,11 @@ fn evaluate_none_of_these_fit(
     (flagged, prob, reason)
 }
 
+/// Return `true` iff `observed` contains at least one usable 1D or 2D observed peak.
+pub fn has_usable_observed_peaks(observed: &ObservedSpectra) -> bool {
+    observed.has_usable_peaks()
+}
+
 /// Run one full `validate -> simulate -> score -> rank -> suggest_next_2d_experiments` cycle.
 pub fn run_elucidation_loop(
     candidate_smiles: &[String],
@@ -2283,6 +2319,7 @@ pub fn run_elucidation_loop(
     validate_observed_spectra(observed)?;
     let mut rejected_candidates = Vec::new();
     let mut ranked_candidates = Vec::new();
+    let mut seen_canonical: BTreeSet<String> = BTreeSet::new();
 
     for raw in candidate_smiles {
         let validated = match validate_candidate_smiles(raw, validation_spec) {
@@ -2296,6 +2333,9 @@ pub fn run_elucidation_loop(
                 continue;
             }
         };
+        if !seen_canonical.insert(validated.canonical_smiles.clone()) {
+            continue;
+        }
         let contacts = through_space_by_smiles.and_then(|map| {
             map.get(raw.as_str())
                 .or_else(|| map.get(validated.canonical_smiles.as_str()))
@@ -2361,16 +2401,29 @@ pub fn run_elucidation_loop(
         }
     }
 
+    let usable_peaks = has_usable_observed_peaks(observed);
     let (none_of_these_fit, none_of_these_fit_prob, none_of_these_fit_reason) =
         evaluate_none_of_these_fit(ranked_candidates.first(), observed, score_config);
-    let verdict = if none_of_these_fit {
+    let verdict = if ranked_candidates.is_empty() || none_of_these_fit {
         ElucidationVerdict::ScaffoldRestartRequired
-    } else if ranked_candidates.len() == 1 || (top_candidate_posterior >= 0.75 && !is_degenerate) {
+    } else if !usable_peaks || ranked_candidates.len() == 1 {
+        ElucidationVerdict::RefineConnectivity
+    } else if top_candidate_posterior >= 0.75 && !is_degenerate {
         ElucidationVerdict::Converged
     } else {
         ElucidationVerdict::RefineConnectivity
     };
     let probability_scope_note = PROBABILITY_SCOPE_NOTE.to_string();
+
+    if !usable_peaks && !ranked_candidates.is_empty() {
+        summary_note.push_str(
+            " No usable observed peaks supplied; cannot converge without spectral evidence.",
+        );
+    } else if ranked_candidates.len() == 1 && !none_of_these_fit {
+        summary_note.push_str(
+            " Single candidate scored with nothing to compare against; supply competing isomers or enable --expand-isomers.",
+        );
+    }
 
     if none_of_these_fit {
         if let Some(ref reason) = none_of_these_fit_reason {
@@ -3065,8 +3118,12 @@ fn score_2d_experiment(
             p.f1_sd_ppm.max(min_sigma_f1_c13)
         };
         for (j, o) in obs.iter().enumerate() {
-            cost[i][j] =
+            let z =
                 cross_peak_z_distance(p.f2_ppm, p.f1_ppm, o.f2_ppm, o.f1_ppm, sf2, sf1, is_homo);
+            // Match on the exact 0.5 * z^2 Gaussian NLL contribution so a single
+            // outlier peak is cleanly left unmatched at missing+spurious cost
+            // instead of paying a quadratic penalty.
+            cost[i][j] = 0.5 * z * z;
         }
     }
 
@@ -3082,9 +3139,10 @@ fn score_2d_experiment(
     } else {
         min_sigma_f1_c13
     };
-    for &(pi, oi, z) in &matched.matched_pairs {
+    for &(pi, oi, matched_cost) in &matched.matched_pairs {
         let p = &pred[pi];
         let o = &obs[oi];
+        let z = (2.0 * matched_cost.max(0.0)).sqrt();
         let (of2, of1) = if is_homo
             && (p.f2_ppm - o.f1_ppm).hypot(p.f1_ppm - o.f2_ppm)
                 < (p.f2_ppm - o.f2_ppm).hypot(p.f1_ppm - o.f1_ppm)
@@ -3105,7 +3163,7 @@ fn score_2d_experiment(
         // unfamiliar candidate cannot outrank a sharp, accurate familiar match.
         let sf2 = p.f2_sd_ppm.max(min_sigma_h1);
         let sf1 = p.f1_sd_ppm.max(min_sigma_f1);
-        nll += 0.5 * z * z + (sf2 / min_sigma_h1).ln() + (sf1 / min_sigma_f1).ln();
+        nll += matched_cost + (sf2 / min_sigma_h1).ln() + (sf1 / min_sigma_f1).ln();
         residuals_2d.push(PeakResidual2D {
             pred_index: pi,
             obs_index: oi,

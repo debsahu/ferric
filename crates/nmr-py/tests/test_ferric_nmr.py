@@ -1534,3 +1534,39 @@ def test_elucidate_structure_rich_evidence():
             {"hsqc": [{"f2_ppm": 4.12, "f1_ppm": 171.1, "carbon_type": "C"}]},
         )
 
+    # Phase 38 R2 A1: formula constraint and rejected seeds preserved under expand_isomers=True.
+    a1 = ferric_nmr.elucidate_structure(
+        ["CCOC(C)=O", "CCCCO", "NOT_VALID!!!"],
+        {"h1_ppm": [4.12, 2.04, 1.26], "c13_ppm": [171.1, 60.4, 21.0, 14.2]},
+        formula="C4H8O2",
+        expand_isomers=True,
+    )
+    assert a1["expansion"]["rejected_seed_count"] == 2
+    assert len(a1["rejected_candidates"]) == 2
+    assert all(c["formula"] == "C4H8O2" for c in a1["ranked_candidates"])
+
+    # Phase 38 R2 A2: 5 valid seeds with max_expanded=4 keeps all 5 and sets truncated=True.
+    a2 = ferric_nmr.elucidate_structure(
+        ["CCC(=O)OC", "CCCC(=O)O", "CC(C)C(=O)O", "C1COCCO1", "CCOC(=O)C"],
+        {"h1_ppm": [4.12, 2.04, 1.26], "c13_ppm": [171.1, 60.4, 21.0, 14.2]},
+        formula="C4H8O2",
+        expand_isomers=True,
+        max_expanded=4,
+    )
+    assert a2["expansion"]["truncated"] is True
+    assert len(a2["ranked_candidates"]) == 5
+    assert a2["ranked_candidates"][0]["canonical_smiles"] == "CCOC(C)=O"
+
+    # Phase 38 R2 B4: unknown field 'integration' raises ValueError.
+    with pytest.raises(ValueError):
+        ferric_nmr.elucidate_structure(
+            ["CCOC(=O)C"],
+            {"h1_peaks": [{"shift_ppm": 4.12, "integration": 2.0}]},
+        )
+
+    # Phase 38 R2 B3: carbonyl-preserving Murcko scaffold.
+    assert ferric_nmr.extract_murcko_scaffold(
+        "O=C(c1ccccc1)c1ccccc1"
+    ) != ferric_nmr.extract_murcko_scaffold("c1ccc(Cc2ccccc2)cc1")
+    assert ferric_nmr.extract_murcko_scaffold("Cn1cnc2c1c(=O)n(C)c(=O)n2C").count("O") == 2
+

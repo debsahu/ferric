@@ -138,8 +138,8 @@ fn test_t38_3_elucidate_expand_isomers_flags_critique_and_errors() {
     assert!(bad_txt.status.success());
     let txt = String::from_utf8_lossy(&bad_txt.stdout);
     assert!(
-        txt.contains("Banned scaffold:"),
-        "missing banned scaffold in:\n{txt}"
+        txt.contains("Excluded scaffold:"),
+        "missing suggested excluded scaffold in:\n{txt}"
     );
     assert!(txt.contains("ACYCLIC"), "missing ACYCLIC in:\n{txt}");
 
@@ -155,4 +155,115 @@ fn test_t38_3_elucidate_expand_isomers_flags_critique_and_errors() {
             .expect("run bad flag");
         assert!(!out.status.success());
     }
+
+    // 6. Phase 38 R2 A1: --expand-isomers enforces formula constraint and preserves rejected seeds.
+    let a1_path = tmp.path.join("a1_formula.json");
+    fs::write(
+        &a1_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCOC(C)=O", "CCCCO", "NOT_VALID!!!"],
+            "formula": "C4H8O2",
+            "observed": {
+                "h1_ppm": [4.12, 2.04, 1.26],
+                "c13_ppm": [171.1, 60.4, 21.0, 14.2]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let a1_out = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--input",
+            a1_path.to_str().unwrap(),
+            "--expand-isomers",
+            "--json",
+        ])
+        .output()
+        .expect("run a1 expand");
+    assert!(
+        a1_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&a1_out.stderr)
+    );
+    let a1j: Value = serde_json::from_slice(&a1_out.stdout).expect("parse a1 json");
+    assert_eq!(a1j["expansion"]["rejected_seed_count"], 2);
+    assert_eq!(
+        a1j["session"]["rejected_candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    for rc in a1j["session"]["ranked_candidates"].as_array().unwrap() {
+        assert_eq!(rc["formula"], "C4H8O2");
+    }
+
+    // 7. Phase 38 R2 A2: 5 valid seeds with --max-expanded 4 keeps all 5 and sets truncated=true.
+    let a2_path = tmp.path.join("a2_cap.json");
+    fs::write(
+        &a2_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCC(=O)OC", "CCCC(=O)O", "CC(C)C(=O)O", "C1COCCO1", "CCOC(=O)C"],
+            "formula": "C4H8O2",
+            "observed": {
+                "h1_ppm": [4.12, 2.04, 1.26],
+                "c13_ppm": [171.1, 60.4, 21.0, 14.2]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let a2_out = Command::new(ferric_bin())
+        .args([
+            "elucidate",
+            "--input",
+            a2_path.to_str().unwrap(),
+            "--expand-isomers",
+            "--max-expanded",
+            "4",
+            "--json",
+        ])
+        .output()
+        .expect("run a2 cap");
+    assert!(
+        a2_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&a2_out.stderr)
+    );
+    let a2j: Value = serde_json::from_slice(&a2_out.stdout).expect("parse a2 json");
+    assert_eq!(a2j["expansion"]["truncated"], true);
+    assert_eq!(
+        a2j["session"]["ranked_candidates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        5
+    );
+    assert_eq!(
+        a2j["session"]["ranked_candidates"][0]["canonical_smiles"],
+        "CCOC(C)=O"
+    );
+
+    // 8. Phase 38 R2 B4: unknown peak field 'integration' fails cleanly.
+    let b4_path = tmp.path.join("b4_typo.json");
+    fs::write(
+        &b4_path,
+        serde_json::to_string(&json!({
+            "candidates": ["CCOC(=O)C"],
+            "observed": {
+                "h1_peaks": [{"shift_ppm": 4.12, "integration": 2}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let b4_out = Command::new(ferric_bin())
+        .args(["elucidate", "--input", b4_path.to_str().unwrap()])
+        .output()
+        .expect("run b4 typo");
+    assert!(
+        !b4_out.status.success(),
+        "expected unknown field 'integration' to fail"
+    );
 }

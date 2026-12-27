@@ -4509,6 +4509,74 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         true
     );
 
+    // Phase 38 R2 A1: expand_isomers enforces formula and preserves rejected seeds.
+    let a1_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCOC(C)=O", "CCCCO", "NOT_VALID!!!"],
+            "formula": "C4H8O2",
+            "expand_isomers": true,
+            "observed": {
+                "h1_ppm": [4.12, 2.04, 1.26],
+                "c13_ppm": [171.1, 60.4, 21.0, 14.2]
+            }
+        }),
+    );
+    assert_eq!(a1_mcp["result"]["isError"], false, "{a1_mcp}");
+    let a1sc = &a1_mcp["result"]["structuredContent"];
+    assert_eq!(a1sc["expansion"]["rejected_seed_count"], 2);
+    assert_eq!(a1sc["rejected_candidates"].as_array().unwrap().len(), 2);
+    for rc in a1sc["ranked_candidates"].as_array().unwrap() {
+        assert_eq!(rc["formula"], "C4H8O2");
+    }
+
+    // Phase 38 R2 A2: 5 valid seeds with max_expanded=4 keeps all 5 and sets truncated=true.
+    let a2_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCC(=O)OC", "CCCC(=O)O", "CC(C)C(=O)O", "C1COCCO1", "CCOC(=O)C"],
+            "formula": "C4H8O2",
+            "expand_isomers": true,
+            "max_expanded": 4,
+            "observed": {
+                "h1_ppm": [4.12, 2.04, 1.26],
+                "c13_ppm": [171.1, 60.4, 21.0, 14.2]
+            }
+        }),
+    );
+    assert_eq!(a2_mcp["result"]["isError"], false, "{a2_mcp}");
+    let a2sc = &a2_mcp["result"]["structuredContent"];
+    assert_eq!(a2sc["expansion"]["truncated"], true);
+    assert_eq!(a2sc["ranked_candidates"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        a2sc["ranked_candidates"][0]["canonical_smiles"],
+        "CCOC(C)=O"
+    );
+
+    // Phase 38 R2 B4: unknown field 'integration' rejected as invalid_arguments.
+    let b4_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCOC(=O)C"],
+            "observed": {
+                "h1_peaks": [{"shift_ppm": 4.12, "integration": 2}]
+            }
+        }),
+    );
+    assert_eq!(b4_mcp["result"]["isError"], true);
+    let b4_obs_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCOC(=O)C"],
+            "observed": { "bogus_key": [] }
+        }),
+    );
+    assert_eq!(b4_obs_mcp["result"]["isError"], true);
+
     // 3. predict_heteronucleus_shifts: valid multi-nucleus + calibrated NMRexp GNN metadata
     let het_all = call(
         &mut server,
