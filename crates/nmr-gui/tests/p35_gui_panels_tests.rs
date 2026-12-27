@@ -269,10 +269,29 @@ fn nmr_functional_group_expansions_and_live_hetero_readout() {
             audit.min_font_px
         );
         let texts = collect_texts(&out.shapes);
-        assert!(
-            texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)),
-            "missing honest single-env GNN note in canvas readout for {group}"
-        );
+        let any_unfam_or_insuff = panel.cached_hetero_shifts.iter().any(|p| {
+            p.familiarity
+                .as_ref()
+                .is_some_and(|f| !f.is_familiar || f.insufficient_data)
+        });
+        if panel.cached_hetero_is_calibrated && !any_unfam_or_insuff {
+            assert!(
+                texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)),
+                "missing honest single-env GNN note in canvas readout for {group}"
+            );
+        } else {
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("unfamiliar chemistry warning")
+                        || t.contains("too small for reliable calibration")),
+                "missing unfamiliar/insufficient-data warning in canvas readout for {group}: {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)),
+                "unfamiliar/insufficient-data readout must never claim calibrated for {group}"
+            );
+        }
 
         // Test expand_atom_abbreviation directly on atom #0.
         let mut exp_panel = ChemDrawPanel::new();
@@ -398,7 +417,27 @@ fn elucidation_tab2_heteronuclei_presets_stick_plot_nmrexp_and_stale_clear() {
             audit.min_font_px
         );
         let texts = collect_texts(&out.shapes);
-        assert!(texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)));
+        let any_unfam_or_insuff = st.hetero_predictions.iter().any(|p| {
+            p.familiarity
+                .as_ref()
+                .is_some_and(|f| !f.is_familiar || f.insufficient_data)
+        });
+        if any_unfam_or_insuff {
+            assert!(
+                texts
+                    .iter()
+                    .any(|t| t.contains("unfamiliar chemistry warning")
+                        || t.contains("too small for reliable calibration")
+                        || t.contains("insufficient calibration data")),
+                "missing unfamiliar/insufficient-data warning in Tab 2 ({label}): {texts:?}"
+            );
+            assert!(
+                !texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)),
+                "Tab 2 ({label}) must never claim calibrated when unfamiliar or insufficient_data"
+            );
+        } else {
+            assert!(texts.iter().any(|t| t.contains(HETERO_GNN_NOTE)));
+        }
         assert!(texts.iter().any(|t| t.contains("Embedded NMRexp GNN v1")));
         assert!(texts.iter().any(|t| t.contains("SHA-256 verified")));
     }
