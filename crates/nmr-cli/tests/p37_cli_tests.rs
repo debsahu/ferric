@@ -53,7 +53,7 @@ fn test_conformers_cli_json_sdf_xyz_and_determinism() {
     assert_eq!(v1["seed"], 42);
     assert!((v1["temperature_k"].as_f64().unwrap() - 298.15).abs() < 1e-6);
     let n_conf = v1["n_conformers"].as_u64().unwrap() as usize;
-    assert!(n_conf >= 1 && n_conf <= 4);
+    assert!((1..=4).contains(&n_conf));
     assert_eq!(v1["conformers"].as_array().unwrap().len(), n_conf);
     let weights: Vec<f64> = v1["boltzmann_weights"]
         .as_array()
