@@ -52,17 +52,21 @@ Therefore, **in the numeric result structs (not merely in warnings)**:
   - Label `identifiability = RateIdentifiabilitySource::TwoStateProductOnly` (or `TrosyFourOperatorProductOnly` for 4-op TROSY).
   - Return `product_rate_s2 = Some(...)` (with calibrated Monte Carlo 95% CI).
   - Return `k_ab = None`, `k_ba = None`, `k_ex = None`, `p_b = None`, `r1_a = None`, `r1_b = None`, `eta_ratio = None` — **never** bogus tight CIs on unidentifiable separate rates.
-- **Full-rank identifiable modes** (requiring an explicit user assumption recorded in `eta_assumption`):
+- **Full-rank identifiable modes** (requiring an explicit user assumption recorded in `eta_assumption`; each emits a warning that reported CIs are conditional on the assumption and that $\chi^2$ cannot detect violation):
   - `EtaParameterization::FixedRatio { eta_ratio, eta_ratio_sd }`: fixes $\eta_B / \eta_A = \eta_{\text{ratio}}$ with optional uncertainty `eta_ratio_sd >= 0` propagated into `k_AB`, `k_BA`, `k_ex`, `p_B`, `R1_A`, `R1_B`, and `M_B0` errors/CIs. When `eta_ratio_sd == 0`, an explicit warning states that CIs are conditional on an exact ratio.
-  - `EtaParameterization::Unit`: standard Farrow (1994) equal efficiency ($\eta_A = \eta_B = 1.0$, e.g., integrated peak volumes), allowing $R_{1A} \neq R_{1B}$.
-  - `EtaParameterization::RatioSharedR1`: free unknown $\eta_{\text{ratio}}$ under $R_{1A} = R_{1B}$.
+  - `EtaParameterization::Unit`: standard Farrow (1994) equal efficiency ($\eta_A = \eta_B = 1.0$, e.g., integrated peak volumes), allowing $R_{1A} \neq R_{1B}$. A true efficiency ratio $\eta_B / \eta_A \neq 1$ biases $k_{AB}$ and $k_{BA}$ proportionally while leaving $\chi^2/\text{dof}$ normal (e.g., $\eta_{\text{true}} = 0.8$ shifts $k_{AB} = 0.8$ to $\approx 0.66$ with normal $\chi^2/\text{dof} \approx 1.09$).
+  - `EtaParameterization::RatioSharedR1`: free unknown $\eta_{\text{ratio}}$ under $R_{1A} = R_{1B}$. An unmodeled relaxation difference $\Delta R_1 = R_{1A} - R_{1B}$ shifts the fitted rate difference $k_{AB} - k_{BA}$ by the exact same amount ($\approx \Delta R_1$) while leaving $\chi^2/\text{dof}$ normal (e.g., $R_{1A} = 1.0, R_{1B} = 1.5$ shifts true $k_{AB} = 0.3$ to $\approx 0.21$).
   - `EtaParameterization::Free { eta_a_init, eta_b_init, m0_ref: Some((M_A0, M_B0)) }`: free $(\eta_A, \eta_B)$ anchored by supplied reference amplitudes.
+
+Representative `params` returned in product-only mode are constructed strictly inside the positive-rate open interval $(P/b, a)$ via $k_{AB} = \sqrt{(P/b)a}$, $k_{BA} = P/k_{AB}$, $R_{1A} = a - k_{AB} > 0$, $R_{1B} = b - k_{BA} > 0$, guaranteeing that curves recomputed from `params` match the fitted curves and $\chi^2$ exactly even for strongly skewed populations. No `NaN` or `Inf` values are ever serialized in JSON (`params` is `None` for upper-bound censored results).
 
 ### 2.3 Opt-In Four-Operator TROSY Longitudinal Model (`Trosy15N`)
 
 Four-operator basis $\mathbf{v} = (N_z^A,\; 2N_z H_z^A,\; N_z^B,\; 2N_z H_z^B)^\top$ propagated in pure `f64` via Higham scaling-and-squaring `[6/6]` Padé (`nmr_core::cest::expm_pade66`), incorporating $\eta_{zs}$ and $\rho_{HH,s}$ (Li & Palmer, 2009).
-- Uses the exact same missing cross-peak upper-bound path as the 2-state fitter (never returns `k = 0.0000` labeled `TrosyFourOperatorFit`).
+- Uses the exact same missing cross-peak upper-bound path as the 2-state fitter (never returns `k = 0.0000` labeled `TrosyFourOperatorFit`, and sets `params = None` so JSON round-trips with zero `NaN`).
 - In free-`Ratio` mode returns `TrosyFourOperatorProductOnly` with `k_ab = None`, `k_ba = None`, and `product_rate_s2 = Some(...)`.
+- Applies the same $\chi^2/\text{dof} > 2.5$ poor-goodness-of-fit guard as the 2-state fit (`ci_reliable = false`, SE/CI inflation by $\sqrt{\chi^2/\text{dof}}$).
+- **Per-state cross-relaxation caveat (`per_state_cross_relax = true`):** Allowing independent $(\eta_{zA}, \rho_{HH,A})$ and $(\eta_{zB}, \rho_{HH,B})$ is frequently underdetermined on single-field/standard delay grids (in simulation, ~22–24/60 runs lack finite error bars and 6–12/60 fail to converge). The shared-relaxation form (`per_state_cross_relax = false`) is recommended as default.
 - Marks `ci_reliable = false` and warns if non-converged or if covariance diagonals are non-positive/non-finite.
 
 ### 2.4 Miloushev (2008) Composite Ratio $X(T)$
@@ -75,10 +79,13 @@ Enforces $\text{denom}(T) > 3\,\sigma_{\text{denom}}(T)$ and reports `product_ra
 
 ## 3. Data Model, Strict Table Parsing & Out-of-Bounds Safety
 
-- `parse_zz_intensity_table` (TSV/CSV):
+- `parse_zz_intensity_table` / `parse_zz_intensity_table_with_warnings` (TSV/CSV):
+  - Strips a leading UTF-8 BOM (`\u{feff}`) exported by spreadsheet tools.
   - Maps columns **strictly by header name** (case-insensitive); wide headers in arbitrary order (e.g., `I_AA,I_AB,I_BA,I_BB`) map correctly by name.
-  - Rejects unknown column headers as `Err(...)`.
-  - Converts `t_mix_ms` / `delay_ms` cleanly to seconds (`* 1e-3`).
+  - Rejects unknown column headers, conflicting mixing-time unit columns (`t_mix_s` + `t_mix_ms`), and duplicate intensity/time/sigma/status columns as `Err(...)`.
+  - When both shared `status` and per-peak `status_XX` are present, per-peak `status_XX` strictly wins when non-empty (emitting a warning).
+  - Accepts an empty intensity cell (`""`) when that peak's status is marked missing (`MissingBelowNoise`).
+  - Converts `t_mix_ms` / `delay_ms` to seconds (`* 1e-3`), and warns when a unitless `t_mix` column contains implausibly large values (`> 10.0` interpreted as seconds).
   - Preserves duplicate mixing times and non-zero $T_{\min}$.
   - Sorts returned residues **numerically** by extracted integer sequence index (`G9` / `9` before `G10` / `10`).
 - `sample_spectrum_2d_bilinear`:

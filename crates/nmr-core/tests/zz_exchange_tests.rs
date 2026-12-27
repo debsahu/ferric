@@ -8,9 +8,11 @@ use nmr_core::rng::Rng;
 use nmr_core::zz_exchange::{
     convert_bimolecular_kon, expm_two_state_2x2, fit_four_curve, fit_global_shared_rates,
     fit_miloushev_composite_ratio, fit_trosy_four_operator, fit_zz_temperature_series,
-    miloushev_x_theory, EtaParameterization, PeakObservationStatus, RateIdentifiabilitySource,
-    TempRateDatum, ZzFitConfig, ZzMeasurabilityWarning, ZzObservation, ZzPeakKind, ZzPulseSequence,
-    ZzResidueDataset, ZzTransferTimings, BOLTZMANN_J_PER_K, GAS_CONST_J_PER_MOL_K, PLANCK_J_S,
+    miloushev_x_theory, predict_peak_intensity, EtaParameterization, GlobalZzFitResult,
+    MiloushevFitResult, PeakObservationStatus, RateIdentifiabilitySource, TempRateDatum,
+    TrosyFourOpFitResult, ZzFitConfig, ZzMeasurabilityWarning, ZzObservation, ZzPeakKind,
+    ZzPulseSequence, ZzResidueDataset, ZzResidueFitResult, ZzTransferTimings, BOLTZMANN_J_PER_K,
+    GAS_CONST_J_PER_MOL_K, PLANCK_J_S,
 };
 
 /// Independent RK4 integrator for linear homogeneous ODE `dy/dt = A * y` over `[0, duration]`.
@@ -797,4 +799,250 @@ fn test_z7_trosy_mismatch_warning_and_4op_recovery() {
     );
     assert!(fit_4op_ratio.k_ab.is_none() && fit_4op_ratio.k_ba.is_none());
     assert!(fit_4op_ratio.product_rate_s2.is_some());
+}
+
+#[test]
+fn test_y1_product_only_params_reproduce_exact_chi2_for_skewed_rates() {
+    let delays = [0.015, 0.04, 0.08, 0.14, 0.24, 0.38, 0.58, 0.85, 1.25];
+    let mut rng = Rng::new(7171);
+    let cases = [(0.8, 2.4), (3.0, 6.0), (0.5, 6.0), (1.0, 10.0)];
+
+    for (k_ab, k_ba) in cases {
+        let ds = build_dataset_from_2state_rk4(
+            "S1", &delays, k_ab, k_ba, 1.1, 1.9, 10.0, 18.0, 0.002, &mut rng,
+        );
+        let fit = fit_four_curve(
+            &ds,
+            &ZzFitConfig {
+                eta_mode: EtaParameterization::Ratio,
+                mc_replicates: 0,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let p = fit
+            .params
+            .expect("product-only fit has representative params");
+        assert!(p.r1_a > 0.0 && p.r1_b > 0.0);
+        let chi2_recomp: f64 = ds
+            .observations
+            .iter()
+            .map(|o| {
+                let r = (predict_peak_intensity(&p, o.kind, o.t_mix_s) - o.intensity) / o.sigma;
+                r * r
+            })
+            .sum();
+        assert!(
+            (chi2_recomp - fit.chi2).abs() < 1.0e-6,
+            "skewed ({k_ab},{k_ba}): recomputed chi2 {chi2_recomp:.6} != reported {:.6}",
+            fit.chi2
+        );
+    }
+
+    // Global product-only residue_params must also reproduce exact chi2_global.
+    let g_ds = vec![
+        build_dataset_from_2state_rk4(
+            "R1", &delays, 0.5, 6.0, 1.0, 1.8, 10.0, 18.0, 0.002, &mut rng,
+        ),
+        build_dataset_from_2state_rk4(
+            "R2", &delays, 1.0, 3.0, 1.2, 2.0, 10.0, 18.0, 0.002, &mut rng,
+        ),
+    ];
+    let g_fit = fit_global_shared_rates(
+        &g_ds,
+        &ZzFitConfig {
+            eta_mode: EtaParameterization::Ratio,
+            mc_replicates: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let chi2_g_recomp: f64 = g_ds
+        .iter()
+        .zip(&g_fit.residue_params)
+        .flat_map(|(ds, p)| {
+            ds.observations.iter().map(move |o| {
+                let r = (predict_peak_intensity(p, o.kind, o.t_mix_s) - o.intensity) / o.sigma;
+                r * r
+            })
+        })
+        .sum();
+    assert!(
+        (chi2_g_recomp - g_fit.homogeneity.chi2_global).abs() < 1.0e-6,
+        "global product-only recomputed chi2 {chi2_g_recomp:.6} != reported {:.6}",
+        g_fit.homogeneity.chi2_global
+    );
+}
+
+#[test]
+fn test_y2_json_roundtrip_all_result_types_no_nan() {
+    let delays = [0.02, 0.06, 0.12, 0.22, 0.35, 0.55, 0.85, 1.25];
+    let mut rng = Rng::new(8282);
+    let eta_true = (-(18.0_f64 - 10.0) * 0.0054).exp() * 0.85;
+    let ds = build_dataset_from_2state_rk4(
+        "J1", &delays, 0.8, 2.4, 1.1, 1.8, 10.0, 18.0, 0.002, &mut rng,
+    );
+    let ds2 = build_dataset_from_2state_rk4(
+        "J2", &delays, 0.8, 2.4, 1.3, 2.0, 10.0, 18.0, 0.002, &mut rng,
+    );
+    let mut ds_cens = ds.clone();
+    ds_cens.observations[2].status = PeakObservationStatus::MissingBelowNoise;
+    let mut ds_missing = ds.clone();
+    for o in &mut ds_missing.observations {
+        if matches!(o.kind, ZzPeakKind::AB | ZzPeakKind::BA) {
+            o.status = PeakObservationStatus::MissingBelowNoise;
+        }
+    }
+    let mut ds_trosy = ds.clone();
+    ds_trosy.pulse_sequence = ZzPulseSequence::Trosy15N;
+    let mut ds_trosy_miss = ds_missing.clone();
+    ds_trosy_miss.pulse_sequence = ZzPulseSequence::Trosy15N;
+
+    let cfg_fixed = ZzFitConfig {
+        eta_mode: EtaParameterization::FixedRatio {
+            eta_ratio: eta_true,
+            eta_ratio_sd: 0.05,
+        },
+        mc_replicates: 0,
+        ..Default::default()
+    };
+    let cfg_ratio = ZzFitConfig {
+        mc_replicates: 0,
+        ..Default::default()
+    };
+
+    // 2-state full, product-only, partially censored, upper-bound.
+    for fit in [
+        fit_four_curve(&ds, &cfg_fixed).unwrap(),
+        fit_four_curve(&ds, &cfg_ratio).unwrap(),
+        fit_four_curve(&ds_cens, &cfg_fixed).unwrap(),
+        fit_four_curve(&ds_missing, &cfg_ratio).unwrap(),
+    ] {
+        let s = serde_json::to_string(&fit).unwrap();
+        assert!(!s.contains("NaN") && !s.contains("Infinity"));
+        let back: ZzResidueFitResult = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.identifiability, fit.identifiability);
+    }
+
+    // TROSY 4-op full, product-only, upper-bound.
+    for tfit in [
+        fit_trosy_four_operator(&ds_trosy, &cfg_fixed, false).unwrap(),
+        fit_trosy_four_operator(&ds_trosy, &cfg_ratio, false).unwrap(),
+        fit_trosy_four_operator(&ds_trosy_miss, &cfg_ratio, false).unwrap(),
+    ] {
+        let s = serde_json::to_string(&tfit).unwrap();
+        assert!(!s.contains("NaN") && !s.contains("Infinity"));
+        let back: TrosyFourOpFitResult = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.identifiability, tfit.identifiability);
+    }
+
+    // Global FixedRatio & Ratio.
+    for gfit in [
+        fit_global_shared_rates(&[ds.clone(), ds2.clone()], &cfg_fixed).unwrap(),
+        fit_global_shared_rates(&[ds.clone(), ds2], &cfg_ratio).unwrap(),
+    ] {
+        let s = serde_json::to_string(&gfit).unwrap();
+        assert!(!s.contains("NaN") && !s.contains("Infinity"));
+        let back: GlobalZzFitResult = serde_json::from_str(&s).unwrap();
+        assert_eq!(back.identifiability, gfit.identifiability);
+    }
+
+    // Miloushev X(T) including rejected point.
+    let mut ds_m = ds;
+    for kind in ZzPeakKind::ALL {
+        ds_m.observations.push(ZzObservation {
+            kind,
+            t_mix_s: 5.0,
+            intensity: 0.002,
+            sigma: 0.01,
+            status: PeakObservationStatus::Observed,
+        });
+    }
+    let mfit = fit_miloushev_composite_ratio(&ds_m, None, 60).unwrap();
+    let sm = serde_json::to_string(&mfit).unwrap();
+    assert!(!sm.contains("NaN") && !sm.contains("Infinity"));
+    let mback: MiloushevFitResult = serde_json::from_str(&sm).unwrap();
+    assert_eq!(mback.rejected_count, mfit.rejected_count);
+}
+
+#[test]
+fn test_y3_shared_r1_and_unit_warn_everywhere_and_y6_guards() {
+    let delays = [0.02, 0.06, 0.12, 0.22, 0.35, 0.55, 0.85, 1.25];
+    let mut rng = Rng::new(9393);
+    let ds1 = build_dataset_from_2state_rk4(
+        "C1", &delays, 0.8, 2.4, 1.1, 1.6, 10.0, 16.0, 0.002, &mut rng,
+    );
+    let ds2 = build_dataset_from_2state_rk4(
+        "C2", &delays, 0.8, 2.4, 1.2, 1.7, 10.0, 16.0, 0.002, &mut rng,
+    );
+
+    // Y3: Both RatioSharedR1 and Unit emit conditional-CI warnings in 2-state, TROSY, and global.
+    for mode in [
+        EtaParameterization::RatioSharedR1,
+        EtaParameterization::Unit,
+    ] {
+        let cfg = ZzFitConfig {
+            eta_mode: mode,
+            mc_replicates: 0,
+            ..Default::default()
+        };
+        let f2 = fit_four_curve(&ds1, &cfg).unwrap();
+        assert!(f2.eta_assumption.contains("conditional"));
+        assert!(f2.warnings.iter().any(|w| w.contains("conditional on")));
+        let ft = fit_trosy_four_operator(&ds1, &cfg, false).unwrap();
+        assert!(ft.warnings.iter().any(|w| w.contains("conditional on")));
+        let fg = fit_global_shared_rates(&[ds1.clone(), ds2.clone()], &cfg).unwrap();
+        assert!(fg.warnings.iter().any(|w| w.contains("conditional on")));
+    }
+
+    // Y6a: Product-only slow-limit warning via AM-GM (2*sqrt(prod)*T_max < 0.1).
+    let ds_slow = build_dataset_from_2state_rk4(
+        "SL1",
+        &[0.01, 0.03, 0.06, 0.10, 0.15, 0.20],
+        0.05,
+        0.10,
+        1.0,
+        1.0,
+        10.0,
+        10.0,
+        0.0005,
+        &mut rng,
+    );
+    let f_slow = fit_four_curve(
+        &ds_slow,
+        &ZzFitConfig {
+            eta_mode: EtaParameterization::Ratio,
+            mc_replicates: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(f_slow
+        .measurability_flags
+        .contains(&ZzMeasurabilityWarning::SlowLimit));
+
+    // Y6b: TROSY 4-op poor chi2/dof warning sets ci_reliable = false.
+    let mut ds_bad = ds1;
+    ds_bad.pulse_sequence = ZzPulseSequence::Trosy15N;
+    for (i, o) in ds_bad.observations.iter_mut().enumerate() {
+        o.intensity += if i % 2 == 0 { 0.02 } else { -0.02 };
+    }
+    let ft_bad = fit_trosy_four_operator(
+        &ds_bad,
+        &ZzFitConfig {
+            eta_mode: EtaParameterization::FixedRatio {
+                eta_ratio: 1.0,
+                eta_ratio_sd: 0.0,
+            },
+            mc_replicates: 0,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert!(ft_bad.chi2_red > 2.5);
+    assert!(!ft_bad.ci_reliable);
+    assert!(ft_bad
+        .measurability_flags
+        .contains(&ZzMeasurabilityWarning::PoorGoodnessOfFit));
 }

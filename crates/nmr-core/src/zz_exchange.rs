@@ -427,8 +427,12 @@ impl EtaParameterization {
                     format!("fixed_ratio(eta={eta_ratio:.4}, sd=0 [exact assumed])")
                 }
             }
-            Self::RatioSharedR1 => "shared_r1(R1_A=R1_B, free eta_ratio)".to_string(),
-            Self::Unit => "unit_volumes(eta_A=eta_B=1.0)".to_string(),
+            Self::RatioSharedR1 => {
+                "shared_r1(R1_A=R1_B, free eta_ratio; CIs conditional on R1_A=R1_B)".to_string()
+            }
+            Self::Unit => {
+                "unit_volumes(eta_A=eta_B=1.0; CIs conditional on equal efficiency)".to_string()
+            }
             Self::Free {
                 eta_a_init,
                 eta_b_init,
@@ -604,23 +608,53 @@ fn parse_f64_col(s: &str, line: usize, name: &str) -> Result<f64, String> {
         .map_err(|_| format!("line {line}: invalid float '{s}' for column '{name}'"))
 }
 
-/// Parse ZZ-exchange intensity table rows from TSV or CSV text.
+/// Emit an explicit warning whenever fitted rate CIs depend on an untestable efficiency or `R1`
+/// equality assumption (Y3).
+fn conditional_assumption_warning(eta_mode: EtaParameterization) -> Option<String> {
+    match eta_mode {
+        EtaParameterization::FixedRatio {
+            eta_ratio_sd: 0.0, ..
+        } => Some(
+            "Reported CIs are conditional on an exact assumed eta_ratio (eta_ratio_sd = 0); chi2 cannot detect ratio error"
+                .to_string(),
+        ),
+        EtaParameterization::RatioSharedR1 => Some(
+            "Reported CIs are conditional on the assumed constraint R1_A = R1_B; chi2 cannot detect R1_A != R1_B (an R1 difference shifts k_AB - k_BA by the same amount)"
+                .to_string(),
+        ),
+        EtaParameterization::Unit => Some(
+            "Reported CIs are conditional on assumed unit efficiency ratio eta_A = eta_B = 1.0; chi2 cannot detect differential transfer/linewidth efficiency"
+                .to_string(),
+        ),
+        _ => None,
+    }
+}
+
+/// Parse ZZ-exchange intensity table rows from TSV or CSV text, returning both parsed datasets
+/// and any parser warnings (e.g., implausibly large unitless `t_mix` or shared+per-peak status).
 ///
 /// Columns are mapped **strictly by header name** (case-insensitive) when a header is present:
-/// - Wide headers in any order (e.g. `residue,t_mix_ms,I_AA,I_AB,I_BA,I_BB,sigma_AA,...`).
-/// - Long headers in any order (`[residue,]kind,t_mix_s|t_mix_ms,intensity,sigma[,status]`).
-/// - Unknown column headers are rejected as errors.
-/// - `t_mix_ms` / `delay_ms` / `tmix_ms` are converted cleanly to seconds (`* 1e-3`).
+/// - Strips a leading UTF-8 BOM (`\u{feff}`).
+/// - Rejects unknown headers, duplicate columns of the same role, and conflicting mixing-time
+///   unit columns (`t_mix_s` + `t_mix_ms`).
+/// - Wide format: when both `status` and per-peak `status_XX` are present, non-empty per-peak
+///   `status_XX` strictly wins (with a warning).
+/// - Accepts empty intensity cells (`""`) when the row/peak status is `MissingBelowNoise`.
+/// - Converts `t_mix_ms` / `delay_ms` / `tmix_ms` to seconds (`* 1e-3`).
 /// - Returned residues are sorted numerically (`"9"` / `"G9"` before `"10"` / `"G10"`).
-pub fn parse_zz_intensity_table(
+pub fn parse_zz_intensity_table_with_warnings(
     text: &str,
     default_residue: &str,
     pulse_sequence: ZzPulseSequence,
-) -> Result<Vec<ZzResidueDataset>, String> {
+) -> Result<(Vec<ZzResidueDataset>, Vec<String>), String> {
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut grouped: BTreeMap<String, Vec<ZzObservation>> = BTreeMap::new();
+    let mut warnings: Vec<String> = Vec::new();
+    let mut warned_large_t = false;
     let mut delim: Option<char> = None;
     let mut wide_schema: Option<Vec<WideCol>> = None;
     let mut long_schema: Option<Vec<LongCol>> = None;
+    let mut unitless_t = false;
     let mut header_checked = false;
 
     for (line_idx, raw_line) in text.lines().enumerate() {
@@ -633,7 +667,6 @@ pub fn parse_zz_intensity_table(
 
         if !header_checked {
             header_checked = true;
-            // Detect header row: first non-empty token is non-numeric and not a bare peak kind.
             let first_is_data_num = cols[0].parse::<f64>().is_ok();
             let first_is_kind = ZzPeakKind::parse_label(cols[0]).is_ok()
                 && cols.get(1).is_some_and(|s| s.parse::<f64>().is_ok());
@@ -650,41 +683,101 @@ pub fn parse_zz_intensity_table(
                 });
                 if is_wide {
                     let mut schema = Vec::with_capacity(cols.len());
+                    let mut seen = [false; 17];
+                    let mut has_t_s = false;
+                    let mut has_t_ms = false;
+                    let mut has_shared_status = false;
+                    let mut has_peak_status = false;
                     for h in &cols {
-                        schema.push(parse_wide_header_col(h)?);
+                        let wc = parse_wide_header_col(h)?;
+                        let disc = wc as usize;
+                        if seen[disc] {
+                            return Err(format!("duplicate wide-format column header '{h}'"));
+                        }
+                        seen[disc] = true;
+                        match wc {
+                            WideCol::TMixSec => {
+                                has_t_s = true;
+                                let hl = h.trim().to_ascii_lowercase();
+                                if matches!(hl.as_str(), "t_mix" | "tmix" | "delay") {
+                                    unitless_t = true;
+                                }
+                            }
+                            WideCol::TMixMs => has_t_ms = true,
+                            WideCol::StatusShared => has_shared_status = true,
+                            WideCol::StatusAA
+                            | WideCol::StatusBB
+                            | WideCol::StatusAB
+                            | WideCol::StatusBA => has_peak_status = true,
+                            _ => {}
+                        }
+                        schema.push(wc);
                     }
-                    let has_t = schema
-                        .iter()
-                        .any(|c| matches!(c, WideCol::TMixSec | WideCol::TMixMs));
-                    if !has_t {
+                    if has_t_s && has_t_ms {
+                        return Err(
+                            "conflicting mixing-time columns: header contains both seconds and milliseconds columns"
+                                .to_string(),
+                        );
+                    }
+                    if !(has_t_s || has_t_ms) {
                         return Err(
                             "wide header must include a mixing-time column (t_mix_s or t_mix_ms)"
                                 .to_string(),
                         );
                     }
-                    let has_all_i = schema.iter().any(|c| matches!(c, WideCol::Iaa))
-                        && schema.iter().any(|c| matches!(c, WideCol::Ibb))
-                        && schema.iter().any(|c| matches!(c, WideCol::Iab))
-                        && schema.iter().any(|c| matches!(c, WideCol::Iba));
-                    if !has_all_i {
+                    if !(seen[WideCol::Iaa as usize]
+                        && seen[WideCol::Ibb as usize]
+                        && seen[WideCol::Iab as usize]
+                        && seen[WideCol::Iba as usize])
+                    {
                         return Err(
                             "wide header must include all four intensity columns (I_AA, I_BB, I_AB, I_BA)"
+                                .to_string(),
+                        );
+                    }
+                    if has_shared_status && has_peak_status {
+                        warnings.push(
+                            "wide header contains both shared 'status' and per-peak 'status_XX' columns; non-empty per-peak status takes precedence"
                                 .to_string(),
                         );
                     }
                     wide_schema = Some(schema);
                 } else {
                     let mut schema = Vec::with_capacity(cols.len());
+                    let mut seen = [false; 7];
+                    let mut has_t_s = false;
+                    let mut has_t_ms = false;
                     for h in &cols {
-                        schema.push(parse_long_header_col(h)?);
+                        let lc = parse_long_header_col(h)?;
+                        let disc = lc as usize;
+                        if seen[disc] {
+                            return Err(format!("duplicate long-format column header '{h}'"));
+                        }
+                        seen[disc] = true;
+                        match lc {
+                            LongCol::TMixSec => {
+                                has_t_s = true;
+                                let hl = h.trim().to_ascii_lowercase();
+                                if matches!(hl.as_str(), "t_mix" | "tmix" | "delay") {
+                                    unitless_t = true;
+                                }
+                            }
+                            LongCol::TMixMs => has_t_ms = true,
+                            _ => {}
+                        }
+                        schema.push(lc);
                     }
-                    let has_t = schema
-                        .iter()
-                        .any(|c| matches!(c, LongCol::TMixSec | LongCol::TMixMs));
-                    let has_k = schema.iter().any(|c| matches!(c, LongCol::Kind));
-                    let has_i = schema.iter().any(|c| matches!(c, LongCol::Intensity));
-                    let has_s = schema.iter().any(|c| matches!(c, LongCol::Sigma));
-                    if !(has_t && has_k && has_i && has_s) {
+                    if has_t_s && has_t_ms {
+                        return Err(
+                            "conflicting mixing-time columns: header contains both seconds and milliseconds columns"
+                                .to_string(),
+                        );
+                    }
+                    if !((has_t_s || has_t_ms)
+                        && seen[LongCol::Kind as usize]
+                        && seen[LongCol::Intensity as usize]
+                        && seen[LongCol::Sigma as usize])
+                    {
                         return Err(
                             "long header must include kind, t_mix_s|t_mix_ms, intensity, and sigma"
                                 .to_string(),
@@ -707,10 +800,10 @@ pub fn parse_zz_intensity_table(
             }
             let mut residue = default_residue.to_string();
             let mut t_mix_s: Option<f64> = None;
-            let mut intens = [0.0_f64; 4];
+            let mut raw_intens = [""; 4];
             let mut sigmas = [f64::NAN; 4];
             let mut sig_shared: Option<f64> = None;
-            let mut statuses = [PeakObservationStatus::Observed; 4];
+            let mut peak_statuses: [Option<PeakObservationStatus>; 4] = [None; 4];
             let mut st_shared: Option<PeakObservationStatus> = None;
             for (ci, col_kind) in schema.iter().enumerate() {
                 match col_kind {
@@ -721,10 +814,10 @@ pub fn parse_zz_intensity_table(
                     WideCol::TMixMs => {
                         t_mix_s = Some(parse_f64_col(cols[ci], line_idx + 1, "t_mix_ms")? * 1.0e-3);
                     }
-                    WideCol::Iaa => intens[0] = parse_f64_col(cols[ci], line_idx + 1, "I_AA")?,
-                    WideCol::Ibb => intens[1] = parse_f64_col(cols[ci], line_idx + 1, "I_BB")?,
-                    WideCol::Iab => intens[2] = parse_f64_col(cols[ci], line_idx + 1, "I_AB")?,
-                    WideCol::Iba => intens[3] = parse_f64_col(cols[ci], line_idx + 1, "I_BA")?,
+                    WideCol::Iaa => raw_intens[0] = cols[ci],
+                    WideCol::Ibb => raw_intens[1] = cols[ci],
+                    WideCol::Iab => raw_intens[2] = cols[ci],
+                    WideCol::Iba => raw_intens[3] = cols[ci],
                     WideCol::SigAA => {
                         sigmas[0] = parse_f64_col(cols[ci], line_idx + 1, "sigma_AA")?
                     }
@@ -741,25 +834,51 @@ pub fn parse_zz_intensity_table(
                         sig_shared = Some(parse_f64_col(cols[ci], line_idx + 1, "sigma")?);
                     }
                     WideCol::StatusAA => {
-                        statuses[0] = PeakObservationStatus::parse_label(cols[ci])?;
+                        if !cols[ci].is_empty() {
+                            peak_statuses[0] = Some(PeakObservationStatus::parse_label(cols[ci])?);
+                        }
                     }
                     WideCol::StatusBB => {
-                        statuses[1] = PeakObservationStatus::parse_label(cols[ci])?;
+                        if !cols[ci].is_empty() {
+                            peak_statuses[1] = Some(PeakObservationStatus::parse_label(cols[ci])?);
+                        }
                     }
                     WideCol::StatusAB => {
-                        statuses[2] = PeakObservationStatus::parse_label(cols[ci])?;
+                        if !cols[ci].is_empty() {
+                            peak_statuses[2] = Some(PeakObservationStatus::parse_label(cols[ci])?);
+                        }
                     }
                     WideCol::StatusBA => {
-                        statuses[3] = PeakObservationStatus::parse_label(cols[ci])?;
+                        if !cols[ci].is_empty() {
+                            peak_statuses[3] = Some(PeakObservationStatus::parse_label(cols[ci])?);
+                        }
                     }
                     WideCol::StatusShared => {
-                        st_shared = Some(PeakObservationStatus::parse_label(cols[ci])?);
+                        if !cols[ci].is_empty() {
+                            st_shared = Some(PeakObservationStatus::parse_label(cols[ci])?);
+                        }
                     }
                 }
             }
             let t = t_mix_s.ok_or_else(|| format!("line {}: missing mixing time", line_idx + 1))?;
+            if unitless_t && t > 10.0 && !warned_large_t {
+                warned_large_t = true;
+                warnings.push(format!(
+                    "unitless mixing-time value {t} (> 10.0) interpreted as seconds; use 't_mix_ms' if values are milliseconds"
+                ));
+            }
             let entry = grouped.entry(residue).or_default();
             for (k_i, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+                let st = peak_statuses[k_i]
+                    .or(st_shared)
+                    .unwrap_or(PeakObservationStatus::Observed);
+                let intensity = if raw_intens[k_i].is_empty()
+                    && st == PeakObservationStatus::MissingBelowNoise
+                {
+                    0.0
+                } else {
+                    parse_f64_col(raw_intens[k_i], line_idx + 1, kind.as_str())?
+                };
                 let s = if sigmas[k_i].is_finite() {
                     sigmas[k_i]
                 } else {
@@ -767,11 +886,10 @@ pub fn parse_zz_intensity_table(
                         format!("line {}: missing sigma for {}", line_idx + 1, kind.as_str())
                     })?
                 };
-                let st = st_shared.unwrap_or(statuses[k_i]);
                 entry.push(ZzObservation {
                     kind,
                     t_mix_s: t,
-                    intensity: intens[k_i],
+                    intensity,
                     sigma: s,
                     status: st,
                 });
@@ -788,7 +906,7 @@ pub fn parse_zz_intensity_table(
             let mut residue = default_residue.to_string();
             let mut kind = None;
             let mut t_mix_s = None;
-            let mut intensity = None;
+            let mut raw_intensity: Option<&str> = None;
             let mut sigma = None;
             let mut status = PeakObservationStatus::Observed;
             for (ci, col_kind) in schema.iter().enumerate() {
@@ -806,9 +924,7 @@ pub fn parse_zz_intensity_table(
                     LongCol::TMixMs => {
                         t_mix_s = Some(parse_f64_col(cols[ci], line_idx + 1, "t_mix_ms")? * 1.0e-3);
                     }
-                    LongCol::Intensity => {
-                        intensity = Some(parse_f64_col(cols[ci], line_idx + 1, "intensity")?);
-                    }
+                    LongCol::Intensity => raw_intensity = Some(cols[ci]),
                     LongCol::Sigma => {
                         sigma = Some(parse_f64_col(cols[ci], line_idx + 1, "sigma")?);
                     }
@@ -818,17 +934,29 @@ pub fn parse_zz_intensity_table(
                     }
                 }
             }
+            let t = t_mix_s.ok_or_else(|| format!("line {}: missing mixing time", line_idx + 1))?;
+            if unitless_t && t > 10.0 && !warned_large_t {
+                warned_large_t = true;
+                warnings.push(format!(
+                    "unitless mixing-time value {t} (> 10.0) interpreted as seconds; use 't_mix_ms' if values are milliseconds"
+                ));
+            }
+            let raw_i =
+                raw_intensity.ok_or_else(|| format!("line {}: missing intensity", line_idx + 1))?;
+            let intensity =
+                if raw_i.is_empty() && status == PeakObservationStatus::MissingBelowNoise {
+                    0.0
+                } else {
+                    parse_f64_col(raw_i, line_idx + 1, "intensity")?
+                };
             grouped.entry(residue).or_default().push(ZzObservation {
                 kind: kind.ok_or_else(|| format!("line {}: missing kind", line_idx + 1))?,
-                t_mix_s: t_mix_s
-                    .ok_or_else(|| format!("line {}: missing mixing time", line_idx + 1))?,
-                intensity: intensity
-                    .ok_or_else(|| format!("line {}: missing intensity", line_idx + 1))?,
+                t_mix_s: t,
+                intensity,
                 sigma: sigma.ok_or_else(|| format!("line {}: missing sigma", line_idx + 1))?,
                 status,
             });
         } else {
-            // Headerless fallback: long format `[residue,] kind, t_mix_s, intensity, sigma[, status]`.
             let has_res = ZzPeakKind::parse_label(cols[0]).is_err();
             let offset = usize::from(has_res);
             if cols.len() < offset + 4 {
@@ -847,14 +975,20 @@ pub fn parse_zz_intensity_table(
             let kind = ZzPeakKind::parse_label(cols[offset])
                 .map_err(|e| format!("line {}: {e}", line_idx + 1))?;
             let t_mix_s = parse_f64_col(cols[offset + 1], line_idx + 1, "t_mix_s")?;
-            let intensity = parse_f64_col(cols[offset + 2], line_idx + 1, "intensity")?;
-            let sigma = parse_f64_col(cols[offset + 3], line_idx + 1, "sigma")?;
             let status = if cols.len() > offset + 4 {
                 PeakObservationStatus::parse_label(cols[offset + 4])
                     .map_err(|e| format!("line {}: {e}", line_idx + 1))?
             } else {
                 PeakObservationStatus::Observed
             };
+            let intensity = if cols[offset + 2].is_empty()
+                && status == PeakObservationStatus::MissingBelowNoise
+            {
+                0.0
+            } else {
+                parse_f64_col(cols[offset + 2], line_idx + 1, "intensity")?
+            };
+            let sigma = parse_f64_col(cols[offset + 3], line_idx + 1, "sigma")?;
             grouped.entry(residue).or_default().push(ZzObservation {
                 kind,
                 t_mix_s,
@@ -880,7 +1014,16 @@ pub fn parse_zz_intensity_table(
         out.push(ds);
     }
     out.sort_by(|a, b| cmp_residue_natural(&a.residue, &b.residue));
-    Ok(out)
+    Ok((out, warnings))
+}
+
+/// Parse ZZ-exchange intensity table rows from TSV or CSV text (convenience wrapper).
+pub fn parse_zz_intensity_table(
+    text: &str,
+    default_residue: &str,
+    pulse_sequence: ZzPulseSequence,
+) -> Result<Vec<ZzResidueDataset>, String> {
+    parse_zz_intensity_table_with_warnings(text, default_residue, pulse_sequence).map(|(ds, _)| ds)
 }
 
 /// Bilinearly sample a 2D spectrum at `(h_ppm, n_ppm)`.
@@ -1215,14 +1358,20 @@ pub fn predict_trosy_four_op(
 }
 
 /// Result of fitting the opt-in 4-operator TROSY longitudinal model.
+///
+/// **Identifiability note (`per_state_cross_relax = true`):** Independent per-state
+/// `(eta_z, rho_HH)` parameters are frequently underdetermined on standard delay grids (in
+/// simulation, ~22–24/60 runs lack finite error bars and 6–12/60 fail to converge). The shared
+/// relaxation form (`per_state_cross_relax = false`) is recommended as default.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TrosyFourOpFitResult {
     pub residue: String,
     pub pulse_sequence: ZzPulseSequence,
     pub identifiability: RateIdentifiabilitySource,
     pub eta_assumption: String,
-    /// Internal gauge-fixed parameters for curve evaluation; use `k_ab`/`k_ba`/`product_rate_s2` for inference.
-    pub params: TrosyFourOpParams,
+    /// Internal gauge-fixed parameters for curve evaluation; `None` for upper-bound censored
+    /// results so JSON serialization never emits `NaN`/`Inf`.
+    pub params: Option<TrosyFourOpParams>,
     /// `None` when unidentifiable (`UpperBoundCensoredOnly` or `TrosyFourOperatorProductOnly`).
     pub k_ab: Option<ZzParamEstimate>,
     /// `None` when unidentifiable (`UpperBoundCensoredOnly` or `TrosyFourOperatorProductOnly`).
@@ -1235,15 +1384,21 @@ pub struct TrosyFourOpFitResult {
     pub product_rate_s2: Option<ZzParamEstimate>,
     pub censoring: Option<ZzUpperBoundResult>,
     pub chi2: f64,
+    pub chi2_red: f64,
     pub dof: usize,
     pub aicc: f64,
     pub bic: f64,
     pub ci_reliable: bool,
     pub converged: bool,
+    pub measurability_flags: Vec<ZzMeasurabilityWarning>,
     pub warnings: Vec<String>,
 }
 
 /// Fit the 4-operator TROSY longitudinal model (`Nz^A, 2NzHz^A, Nz^B, 2NzHz^B`).
+///
+/// Note: `per_state_cross_relax = true` fits separate `(eta_z, rho_HH)` per state, which is
+/// frequently underdetermined (~22–24/60 runs lack error bars and 6–12/60 fail to converge in
+/// simulation); `per_state_cross_relax = false` (shared cross-relaxation) is recommended.
 pub fn fit_trosy_four_operator(
     dataset: &ZzResidueDataset,
     cfg: &ZzFitConfig,
@@ -1254,44 +1409,42 @@ pub fn fit_trosy_four_operator(
     let miss = dataset.missing_counts();
     let ab_all_missing = counts[ZzPeakKind::AB as usize] == 0 && miss[ZzPeakKind::AB as usize] > 0;
     let ba_all_missing = counts[ZzPeakKind::BA as usize] == 0 && miss[ZzPeakKind::BA as usize] > 0;
-    // Z6: Use the same upper-bound censoring path as the 2-state fit; never return k = 0.
+    // Z6 + Y2: Upper-bound censoring path with params = None (never k = 0, never NaN in JSON).
     if ab_all_missing || ba_all_missing {
         let cens = estimate_missing_cross_peak_upper_bound(dataset, cfg.censoring_sigma_threshold)?;
+        let mut flags = vec![ZzMeasurabilityWarning::CensoredCrossPeak];
+        let mut warnings = cens.warnings.clone();
+        if let (Some(ua), Some(ub)) = (cens.k_ab_upper_s_inv, cens.k_ba_upper_s_inv) {
+            check_measurability(ua + ub, dataset.t_range(), &mut flags, &mut warnings);
+        }
         return Ok(TrosyFourOpFitResult {
             residue: dataset.residue.clone(),
             pulse_sequence: dataset.pulse_sequence,
             identifiability: RateIdentifiabilitySource::UpperBoundCensoredOnly,
             eta_assumption: cfg.eta_mode.assumption_label(),
-            params: TrosyFourOpParams::trosy_defaults(
-                f64::NAN,
-                f64::NAN,
-                cens.r1_a_s_inv,
-                cens.r1_b_s_inv,
-                0.0,
-                0.0,
-                0.0,
-                0.0,
-                cens.m_a0,
-                cens.m_b0,
-                1.0,
-            ),
+            params: None,
             k_ab: None,
             k_ba: None,
             k_ex: None,
             p_b: None,
             product_rate_s2: None,
-            warnings: cens.warnings.clone(),
+            warnings,
             censoring: Some(cens),
             chi2: 0.0,
+            chi2_red: 0.0,
             dof: 0,
             aicc: 0.0,
             bic: 0.0,
             ci_reliable: false,
             converged: false,
+            measurability_flags: flags,
         });
     }
 
     let init = fit_four_curve(dataset, cfg)?;
+    let init_params = init
+        .params
+        .ok_or_else(|| "two-state initializer produced no parameters".to_string())?;
     let obs: Vec<ZzObservation> = dataset
         .observations
         .iter()
@@ -1324,18 +1477,18 @@ pub fn fit_trosy_four_operator(
 
     let (att_a, att_b) = dataset.timings.transfer_attenuation();
     let ratio_init = fixed_eta_ratio
-        .unwrap_or_else(|| (init.params.eta_ratio() * att_a / att_b.max(1e-12)).clamp(0.05, 20.0));
+        .unwrap_or_else(|| (init_params.eta_ratio() * att_a / att_b.max(1e-12)).clamp(0.05, 20.0));
 
     let mut x = vec![
-        init.params.k_ab.max(1e-4).ln(),
-        init.params.k_ba.max(1e-4).ln(),
-        init.params.r1_a.max(1e-3).ln(),
+        init_params.k_ab.max(1e-4).ln(),
+        init_params.k_ba.max(1e-4).ln(),
+        init_params.r1_a.max(1e-3).ln(),
     ];
     if !shared_r1 {
-        x.push(init.params.r1_b.max(1e-3).ln());
+        x.push(init_params.r1_b.max(1e-3).ln());
     }
-    x.push(init.params.m_a0.max(1e-6));
-    x.push(init.params.m_b0.max(1e-6));
+    x.push(init_params.m_a0.max(1e-6));
+    x.push(init_params.m_b0.max(1e-6));
     x.push(-0.1);
     x.push(0.5);
     if per_state_cross_relax {
@@ -1418,15 +1571,24 @@ pub fn fit_trosy_four_operator(
     })?;
     let p_opt = unpack_with_eta(&x_opt, None);
     let dof = obs.len().saturating_sub(n_params);
+    let chi2_red = if dof > 0 { chi2 / dof as f64 } else { 0.0 };
+    let poor_gof = dof > 0 && chi2_red > CHI2_RED_WARN_THRESHOLD;
+    let ci_inflate = if poor_gof { chi2_red.sqrt() } else { 1.0 };
     let cov = invert_sym_mat(&jtj);
     let prod = p_opt.k_ab * p_opt.k_ba;
 
     let mut warnings = Vec::new();
+    let mut flags = Vec::new();
     if dataset.pulse_sequence != ZzPulseSequence::Trosy15N {
+        flags.push(ZzMeasurabilityWarning::ModelMismatch);
         warnings
             .push("4-operator TROSY model applied to dataset not tagged as trosy_15n".to_string());
     }
+    if let Some(w) = conditional_assumption_warning(cfg.eta_mode) {
+        warnings.push(w);
+    }
     if has_partial_censor {
+        flags.push(ZzMeasurabilityWarning::PartialCensoringBiasRisk);
         warnings.push(
             "Partial missing_below_noise cross-peak delays included as one-sided upper limits; verify potential censoring bias"
                 .to_string(),
@@ -1435,9 +1597,15 @@ pub fn fit_trosy_four_operator(
     if !converged {
         warnings.push("TROSY 4-operator optimizer did not converge cleanly".to_string());
     }
+    if poor_gof {
+        flags.push(ZzMeasurabilityWarning::PoorGoodnessOfFit);
+        warnings.push(format!(
+            "Poor goodness-of-fit warning: chi2/dof = {chi2_red:.2} > {CHI2_RED_WARN_THRESHOLD:.1}; CIs marked unreliable and inflated by sqrt(chi2/dof)"
+        ));
+    }
 
-    let mut ci_reliable = converged && !has_partial_censor;
-    let prod_est = cov.as_ref().and_then(|c| {
+    let mut ci_reliable = converged && !has_partial_censor && !poor_gof;
+    let mut prod_est = cov.as_ref().and_then(|c| {
         let var_lnp = c[0][0] + 2.0 * c[0][1] + c[1][1];
         if var_lnp.is_finite() && var_lnp > 0.0 {
             ZzParamEstimate::from_val_se_opt(prod, prod * var_lnp.sqrt())
@@ -1445,8 +1613,14 @@ pub fn fit_trosy_four_operator(
             None
         }
     });
+    if poor_gof {
+        if let Some(ref mut pe) = prod_est {
+            pe.inflate_by(ci_inflate);
+        }
+    }
 
     if product_only {
+        check_measurability_product(prod, dataset.t_range(), &mut flags, &mut warnings);
         warnings.push(
             "Free eta_ratio with R1_A != R1_B: only product k_AB * k_BA is identifiable; separate k_AB and k_BA are returned as None"
                 .to_string(),
@@ -1456,7 +1630,7 @@ pub fn fit_trosy_four_operator(
             pulse_sequence: dataset.pulse_sequence,
             identifiability: RateIdentifiabilitySource::TrosyFourOperatorProductOnly,
             eta_assumption: cfg.eta_mode.assumption_label(),
-            params: p_opt,
+            params: Some(p_opt),
             k_ab: None,
             k_ba: None,
             k_ex: None,
@@ -1464,11 +1638,13 @@ pub fn fit_trosy_four_operator(
             product_rate_s2: prod_est,
             censoring: None,
             chi2,
+            chi2_red,
             dof,
             aicc: info_criteria(chi2, n_params, obs.len()).0,
             bic: info_criteria(chi2, n_params, obs.len()).1,
             ci_reliable: ci_reliable && prod_est.is_some(),
             converged,
+            measurability_flags: flags,
             warnings,
         });
     }
@@ -1492,7 +1668,7 @@ pub fn fit_trosy_four_operator(
         }
     }
 
-    let k_ab_est = cov.as_ref().and_then(|c| {
+    let mut k_ab_est = cov.as_ref().and_then(|c| {
         if c[0][0].is_finite() && c[0][0] > 0.0 {
             let se = (p_opt.k_ab * p_opt.k_ab * c[0][0] + var_kab_extra).sqrt();
             ZzParamEstimate::from_val_se_opt(p_opt.k_ab, se)
@@ -1500,7 +1676,7 @@ pub fn fit_trosy_four_operator(
             None
         }
     });
-    let k_ba_est = cov.as_ref().and_then(|c| {
+    let mut k_ba_est = cov.as_ref().and_then(|c| {
         if c[1][1].is_finite() && c[1][1] > 0.0 {
             let se = (p_opt.k_ba * p_opt.k_ba * c[1][1] + var_kba_extra).sqrt();
             ZzParamEstimate::from_val_se_opt(p_opt.k_ba, se)
@@ -1510,7 +1686,7 @@ pub fn fit_trosy_four_operator(
     });
     let k_ex = p_opt.k_ab + p_opt.k_ba;
     let p_b = if k_ex > 0.0 { p_opt.k_ab / k_ex } else { 0.0 };
-    let k_ex_est = cov.as_ref().and_then(|c| {
+    let mut k_ex_est = cov.as_ref().and_then(|c| {
         let v = p_opt.k_ab * p_opt.k_ab * c[0][0]
             + 2.0 * p_opt.k_ab * p_opt.k_ba * c[0][1]
             + p_opt.k_ba * p_opt.k_ba * c[1][1];
@@ -1520,7 +1696,7 @@ pub fn fit_trosy_four_operator(
             None
         }
     });
-    let p_b_est = cov.as_ref().and_then(|c| {
+    let mut p_b_est = cov.as_ref().and_then(|c| {
         let fac = p_b * (1.0 - p_b);
         let v = fac * fac * (c[0][0] - 2.0 * c[0][1] + c[1][1]);
         if v.is_finite() && v > 0.0 {
@@ -1529,6 +1705,14 @@ pub fn fit_trosy_four_operator(
             None
         }
     });
+    if poor_gof {
+        for est in [&mut k_ab_est, &mut k_ba_est, &mut k_ex_est, &mut p_b_est]
+            .into_iter()
+            .flatten()
+        {
+            est.inflate_by(ci_inflate);
+        }
+    }
     if k_ab_est.is_none() || k_ba_est.is_none() {
         ci_reliable = false;
         warnings.push(
@@ -1536,6 +1720,7 @@ pub fn fit_trosy_four_operator(
                 .to_string(),
         );
     }
+    check_measurability(k_ex, dataset.t_range(), &mut flags, &mut warnings);
     let (aicc, bic) = info_criteria(chi2, n_params, obs.len());
 
     Ok(TrosyFourOpFitResult {
@@ -1543,7 +1728,7 @@ pub fn fit_trosy_four_operator(
         pulse_sequence: dataset.pulse_sequence,
         identifiability: RateIdentifiabilitySource::TrosyFourOperatorFit,
         eta_assumption: cfg.eta_mode.assumption_label(),
-        params: p_opt,
+        params: Some(p_opt),
         k_ab: k_ab_est,
         k_ba: k_ba_est,
         k_ex: k_ex_est,
@@ -1551,11 +1736,13 @@ pub fn fit_trosy_four_operator(
         product_rate_s2: prod_est,
         censoring: None,
         chi2,
+        chi2_red,
         dof,
         aicc,
         bic,
         ci_reliable,
         converged,
+        measurability_flags: flags,
         warnings,
     })
 }
@@ -1587,8 +1774,8 @@ pub fn miloushev_x_from_product_and_d(product_rate_s2: f64, d_s_inv: f64, t: f64
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MiloushevPoint {
     pub t_mix_s: f64,
-    pub x_obs: f64,
-    pub x_err: f64,
+    pub x_obs: Option<f64>,
+    pub x_err: Option<f64>,
     pub denom: f64,
     pub denom_err: f64,
     pub accepted: bool,
@@ -1668,24 +1855,20 @@ pub fn fit_miloushev_composite_ratio(
             .max(1.0e-12);
             let pt = MiloushevPoint {
                 t_mix_s,
-                x_obs: num / denom,
-                x_err,
+                x_obs: Some(num / denom),
+                x_err: Some(x_err),
                 denom,
                 denom_err,
                 accepted: true,
             };
-            accepted_pts.push(pt);
+            accepted_pts.push((t_mix_s, num / denom, x_err));
             points.push(pt);
         } else {
             rejected_count += 1;
             points.push(MiloushevPoint {
                 t_mix_s,
-                x_obs: if denom.abs() > 1e-30 {
-                    num / denom
-                } else {
-                    f64::NAN
-                },
-                x_err: f64::NAN,
+                x_obs: (denom.abs() > 1e-30 && (num / denom).is_finite()).then_some(num / denom),
+                x_err: None,
                 denom,
                 denom_err,
                 accepted: false,
@@ -1713,8 +1896,8 @@ pub fn fit_miloushev_composite_ratio(
             };
             let d = (4.0 * prod + extra * extra).sqrt();
             let mut chi2 = 0.0;
-            for pt in &accepted_pts {
-                let r = (miloushev_x_from_product_and_d(prod, d, pt.t_mix_s) - pt.x_obs) / pt.x_err;
+            for &(t_mix_s, x_obs, x_err) in &accepted_pts {
+                let r = (miloushev_x_from_product_and_d(prod, d, t_mix_s) - x_obs) / x_err;
                 chi2 += r * r;
             }
             if chi2 < best_chi2 {
@@ -1731,8 +1914,8 @@ pub fn fit_miloushev_composite_ratio(
         let extra = v[1].clamp(-12.0, 6.0).exp();
         let d = (4.0 * prod + extra * extra).sqrt();
         let mut c2 = 0.0;
-        for (i, pt) in accepted_pts.iter().enumerate() {
-            let r = (miloushev_x_from_product_and_d(prod, d, pt.t_mix_s) - pt.x_obs) / pt.x_err;
+        for (i, &(t_mix_s, x_obs, x_err)) in accepted_pts.iter().enumerate() {
+            let r = (miloushev_x_from_product_and_d(prod, d, t_mix_s) - x_obs) / x_err;
             out[i] = r;
             c2 += r * r;
         }
@@ -1980,9 +2163,9 @@ pub struct ZzResidueFitResult {
     pub identifiability: RateIdentifiabilitySource,
     /// Exact efficiency assumption used in the fit.
     pub eta_assumption: String,
-    /// Internal gauge-fixed parameters for curve evaluation/plotting; use the `Option` estimates
-    /// below for scientific inference.
-    pub params: TwoStateZzParams,
+    /// Internal gauge-fixed parameters for curve evaluation/plotting; `None` for upper-bound
+    /// censored results so JSON serialization never emits `NaN`/`Inf`.
+    pub params: Option<TwoStateZzParams>,
     /// `None` in product-only (`Ratio` / `Free { m0_ref: None }`) and `UpperBoundCensoredOnly` modes.
     pub k_ab: Option<ZzParamEstimate>,
     pub k_ba: Option<ZzParamEstimate>,
@@ -2030,6 +2213,68 @@ fn check_measurability(
                 k_ex * t_min
             ));
         }
+    }
+}
+
+/// AM-GM measurability check for product-only fits where `k_ex = k_AB + k_BA >= 2 * sqrt(prod)`.
+fn check_measurability_product(
+    prod: f64,
+    t_range: Option<(f64, f64)>,
+    flags: &mut Vec<ZzMeasurabilityWarning>,
+    warnings: &mut Vec<String>,
+) {
+    if let Some((t_min, t_max)) = t_range {
+        let k_ex_lb = 2.0 * prod.max(0.0).sqrt();
+        if k_ex_lb * t_max < 0.1 {
+            flags.push(ZzMeasurabilityWarning::SlowLimit);
+            warnings.push(format!(
+                "slow-limit measurability warning (product-only): 2*sqrt(k_AB*k_BA) * T_max = {:.3} < 0.1",
+                k_ex_lb * t_max
+            ));
+        }
+        if k_ex_lb * t_min > 3.0 {
+            flags.push(ZzMeasurabilityWarning::FastLimit);
+            warnings.push(format!(
+                "fast-limit measurability warning (product-only): 2*sqrt(k_AB*k_BA) * T_min = {:.3} > 3.0 (k_ex * T_min is strictly larger)",
+                k_ex_lb * t_min
+            ));
+        }
+    }
+}
+
+/// Construct a valid positive-rate representative `TwoStateZzParams` strictly inside the open
+/// interval `prod / b < k_ab < a` so that all six exact invariants `(a, b, prod, alpha, c_aa, c_bb)`
+/// and therefore every predicted curve and `chi2` match identically (Y1).
+fn representative_from_invariants(
+    a: f64,
+    b: f64,
+    prod: f64,
+    alpha: f64,
+    c_aa: f64,
+    c_bb: f64,
+) -> TwoStateZzParams {
+    let k_lo = prod / b.max(1.0e-12);
+    let k_hi = a.max(1.0e-12);
+    let (k_ab, k_ba, r1_a, r1_b) = if k_lo < k_hi {
+        let kab = (k_lo * k_hi).sqrt();
+        let kba = prod / kab;
+        (kab, kba, a - kab, b - kba)
+    } else {
+        // Boundary edge case (numerical prod >= a*b): preserve exact a, b, prod without negative R1.
+        let kab = a;
+        let kba = prod / a.max(1.0e-12);
+        (kab, kba, 0.0, (b - kba).max(0.0))
+    };
+    let eta_b = (alpha / k_ab.max(1.0e-12)).max(1.0e-12);
+    TwoStateZzParams {
+        k_ab,
+        k_ba,
+        r1_a,
+        r1_b,
+        eta_a: 1.0,
+        eta_b,
+        m_a0: c_aa,
+        m_b0: c_bb / eta_b,
     }
 }
 
@@ -2337,19 +2582,7 @@ fn solve_four_curve_from_init(
         EtaParameterization::Ratio | EtaParameterization::Free { m0_ref: None, .. } => {
             let (inv, chi2, cov, conv) = solve_invariant_4curve(obs, init, cens_thresh, max_iters)?;
             let [a, b, prod, alpha, c_aa, c_bb] = inv;
-            let k_ab_rep = prod.sqrt();
-            let k_ba_rep = prod.sqrt();
-            let eta_rep = alpha / k_ab_rep;
-            let p_rep = TwoStateZzParams {
-                k_ab: k_ab_rep,
-                k_ba: k_ba_rep,
-                r1_a: (a - k_ab_rep).max(1e-4),
-                r1_b: (b - k_ba_rep).max(1e-4),
-                eta_a: 1.0,
-                eta_b: eta_rep,
-                m_a0: c_aa,
-                m_b0: c_bb / eta_rep,
-            };
+            let p_rep = representative_from_invariants(a, b, prod, alpha, c_aa, c_bb);
             Ok((p_rep, chi2, cov, conv, 6))
         }
     }
@@ -2380,16 +2613,7 @@ pub fn fit_four_curve(
             pulse_sequence: dataset.pulse_sequence,
             identifiability: RateIdentifiabilitySource::UpperBoundCensoredOnly,
             eta_assumption: assumption,
-            params: TwoStateZzParams {
-                k_ab: f64::NAN,
-                k_ba: f64::NAN,
-                r1_a: cens.r1_a_s_inv,
-                r1_b: cens.r1_b_s_inv,
-                m_a0: cens.m_a0,
-                m_b0: cens.m_b0,
-                eta_a: 1.0,
-                eta_b: 1.0,
-            },
+            params: None,
             k_ab: None,
             k_ba: None,
             k_ex: None,
@@ -2469,13 +2693,8 @@ pub fn fit_four_curve(
                 .to_string(),
         );
     }
-    if let EtaParameterization::FixedRatio { eta_ratio_sd, .. } = cfg.eta_mode {
-        if eta_ratio_sd == 0.0 {
-            warnings.push(
-                "Reported CIs are conditional on an exact assumed eta_ratio (eta_ratio_sd = 0)"
-                    .to_string(),
-            );
-        }
+    if let Some(w) = conditional_assumption_warning(cfg.eta_mode) {
+        warnings.push(w);
     }
     if has_partial_censor {
         flags.push(ZzMeasurabilityWarning::PartialCensoringBiasRisk);
@@ -2554,6 +2773,7 @@ pub fn fit_four_curve(
         if prod_est.is_none() {
             ci_reliable = false;
         }
+        check_measurability_product(prod, t_range, &mut flags, &mut warnings);
         return Ok(ZzResidueFitResult {
             residue: dataset.residue.clone(),
             pulse_sequence: dataset.pulse_sequence,
@@ -2563,7 +2783,7 @@ pub fn fit_four_curve(
                 RateIdentifiabilitySource::TwoStateProductOnly
             },
             eta_assumption: assumption,
-            params,
+            params: Some(params),
             k_ab: None,
             k_ba: None,
             k_ex: None,
@@ -2815,7 +3035,7 @@ pub fn fit_four_curve(
             RateIdentifiabilitySource::FullFourCurveFit
         },
         eta_assumption: assumption,
-        params,
+        params: Some(params),
         k_ab: k_ab_est,
         k_ba: k_ba_est,
         k_ex: k_ex_est,
@@ -2958,14 +3178,17 @@ pub fn fit_global_shared_rates(
         let p_global = 1 + 5 * r_count;
         let ln_prod_mean = independent_fits
             .iter()
-            .map(|f| (f.params.k_ab * f.params.k_ba).max(1e-8).ln())
+            .map(|f| {
+                let p = f.params.as_ref().expect("non-censored fit has params");
+                (p.k_ab * p.k_ba).max(1e-8).ln()
+            })
             .sum::<f64>()
             / r_count as f64;
 
         let mut x0 = Vec::with_capacity(p_global);
         x0.push(ln_prod_mean);
         for fit in &independent_fits {
-            let p = &fit.params;
+            let p = fit.params.as_ref().expect("non-censored fit has params");
             x0.push((p.r1_a + p.k_ab).max(1e-3).ln());
             x0.push((p.r1_b + p.k_ba).max(1e-3).ln());
             x0.push((p.eta_ratio() * p.k_ab).max(1e-6).ln());
@@ -3008,26 +3231,15 @@ pub fn fit_global_shared_rates(
             let alpha = x_opt[base + 2].clamp(-12.0, 8.0).exp();
             let c_aa = x_opt[base + 3].max(1e-12);
             let c_bb = x_opt[base + 4].max(1e-12);
-            let kr = prod_g.sqrt();
-            let eta_r = alpha / kr;
-            let gp = TwoStateZzParams {
-                k_ab: kr,
-                k_ba: kr,
-                r1_a: (a - kr).max(1e-4),
-                r1_b: (b - kr).max(1e-4),
-                eta_a: 1.0,
-                eta_b: eta_r,
-                m_a0: c_aa,
-                m_b0: c_bb / eta_r,
-            };
+            let gp = representative_from_invariants(a, b, prod_g, alpha, c_aa, c_bb);
             if let Ok((inv_ref, c2_ref, _, _)) =
                 solve_invariant_4curve(&obs_per_res[ri], gp, cens_thresh, 40)
             {
                 if c2_ref < independent_fits[ri].chi2 {
                     independent_fits[ri].chi2 = c2_ref;
-                    let kr_i = inv_ref[2].sqrt();
-                    independent_fits[ri].params.k_ab = kr_i;
-                    independent_fits[ri].params.k_ba = kr_i;
+                    independent_fits[ri].params = Some(representative_from_invariants(
+                        inv_ref[0], inv_ref[1], inv_ref[2], inv_ref[3], inv_ref[4], inv_ref[5],
+                    ));
                 }
             }
             residue_params.push(gp);
@@ -3129,12 +3341,12 @@ pub fn fit_global_shared_rates(
 
     let ln_kab_mean = independent_fits
         .iter()
-        .map(|f| f.params.k_ab.max(1e-4).ln())
+        .map(|f| f.params.as_ref().unwrap().k_ab.max(1e-4).ln())
         .sum::<f64>()
         / r_count as f64;
     let ln_kba_mean = independent_fits
         .iter()
-        .map(|f| f.params.k_ba.max(1e-4).ln())
+        .map(|f| f.params.as_ref().unwrap().k_ba.max(1e-4).ln())
         .sum::<f64>()
         / r_count as f64;
 
@@ -3142,15 +3354,16 @@ pub fn fit_global_shared_rates(
     x0.push(ln_kab_mean);
     x0.push(ln_kba_mean);
     for fit in &independent_fits {
+        let fp = fit.params.as_ref().unwrap();
         if shared_r1 {
-            x0.push((0.5 * (fit.params.r1_a + fit.params.r1_b)).max(1e-4).ln());
-            x0.push(fit.params.eta_ratio().max(1e-3).ln());
+            x0.push((0.5 * (fp.r1_a + fp.r1_b)).max(1e-4).ln());
+            x0.push(fp.eta_ratio().max(1e-3).ln());
         } else {
-            x0.push(fit.params.r1_a.max(1e-4).ln());
-            x0.push(fit.params.r1_b.max(1e-4).ln());
+            x0.push(fp.r1_a.max(1e-4).ln());
+            x0.push(fp.r1_b.max(1e-4).ln());
         }
-        x0.push(fit.params.m_a0.max(1e-12));
-        x0.push(fit.params.m_b0.max(1e-12));
+        x0.push(fp.m_a0.max(1e-12));
+        x0.push(fp.m_b0.max(1e-12));
     }
 
     let unpack_res =
@@ -3217,7 +3430,7 @@ pub fn fit_global_shared_rates(
             solve_four_curve_from_init(&obs_per_res[ri], gp, cfg.eta_mode, cens_thresh, 40)
         {
             if chi2_ref < independent_fits[ri].chi2 {
-                independent_fits[ri].params = p_ref;
+                independent_fits[ri].params = Some(p_ref);
                 independent_fits[ri].chi2 = chi2_ref;
             }
         }
@@ -3324,6 +3537,9 @@ pub fn fit_global_shared_rates(
     });
 
     let mut warnings = Vec::new();
+    if let Some(w) = conditional_assumption_warning(cfg.eta_mode) {
+        warnings.push(w);
+    }
     if f_p_value < cfg.homogeneity_alpha {
         warnings.push(format!(
             "Global homogeneity rejected by F-test (F={f_stat:.2}, p={f_p_value:.3e} < alpha={:.3})",
@@ -3893,5 +4109,42 @@ residue,t_mix_ms,I_AA,I_AB,I_BA,I_BB,sigma_AA,sigma_AB,sigma_BA,sigma_BB
         warns.clear();
         check_measurability(20.0, Some((0.20, 1.0)), &mut flags, &mut warns);
         assert_eq!(flags, vec![ZzMeasurabilityWarning::FastLimit]);
+    }
+
+    #[test]
+    fn y4_parser_conflicts_bom_empty_missing_and_large_unitless_t() {
+        // 1. Conflicting t_mix_s and t_mix_ms -> Err.
+        let both_t =
+            "residue,t_mix_s,t_mix_ms,I_AA,I_BB,I_AB,I_BA,sigma\n1,0.1,250,1,1,0.1,0.1,0.01\n";
+        assert!(parse_zz_intensity_table(both_t, "X", ZzPulseSequence::Conventional15N).is_err());
+
+        // 2. Duplicate intensity column -> Err.
+        let dup_i = "residue,t_mix_s,I_AA,I_AA,I_BB,I_AB,I_BA,sigma\n1,0.1,1,2,1,0.1,0.1,0.01\n";
+        assert!(parse_zz_intensity_table(dup_i, "X", ZzPulseSequence::Conventional15N).is_err());
+
+        // 3. Shared status + per-peak status_AB: per-peak strictly wins + emits warning.
+        let mixed_st = "residue,t_mix_s,I_AA,I_BB,I_AB,I_BA,sigma,status,status_AB\n1,0.1,1.0,0.5,,0.1,0.01,observed,missing_below_noise\n";
+        let (ds_st, w_st) =
+            parse_zz_intensity_table_with_warnings(mixed_st, "X", ZzPulseSequence::Conventional15N)
+                .unwrap();
+        assert_eq!(
+            ds_st[0].observations[0].status,
+            PeakObservationStatus::Observed
+        );
+        assert_eq!(
+            ds_st[0].observations[2].status,
+            PeakObservationStatus::MissingBelowNoise
+        );
+        assert_eq!(ds_st[0].observations[2].intensity, 0.0);
+        assert!(w_st.iter().any(|w| w.contains("per-peak status")));
+
+        // 4. UTF-8 BOM stripped cleanly + unitless t_mix > 10 warns.
+        let bom_csv =
+            "\u{feff}residue,t_mix,I_AA,I_BB,I_AB,I_BA,sigma\nG5,100,1.0,0.5,0.1,0.1,0.01\n";
+        let (ds_bom, w_bom) =
+            parse_zz_intensity_table_with_warnings(bom_csv, "X", ZzPulseSequence::Conventional15N)
+                .unwrap();
+        assert_eq!(ds_bom[0].residue, "G5");
+        assert!(w_bom.iter().any(|w| w.contains("unitless mixing-time")));
     }
 }
