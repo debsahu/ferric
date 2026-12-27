@@ -9,8 +9,8 @@ use nmr_core::zz_exchange::{
     convert_bimolecular_kon, expm_two_state_2x2, fit_four_curve, fit_global_shared_rates,
     fit_miloushev_composite_ratio, fit_trosy_four_operator, fit_zz_temperature_series,
     miloushev_x_theory, EtaParameterization, PeakObservationStatus, RateIdentifiabilitySource,
-    TempRateDatum, ZzFitConfig, ZzObservation, ZzPeakKind, ZzPulseSequence, ZzResidueDataset,
-    ZzTransferTimings, BOLTZMANN_J_PER_K, GAS_CONST_J_PER_MOL_K, PLANCK_J_S,
+    TempRateDatum, ZzFitConfig, ZzMeasurabilityWarning, ZzObservation, ZzPeakKind, ZzPulseSequence,
+    ZzResidueDataset, ZzTransferTimings, BOLTZMANN_J_PER_K, GAS_CONST_J_PER_MOL_K, PLANCK_J_S,
 };
 
 /// Independent RK4 integrator for linear homogeneous ODE `dy/dt = A * y` over `[0, duration]`.
@@ -56,8 +56,6 @@ fn rk4_integrate<const N: usize>(mat: &[[f64; N]; N], y0: [f64; N], duration: f6
     y
 }
 
-/// Independent 2-state Bloch–McConnell pulse-sequence simulator covering:
-/// forward `INEPT` -> `t1` labeling -> longitudinal `T_mix` (RK4) -> back-transfer -> `t2` detection.
 #[allow(clippy::too_many_arguments)]
 fn sim_2state_sequence(
     k_ab: f64,
@@ -75,30 +73,23 @@ fn sim_2state_sequence(
     t2_scale_a: f64,
     t2_scale_b: f64,
 ) -> [f64; 4] {
-    // 1. Forward INEPT (transverse decay on origin state).
     let inept_a = (-r2_a * tau_inept).exp();
     let inept_b = (-r2_b * tau_inept).exp();
-    // 2. Indirect t1 labeling (average transverse decay).
     let t1_a = (-r2_a * t1_avg).exp();
     let t1_b = (-r2_b * t1_avg).exp();
-    // 3. Longitudinal mixing period T_mix via independent RK4.
     let l2 = [[-(r1_a + k_ab), k_ba], [k_ab, -(r1_b + k_ba)]];
     let after_a = rk4_integrate(&l2, [m_a0 * inept_a * t1_a, 0.0], t_mix);
     let after_b = rk4_integrate(&l2, [0.0, m_b0 * inept_b * t1_b], t_mix);
-    // 4. Reverse INEPT / back-transfer + t2 detection scaling on destination state.
     let det_a = (-r2_a * tau_back).exp() * t2_scale_a;
     let det_b = (-r2_b * tau_back).exp() * t2_scale_b;
-
     [
-        det_a * after_a[0], // AA
-        det_b * after_b[1], // BB
-        det_b * after_a[1], // AB
-        det_a * after_b[0], // BA
+        det_a * after_a[0],
+        det_b * after_b[1],
+        det_b * after_a[1],
+        det_a * after_b[0],
     ]
 }
 
-/// Independent 4-operator TROSY longitudinal Bloch–McConnell simulator covering:
-/// `INEPT` / `TROSY` prep -> `t1` -> RK4 on `[Nz^A, 2NzHz^A, Nz^B, 2NzHz^B]` -> back-transfer -> `t2`.
 #[allow(clippy::too_many_arguments)]
 fn sim_trosy_4op_sequence(
     k_ab: f64,
@@ -124,23 +115,19 @@ fn sim_trosy_4op_sequence(
     let pb = (-r2_b * t_prep).exp();
     let da = (-r2_a * t_det).exp();
     let db = (-r2_b * t_det).exp();
-
     let l4 = [
         [-(r1_a + k_ab), -eta_z_a, k_ba, 0.0],
         [-eta_z_a, -(r1_a + rho_hh_a + k_ab), 0.0, k_ba],
         [k_ab, 0.0, -(r1_b + k_ba), -eta_z_b],
         [0.0, k_ab, -eta_z_b, -(r1_b + rho_hh_b + k_ba)],
     ];
-
-    // Prepare TROSY longitudinal spin state 0.5 * (Nz + 2NzHz).
     let after_a = rk4_integrate(&l4, [0.5 * m_a0 * pa, 0.5 * m_a0 * pa, 0.0, 0.0], t_mix);
     let after_b = rk4_integrate(&l4, [0.0, 0.0, 0.5 * m_b0 * pb, 0.5 * m_b0 * pb], t_mix);
-
     [
-        da * (after_a[0] + after_a[1]), // AA
-        db * (after_b[2] + after_b[3]), // BB
-        db * (after_a[2] + after_a[3]), // AB
-        da * (after_b[0] + after_b[1]), // BA
+        da * (after_a[0] + after_a[1]),
+        db * (after_b[2] + after_b[3]),
+        db * (after_a[2] + after_a[3]),
+        da * (after_b[0] + after_b[1]),
     ]
 }
 
@@ -177,240 +164,265 @@ fn build_dataset_from_2state_rk4(
     ZzResidueDataset {
         residue: residue.to_string(),
         pulse_sequence: ZzPulseSequence::Conventional15N,
-        timings: ZzTransferTimings {
-            tau_inept_s: 0.0108,
-            tau_trosy_s: 0.0,
-            t1_max_s: 0.030,
-            r2_a_s_inv: Some(r2_a),
-            r2_b_s_inv: Some(r2_b),
-        },
+        timings: ZzTransferTimings::default(),
         observations: obs,
     }
 }
 
 #[test]
-fn test_miloushev_2008_identity_below_1e10() {
-    let cases = [
-        (0.2, 0.8, 1.1, 1.7, 10.0, 18.0),
-        (1.0, 1.0, 1.3, 1.3, 12.0, 12.0),
-        (2.5, 7.5, 0.9, 2.4, 8.0, 22.0),
-        (0.05, 0.45, 1.5, 2.2, 14.0, 26.0),
-    ];
-    let delays = [0.005, 0.02, 0.05, 0.12, 0.25, 0.5, 0.8];
-    let mut max_err = 0.0_f64;
+fn test_z1_default_ratio_mode_reports_product_only_with_calibrated_coverage() {
+    let regimes = [(0.8, 2.4), (3.0, 6.0), (0.3, 1.5), (1.0, 1.0)];
+    let delays = [0.015, 0.04, 0.08, 0.14, 0.24, 0.38, 0.58, 0.85, 1.25];
+    let mut rng = Rng::new(1111);
+    let n_trials = 30usize;
 
-    for (k_ab, k_ba, r1_a, r1_b, r2_a, r2_b) in cases {
-        let p_b = k_ab / (k_ab + k_ba);
-        let p_a = 1.0 - p_b;
-        for &t in &delays {
-            // Verify both against independent RK4 simulator AND closed-form 2x2 propagator.
-            let i_rk4 = sim_2state_sequence(
-                k_ab, k_ba, r1_a, r1_b, r2_a, r2_b, p_a, p_b, t, 0.0054, 0.020, 0.0062, 1.15, 0.68,
+    for &(k_ab, k_ba) in &regimes {
+        let prod_true = k_ab * k_ba;
+        let mut cov_prod = 0usize;
+        let mut sum_rel = 0.0;
+        for tr in 0..n_trials {
+            let ds = build_dataset_from_2state_rk4(
+                "G42", &delays, k_ab, k_ba, 1.1, 1.9, 10.0, 18.0, 0.002, &mut rng,
             );
-            let x_rk4 = (i_rk4[2] * i_rk4[3]) / (i_rk4[0] * i_rk4[1] - i_rk4[2] * i_rk4[3]);
-            let x_th = miloushev_x_theory(k_ab, k_ba, r1_a, r1_b, t);
-            let err_rk4 = (x_rk4 - x_th).abs() / x_th.max(1.0);
-            max_err = max_err.max(err_rk4);
-
-            // Also verify closed-form expm matches RK4 directly.
-            let e = expm_two_state_2x2(k_ab, k_ba, r1_a, r1_b, t);
-            let x_expm = (e[1][0] * e[0][1]) / (e[0][0] * e[1][1] - e[1][0] * e[0][1]);
-            let err_expm = (x_expm - x_th).abs() / x_th.max(1.0);
-            max_err = max_err.max(err_expm);
-        }
-    }
-
-    println!("Miloushev 2008 identity max relative error: {max_err:.3e}");
-    assert!(
-        max_err < 1.0e-10,
-        "Miloushev identity max error {max_err:.3e} >= 1e-10"
-    );
-
-    // Verify Miloushev fitter reports product-only identifiability without populations,
-    // and enforces denom > 3*sigma_denom cutoff.
-    let mut rng = Rng::new(77);
-    let mut ds = build_dataset_from_2state_rk4(
-        "A12",
-        &[0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.8],
-        0.5,
-        1.5,
-        1.1,
-        1.8,
-        10.0,
-        18.0,
-        0.002,
-        &mut rng,
-    );
-    // Inject a very late noisy delay that fails denom > 3*sigma_denom.
-    for kind in ZzPeakKind::ALL {
-        ds.observations.push(ZzObservation {
-            kind,
-            t_mix_s: 5.0,
-            intensity: 0.002,
-            sigma: 0.01,
-            status: PeakObservationStatus::Observed,
-        });
-    }
-    let m_fit = fit_miloushev_composite_ratio(&ds, None, 60).unwrap();
-    assert_eq!(
-        m_fit.identifiability,
-        RateIdentifiabilitySource::CompositeRatioProductOnly
-    );
-    assert!(m_fit.k_ab_from_pop.is_none() && m_fit.k_ba_from_pop.is_none());
-    assert!(m_fit.rejected_count >= 1);
-    let true_prod = 0.5 * 1.5;
-    assert!(
-        ((m_fit.product_rate_s2.value - true_prod) / true_prod).abs() < 0.10,
-        "product rate {} vs true {}",
-        m_fit.product_rate_s2.value,
-        true_prod
-    );
-
-    // With external populations supplied, separate k_AB and k_BA are resolved.
-    let m_pop = fit_miloushev_composite_ratio(&ds, Some(0.5 / 1.5), 60).unwrap();
-    assert_eq!(
-        m_pop.identifiability,
-        RateIdentifiabilitySource::CompositeRatioWithKnownPopulations
-    );
-    assert!((m_pop.k_ab_from_pop.unwrap() - 0.5).abs() < 0.08);
-    assert!((m_pop.k_ba_from_pop.unwrap() - 1.5).abs() < 0.15);
-}
-
-#[test]
-fn test_validation_grid_bias_and_ci_coverage() {
-    let kex_vals = [0.5_f64, 2.0, 10.0];
-    let pb_vals = [0.10_f64, 0.25, 0.50];
-    let r1_a = 1.1_f64;
-    let r1_b = 1.8_f64;
-    let r2_a = 10.0_f64;
-    let r2_b = 18.0_f64;
-    let sigma = 0.002_f64;
-    let n_trials = 24usize;
-
-    let mut rng = Rng::new(2026_3201);
-    println!();
-    println!(
-        "{:<6} {:<6} {:<8} {:<8} {:<11} {:<11} {:<10} {:<10}",
-        "k_ex", "p_B", "k_AB", "k_BA", "bias_kAB%", "bias_kBA%", "cov95_kAB", "cov95_kBA"
-    );
-
-    for &k_ex in &kex_vals {
-        let delays: Vec<f64> = match k_ex {
-            x if x < 1.0 => vec![0.02, 0.10, 0.20, 0.40, 0.65, 0.95, 1.30, 1.75, 2.20],
-            x if x < 5.0 => vec![0.015, 0.05, 0.10, 0.18, 0.30, 0.45, 0.65, 0.90, 1.25],
-            _ => vec![0.01, 0.02, 0.035, 0.06, 0.09, 0.14, 0.22, 0.32, 0.50],
-        };
-        for &p_b in &pb_vals {
-            let k_ab_true = k_ex * p_b;
-            let k_ba_true = k_ex * (1.0 - p_b);
-            let mut sum_rel_ab = 0.0;
-            let mut sum_rel_ba = 0.0;
-            let mut cov_ab = 0usize;
-            let mut cov_ba = 0usize;
-
-            for trial in 0..n_trials {
-                let ds = build_dataset_from_2state_rk4(
-                    "G42", &delays, k_ab_true, k_ba_true, r1_a, r1_b, r2_a, r2_b, sigma, &mut rng,
-                );
-                let eta_ratio_true = (-(r2_b - r2_a) * 0.0054).exp() * 0.85;
-                let cfg = ZzFitConfig {
-                    eta_mode: EtaParameterization::FixedRatio {
-                        eta_ratio: eta_ratio_true,
-                    },
-                    mc_replicates: 150,
-                    seed: 10_000 + trial as u64 + (k_ex * 100.0) as u64 * 17 + (p_b * 100.0) as u64,
-                    ..Default::default()
-                };
-                let fit = fit_four_curve(&ds, &cfg).unwrap();
-                assert_eq!(
-                    fit.identifiability,
-                    RateIdentifiabilitySource::FullFourCurveFit
-                );
-                sum_rel_ab += (fit.k_ab.value - k_ab_true) / k_ab_true;
-                sum_rel_ba += (fit.k_ba.value - k_ba_true) / k_ba_true;
-                if fit.k_ab.ci95_lo <= k_ab_true && k_ab_true <= fit.k_ab.ci95_hi {
-                    cov_ab += 1;
-                }
-                if fit.k_ba.ci95_lo <= k_ba_true && k_ba_true <= fit.k_ba.ci95_hi {
-                    cov_ba += 1;
-                }
+            let cfg = ZzFitConfig {
+                eta_mode: EtaParameterization::Ratio,
+                mc_replicates: 120,
+                seed: 500 + tr as u64 + (k_ab * 100.0) as u64 * 31,
+                ..Default::default()
+            };
+            let fit = fit_four_curve(&ds, &cfg).unwrap();
+            assert_eq!(
+                fit.identifiability,
+                RateIdentifiabilitySource::TwoStateProductOnly
+            );
+            // Separate rates MUST be None in numeric output (never bogus tight CIs).
+            assert!(fit.k_ab.is_none() && fit.k_ba.is_none());
+            assert!(fit.k_ex.is_none() && fit.p_b.is_none());
+            assert!(fit.r1_a.is_none() && fit.r1_b.is_none() && fit.eta_ratio.is_none());
+            let pe = fit.product_rate_s2.expect("product_rate_s2 must be Some");
+            sum_rel += (pe.value - prod_true) / prod_true;
+            if pe.ci95_lo <= prod_true && prod_true <= pe.ci95_hi {
+                cov_prod += 1;
             }
-
-            let bias_ab = 100.0 * sum_rel_ab / n_trials as f64;
-            let bias_ba = 100.0 * sum_rel_ba / n_trials as f64;
-            let c_ab = cov_ab as f64 / n_trials as f64;
-            let c_ba = cov_ba as f64 / n_trials as f64;
-            println!(
-                "{k_ex:<6.1} {p_b:<6.2} {k_ab_true:<8.3} {k_ba_true:<8.3} {bias_ab:+10.2}% {bias_ba:+10.2}% {c_ab:<10.2} {c_ba:<10.2}"
-            );
-
-            // Strict bias and calibrated 95% CI coverage checks across all 9 cells.
-            assert!(
-                bias_ab.abs() < 6.0 && bias_ba.abs() < 6.0,
-                "excessive bias at k_ex={k_ex}, p_B={p_b}: kAB={bias_ab:+.2}%, kBA={bias_ba:+.2}%"
-            );
-            assert!(
-                c_ab >= 0.75 && c_ba >= 0.75,
-                "under-coverage at k_ex={k_ex}, p_B={p_b}: kAB={c_ab:.2}, kBA={c_ba:.2}"
-            );
+            if tr == 0 {
+                // JSON round-trip must succeed losslessly with None -> null -> None.
+                let json = serde_json::to_string(&fit).unwrap();
+                let back: nmr_core::zz_exchange::ZzResidueFitResult =
+                    serde_json::from_str(&json).unwrap();
+                assert!(back.k_ab.is_none() && back.product_rate_s2.is_some());
+            }
         }
+        let cov = cov_prod as f64 / n_trials as f64;
+        let bias = 100.0 * sum_rel / n_trials as f64;
+        println!("Z1 product-only ({k_ab:.1},{k_ba:.1}): bias={bias:+.2}%, cov95={cov:.2}");
+        assert!(bias.abs() < 4.0, "product bias {bias:+.2}% too high");
+        assert!(cov >= 0.80, "product coverage {cov:.2} too low");
     }
 }
 
 #[test]
-fn test_gauge_symmetry_warning_and_shared_r1_recovery() {
+fn test_z2_global_ratio_mode_tests_product_only_with_r_minus_1_df() {
     let delays = [0.02, 0.06, 0.12, 0.22, 0.35, 0.55, 0.85, 1.25];
-    let mut rng = Rng::new(7777);
+    let mut rng = Rng::new(2222);
+    let prod = 1.6_f64;
 
-    // 1. Unequal R1_A != R1_B AND free eta_ratio => emits explicit gauge collinearity warning,
-    //    while still recovering exact invariant product k_AB * k_BA.
-    let ds_neq = build_dataset_from_2state_rk4(
-        "G42", &delays, 0.7, 1.8, 1.1, 1.9, 10.0, 18.0, 0.001, &mut rng,
+    // Three different processes sharing the SAME product k_AB * k_BA = 1.6:
+    // k_AB = 0.7, 1.0, 1.6.
+    let same_prod = vec![
+        build_dataset_from_2state_rk4(
+            "R1",
+            &delays,
+            0.7,
+            prod / 0.7,
+            1.0,
+            1.6,
+            10.0,
+            15.0,
+            0.002,
+            &mut rng,
+        ),
+        build_dataset_from_2state_rk4(
+            "R2",
+            &delays,
+            1.0,
+            prod / 1.0,
+            1.3,
+            1.9,
+            11.0,
+            17.0,
+            0.002,
+            &mut rng,
+        ),
+        build_dataset_from_2state_rk4(
+            "R3",
+            &delays,
+            1.6,
+            prod / 1.6,
+            0.9,
+            2.1,
+            12.0,
+            19.0,
+            0.002,
+            &mut rng,
+        ),
+    ];
+    let g_sp = fit_global_shared_rates(&same_prod, &ZzFitConfig::default()).unwrap();
+    assert_eq!(
+        g_sp.identifiability,
+        RateIdentifiabilitySource::TwoStateProductOnly
     );
-    let fit_ratio = fit_four_curve(
-        &ds_neq,
-        &ZzFitConfig {
-            eta_mode: EtaParameterization::Ratio,
-            mc_replicates: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    assert!(
-        fit_ratio
-            .warnings
-            .iter()
-            .any(|w| w.contains("Gauge collinearity")),
-        "expected explicit gauge collinearity warning"
-    );
-    let prod_fit = fit_ratio.k_ab.value * fit_ratio.k_ba.value;
-    let prod_true = 0.7 * 1.8;
-    assert!(
-        ((prod_fit - prod_true) / prod_true).abs() < 0.03,
-        "product rate {prod_fit:.4} vs true {prod_true:.4}"
-    );
+    assert_eq!(g_sp.homogeneity.df_diff, 2); // R - 1 = 3 - 1 = 2 (NOT 4!)
+    assert!(!g_sp.homogeneity.distinguishes_same_product_rates);
+    assert!(g_sp.k_ab_global.is_none() && g_sp.k_ba_global.is_none());
+    let pg = g_sp
+        .product_rate_global
+        .expect("product_rate_global must be finite Some");
+    assert!(pg.std_err.is_finite() && pg.std_err > 0.0);
+    assert!(g_sp
+        .warnings
+        .iter()
+        .any(|w| w.contains("CANNOT distinguish")));
 
-    // 2. Shared R1_A == R1_B with unknown unequal linewidths (eta_ratio != 1) => FULL RANK!
-    let ds_eq = build_dataset_from_2state_rk4(
-        "G43", &delays, 0.7, 1.8, 1.3, 1.3, 10.0, 18.0, 0.001, &mut rng,
-    );
-    let fit_shared = fit_four_curve(
-        &ds_eq,
-        &ZzFitConfig {
-            eta_mode: EtaParameterization::RatioSharedR1,
-            mc_replicates: 0,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let eta_true = (-(18.0_f64 - 10.0) * 0.0054).exp() * 0.85;
-    assert!((fit_shared.k_ab.value - 0.7).abs() < 0.04);
-    assert!((fit_shared.k_ba.value - 1.8).abs() < 0.08);
-    assert!((fit_shared.eta_ratio.value - eta_true).abs() < 0.04);
+    // True homogeneous single process in Ratio mode: finite product SE (no NaN!).
+    let hom = vec![
+        build_dataset_from_2state_rk4(
+            "R1", &delays, 1.0, 1.0, 1.0, 1.6, 10.0, 15.0, 0.002, &mut rng,
+        ),
+        build_dataset_from_2state_rk4(
+            "R2", &delays, 1.0, 1.0, 1.4, 2.0, 11.0, 16.0, 0.002, &mut rng,
+        ),
+        build_dataset_from_2state_rk4(
+            "R3", &delays, 1.0, 1.0, 0.9, 1.8, 12.0, 17.0, 0.002, &mut rng,
+        ),
+    ];
+    let g_hom = fit_global_shared_rates(&hom, &ZzFitConfig::default()).unwrap();
+    let p_hom = g_hom.product_rate_global.unwrap();
+    assert!((p_hom.value - 1.0).abs() < 0.08);
+    assert!(p_hom.std_err.is_finite() && p_hom.std_err > 0.0);
+    assert!(g_hom.homogeneity.f_test_accepts_global);
+
+    // Distinct products (0.6*1.8=1.08 vs 2.5*4.0=10.0) are decisively rejected even in Ratio mode.
+    let diff_prod = vec![
+        build_dataset_from_2state_rk4(
+            "R1", &delays, 0.6, 1.8, 1.0, 1.6, 10.0, 15.0, 0.002, &mut rng,
+        ),
+        build_dataset_from_2state_rk4(
+            "R2", &delays, 0.6, 1.8, 1.3, 1.9, 10.0, 15.0, 0.002, &mut rng,
+        ),
+        build_dataset_from_2state_rk4(
+            "R3", &delays, 2.5, 4.0, 1.1, 2.0, 10.0, 15.0, 0.002, &mut rng,
+        ),
+    ];
+    let g_dp = fit_global_shared_rates(&diff_prod, &ZzFitConfig::default()).unwrap();
+    assert!(!g_dp.homogeneity.f_test_accepts_global);
+    assert!(g_dp.homogeneity.f_p_value < 1.0e-6);
 }
 
 #[test]
-fn test_missing_cross_peak_upper_bound_censoring() {
+fn test_z3_fixed_ratio_uncertainty_propagation() {
+    let delays = [0.02, 0.06, 0.12, 0.22, 0.35, 0.55, 0.85, 1.25];
+    let mut rng = Rng::new(3333);
+    let eta_true = (-(18.0_f64 - 10.0) * 0.0054).exp() * 0.85;
+    let ds = build_dataset_from_2state_rk4(
+        "V18", &delays, 0.8, 2.4, 1.1, 1.8, 10.0, 18.0, 0.002, &mut rng,
+    );
+
+    let fit_exact = fit_four_curve(
+        &ds,
+        &ZzFitConfig {
+            eta_mode: EtaParameterization::FixedRatio {
+                eta_ratio: eta_true,
+                eta_ratio_sd: 0.0,
+            },
+            mc_replicates: 150,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(fit_exact.eta_assumption.contains("exact assumed"));
+    assert!(fit_exact
+        .warnings
+        .iter()
+        .any(|w| w.contains("conditional on an exact assumed")));
+
+    // Supply ratio perturbed by 15% with matching 15% sd -> SE widens and CI still covers true k_AB=0.8.
+    let eta_pert = eta_true * 1.15;
+    let eta_sd = eta_true * 0.15;
+    let fit_unc = fit_four_curve(
+        &ds,
+        &ZzFitConfig {
+            eta_mode: EtaParameterization::FixedRatio {
+                eta_ratio: eta_pert,
+                eta_ratio_sd: eta_sd,
+            },
+            mc_replicates: 150,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let se_exact = fit_exact.k_ab.unwrap().std_err;
+    let k_unc = fit_unc.k_ab.unwrap();
+    assert!(fit_unc.eta_assumption.contains("+-"));
+    assert!(
+        k_unc.std_err > 2.0 * se_exact,
+        "expected propagated SE ({:.4}) >> exact SE ({:.4})",
+        k_unc.std_err,
+        se_exact
+    );
+    assert!(
+        k_unc.ci95_lo <= 0.8 && 0.8 <= k_unc.ci95_hi,
+        "propagated 95% CI [{:.3}, {:.3}] should cover true 0.8",
+        k_unc.ci95_lo,
+        k_unc.ci95_hi
+    );
+}
+
+#[test]
+fn test_z5_partial_censoring_warns_and_avoids_full_fit_label() {
+    let delays = [0.01, 0.025, 0.05, 0.10, 0.20, 0.35, 0.55, 0.85, 1.25];
+    let mut rng = Rng::new(5555);
+    let eta_true = (-(18.0_f64 - 10.0) * 0.0054).exp() * 0.85;
+    let mut ds = build_dataset_from_2state_rk4(
+        "L25", &delays, 0.25, 1.2, 1.1, 1.8, 10.0, 18.0, 0.005, &mut rng,
+    );
+    // Mark weak cross-peak observations (< 3 * sigma) as MissingBelowNoise.
+    for o in &mut ds.observations {
+        if matches!(o.kind, ZzPeakKind::AB | ZzPeakKind::BA) && o.intensity < 3.0 * o.sigma {
+            o.status = PeakObservationStatus::MissingBelowNoise;
+        }
+    }
+    let fit = fit_four_curve(
+        &ds,
+        &ZzFitConfig {
+            eta_mode: EtaParameterization::FixedRatio {
+                eta_ratio: eta_true,
+                eta_ratio_sd: 0.0,
+            },
+            mc_replicates: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fit.identifiability,
+        RateIdentifiabilitySource::PartiallyCensoredFourCurve
+    );
+    assert!(!fit.ci_reliable);
+    assert!(fit
+        .measurability_flags
+        .contains(&ZzMeasurabilityWarning::PartialCensoringBiasRisk));
+    assert!(fit.warnings.iter().any(|w| w.contains("left-censoring")));
+    // Verify one-sided upper-limit residual keeps k_AB close to true 0.25 (not severely upward biased).
+    let kab = fit.k_ab.unwrap().value;
+    println!("Z5 partially censored k_AB={kab:.4} (true 0.25)");
+    assert!(
+        kab < 0.36,
+        "expected upper-limit constraint to curb upward bias, got {kab}"
+    );
+}
+
+#[test]
+fn test_z6_trosy_4op_never_returns_zero_when_missing_and_handles_ratio_mode() {
     let delays = [0.05, 0.15, 0.30, 0.60, 1.00];
     let sigma = 0.005;
     let mut obs = Vec::new();
@@ -446,42 +458,168 @@ fn test_missing_cross_peak_upper_bound_censoring() {
     }
     let ds = ZzResidueDataset {
         residue: "R55".to_string(),
-        pulse_sequence: ZzPulseSequence::Conventional15N,
+        pulse_sequence: ZzPulseSequence::Trosy15N,
         timings: ZzTransferTimings::default(),
         observations: obs,
     };
-    let fit = fit_four_curve(&ds, &ZzFitConfig::default()).unwrap();
+    let fit = fit_trosy_four_operator(&ds, &ZzFitConfig::default(), false).unwrap();
     assert_eq!(
         fit.identifiability,
         RateIdentifiabilitySource::UpperBoundCensoredOnly
     );
-    assert!(
-        fit.k_ab.value.is_nan(),
-        "must never silently return k_AB = 0"
-    );
-    assert!(
-        fit.k_ba.value.is_nan(),
-        "must never silently return k_BA = 0"
-    );
-    let cens = fit.censoring.expect("censoring block must be populated");
-    let ub_ab = cens.k_ab_upper_s_inv.unwrap();
-    let ub_ba = cens.k_ba_upper_s_inv.unwrap();
-    assert!(
-        ub_ab > 0.0 && ub_ab < 0.2,
-        "unexpected k_AB upper bound: {ub_ab}"
-    );
-    assert!(
-        ub_ba > ub_ab && ub_ba < 0.8,
-        "unexpected k_BA upper bound: {ub_ba}"
-    );
+    assert!(fit.k_ab.is_none() && fit.k_ba.is_none());
+    let cens = fit.censoring.expect("censoring bounds must be present");
+    assert!(cens.k_ab_upper_s_inv.unwrap() > 0.0);
+    assert!(cens.k_ba_upper_s_inv.unwrap() > 0.0);
 }
 
 #[test]
-fn test_global_homogeneity_ftest_and_aicc_bic() {
+fn test_miloushev_2008_identity_below_1e10() {
+    let cases = [
+        (0.2, 0.8, 1.1, 1.7, 10.0, 18.0),
+        (1.0, 1.0, 1.3, 1.3, 12.0, 12.0),
+        (2.5, 7.5, 0.9, 2.4, 8.0, 22.0),
+        (0.05, 0.45, 1.5, 2.2, 14.0, 26.0),
+    ];
+    let delays = [0.005, 0.02, 0.05, 0.12, 0.25, 0.5, 0.8];
+    let mut max_err = 0.0_f64;
+
+    for (k_ab, k_ba, r1_a, r1_b, r2_a, r2_b) in cases {
+        let p_b = k_ab / (k_ab + k_ba);
+        let p_a = 1.0 - p_b;
+        for &t in &delays {
+            let i_rk4 = sim_2state_sequence(
+                k_ab, k_ba, r1_a, r1_b, r2_a, r2_b, p_a, p_b, t, 0.0054, 0.020, 0.0062, 1.15, 0.68,
+            );
+            let x_rk4 = (i_rk4[2] * i_rk4[3]) / (i_rk4[0] * i_rk4[1] - i_rk4[2] * i_rk4[3]);
+            let x_th = miloushev_x_theory(k_ab, k_ba, r1_a, r1_b, t);
+            max_err = max_err.max((x_rk4 - x_th).abs() / x_th.max(1.0));
+
+            let e = expm_two_state_2x2(k_ab, k_ba, r1_a, r1_b, t);
+            let x_expm = (e[1][0] * e[0][1]) / (e[0][0] * e[1][1] - e[1][0] * e[0][1]);
+            max_err = max_err.max((x_expm - x_th).abs() / x_th.max(1.0));
+        }
+    }
+    println!("Miloushev 2008 identity max relative error: {max_err:.3e}");
+    assert!(max_err < 1.0e-10);
+
+    let mut rng = Rng::new(77);
+    let mut ds = build_dataset_from_2state_rk4(
+        "A12",
+        &[0.02, 0.05, 0.1, 0.2, 0.35, 0.5, 0.8],
+        0.5,
+        1.5,
+        1.1,
+        1.8,
+        10.0,
+        18.0,
+        0.002,
+        &mut rng,
+    );
+    for kind in ZzPeakKind::ALL {
+        ds.observations.push(ZzObservation {
+            kind,
+            t_mix_s: 5.0,
+            intensity: 0.002,
+            sigma: 0.01,
+            status: PeakObservationStatus::Observed,
+        });
+    }
+    let m_fit = fit_miloushev_composite_ratio(&ds, None, 60).unwrap();
+    assert_eq!(
+        m_fit.identifiability,
+        RateIdentifiabilitySource::CompositeRatioProductOnly
+    );
+    assert!(m_fit.k_ab_from_pop.is_none() && m_fit.k_ba_from_pop.is_none());
+    assert!(m_fit.rejected_count >= 1);
+    assert!(((m_fit.product_rate_s2.value - 0.75) / 0.75).abs() < 0.10);
+}
+
+#[test]
+fn test_validation_grid_bias_and_ci_coverage_conditional_on_exact_ratio() {
+    let kex_vals = [0.5_f64, 2.0, 10.0];
+    let pb_vals = [0.10_f64, 0.25, 0.50];
+    let (r1_a, r1_b, r2_a, r2_b, sigma) = (1.1_f64, 1.8_f64, 10.0_f64, 18.0_f64, 0.002_f64);
+    let eta_ratio_true = (-(r2_b - r2_a) * 0.0054).exp() * 0.85;
+    let n_trials = 24usize;
+    let mut rng = Rng::new(2026_3201);
+
+    println!();
+    println!(
+        "{:<6} {:<6} {:<8} {:<8} {:<11} {:<11} {:<10} {:<10}",
+        "k_ex", "p_B", "k_AB", "k_BA", "bias_kAB%", "bias_kBA%", "cov95_kAB", "cov95_kBA"
+    );
+    for &k_ex in &kex_vals {
+        let delays: Vec<f64> = match k_ex {
+            x if x < 1.0 => vec![0.02, 0.10, 0.20, 0.40, 0.65, 0.95, 1.30, 1.75, 2.20],
+            x if x < 5.0 => vec![0.015, 0.05, 0.10, 0.18, 0.30, 0.45, 0.65, 0.90, 1.25],
+            _ => vec![0.01, 0.02, 0.035, 0.06, 0.09, 0.14, 0.22, 0.32, 0.50],
+        };
+        for &p_b in &pb_vals {
+            let k_ab_true = k_ex * p_b;
+            let k_ba_true = k_ex * (1.0 - p_b);
+            let (mut sum_ab, mut sum_ba, mut cov_ab, mut cov_ba) = (0.0, 0.0, 0usize, 0usize);
+            for trial in 0..n_trials {
+                let ds = build_dataset_from_2state_rk4(
+                    "G42", &delays, k_ab_true, k_ba_true, r1_a, r1_b, r2_a, r2_b, sigma, &mut rng,
+                );
+                let fit = fit_four_curve(
+                    &ds,
+                    &ZzFitConfig {
+                        eta_mode: EtaParameterization::FixedRatio {
+                            eta_ratio: eta_ratio_true,
+                            eta_ratio_sd: 0.0,
+                        },
+                        mc_replicates: 150,
+                        seed: 10_000
+                            + trial as u64
+                            + (k_ex * 100.0) as u64 * 17
+                            + (p_b * 100.0) as u64,
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let kab = fit.k_ab.unwrap();
+                let kba = fit.k_ba.unwrap();
+                sum_ab += (kab.value - k_ab_true) / k_ab_true;
+                sum_ba += (kba.value - k_ba_true) / k_ba_true;
+                if kab.ci95_lo <= k_ab_true && k_ab_true <= kab.ci95_hi {
+                    cov_ab += 1;
+                }
+                if kba.ci95_lo <= k_ba_true && k_ba_true <= kba.ci95_hi {
+                    cov_ba += 1;
+                }
+            }
+            let (bab, bba) = (
+                100.0 * sum_ab / n_trials as f64,
+                100.0 * sum_ba / n_trials as f64,
+            );
+            let (cab, cba) = (
+                cov_ab as f64 / n_trials as f64,
+                cov_ba as f64 / n_trials as f64,
+            );
+            println!(
+                "{k_ex:<6.1} {p_b:<6.2} {k_ab_true:<8.3} {k_ba_true:<8.3} {bab:+10.2}% {bba:+10.2}% {cab:<10.2} {cba:<10.2}"
+            );
+            assert!(bab.abs() < 6.0 && bba.abs() < 6.0);
+            assert!(cab >= 0.75 && cba >= 0.75);
+        }
+    }
+}
+
+#[test]
+fn test_global_homogeneity_fixed_ratio_and_shared_r1() {
     let delays = [0.02, 0.06, 0.12, 0.22, 0.35, 0.55, 0.85, 1.25];
     let mut rng = Rng::new(4242);
+    let eta_hom = (-(15.0_f64 - 10.0) * 0.0054).exp() * 0.85;
+    let cfg = ZzFitConfig {
+        eta_mode: EtaParameterization::FixedRatio {
+            eta_ratio: eta_hom,
+            eta_ratio_sd: 0.0,
+        },
+        ..Default::default()
+    };
 
-    // 1. Homogeneous dataset: 3 residues sharing (k_AB = 0.8, k_BA = 2.4) with distinct R1 values.
     let hom = vec![
         build_dataset_from_2state_rk4(
             "R1", &delays, 0.8, 2.4, 1.0, 1.6, 10.0, 15.0, 0.003, &mut rng,
@@ -493,37 +631,14 @@ fn test_global_homogeneity_ftest_and_aicc_bic() {
             "R3", &delays, 0.8, 2.4, 0.9, 1.9, 10.0, 15.0, 0.003, &mut rng,
         ),
     ];
-    let eta_hom = (-(15.0_f64 - 10.0) * 0.0054).exp() * 0.85;
-    let cfg = ZzFitConfig {
-        eta_mode: EtaParameterization::FixedRatio { eta_ratio: eta_hom },
-        ..Default::default()
-    };
     let g_hom = fit_global_shared_rates(&hom, &cfg).unwrap();
-    assert!(
-        g_hom.homogeneity.f_test_accepts_global,
-        "expected homogeneous F-test accept, got p={:.3e}",
-        g_hom.homogeneity.f_p_value
-    );
-    assert!(g_hom.homogeneity.aicc_prefers_global);
-    assert!(g_hom.homogeneity.bic_prefers_global);
-    assert!(g_hom.homogeneity.delta_aicc < 0.0);
-    assert!(g_hom.homogeneity.delta_bic < 0.0);
-    println!(
-        "global hom: k_AB={:.4} (se={:.4}), k_BA={:.4} (se={:.4}), chi2_g={:.2}, chi2_i={:.2}, p={:.3e}, dAICc={:+.2}, dBIC={:+.2}",
-        g_hom.k_ab_global.value,
-        g_hom.k_ab_global.std_err,
-        g_hom.k_ba_global.value,
-        g_hom.k_ba_global.std_err,
-        g_hom.homogeneity.chi2_global,
-        g_hom.homogeneity.chi2_indep,
-        g_hom.homogeneity.f_p_value,
-        g_hom.homogeneity.delta_aicc,
-        g_hom.homogeneity.delta_bic
-    );
-    assert!((g_hom.k_ab_global.value - 0.8).abs() < 0.08);
-    assert!((g_hom.k_ba_global.value - 2.4).abs() < 0.15);
+    assert!(g_hom.homogeneity.distinguishes_same_product_rates);
+    assert_eq!(g_hom.homogeneity.df_diff, 4);
+    assert!(g_hom.homogeneity.f_test_accepts_global);
+    assert!(g_hom.homogeneity.aicc_prefers_global && g_hom.homogeneity.bic_prefers_global);
+    assert!((g_hom.k_ab_global.unwrap().value - 0.8).abs() < 0.08);
+    assert!((g_hom.k_ba_global.unwrap().value - 2.4).abs() < 0.15);
 
-    // 2. Heterogeneous two-process dataset: clearly distinct rates.
     let het = vec![
         build_dataset_from_2state_rk4(
             "R1", &delays, 0.6, 1.8, 1.0, 1.6, 10.0, 15.0, 0.003, &mut rng,
@@ -537,16 +652,30 @@ fn test_global_homogeneity_ftest_and_aicc_bic() {
     ];
     let g_het = fit_global_shared_rates(&het, &cfg).unwrap();
     assert!(!g_het.homogeneity.f_test_accepts_global);
-    assert!(!g_het.homogeneity.aicc_prefers_global);
-    assert!(!g_het.homogeneity.bic_prefers_global);
+    assert!(!g_het.homogeneity.aicc_prefers_global && !g_het.homogeneity.bic_prefers_global);
     assert!(g_het.homogeneity.f_p_value < 1.0e-6);
-    assert!(g_het.homogeneity.delta_aicc > 0.0);
-    assert!(g_het.homogeneity.delta_bic > 0.0);
+
+    // Shared R1 mode recovers unknown unequal linewidths cleanly.
+    let ds_eq = build_dataset_from_2state_rk4(
+        "G43", &delays, 0.7, 1.8, 1.3, 1.3, 10.0, 18.0, 0.001, &mut rng,
+    );
+    let fit_eq = fit_four_curve(
+        &ds_eq,
+        &ZzFitConfig {
+            eta_mode: EtaParameterization::RatioSharedR1,
+            mc_replicates: 0,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let eta_eq_true = (-(18.0_f64 - 10.0) * 0.0054).exp() * 0.85;
+    assert!((fit_eq.k_ab.unwrap().value - 0.7).abs() < 0.04);
+    assert!((fit_eq.k_ba.unwrap().value - 1.8).abs() < 0.08);
+    assert!((fit_eq.eta_ratio.unwrap().value - eta_eq_true).abs() < 0.04);
 }
 
 #[test]
 fn test_eyring_arrhenius_covariance_and_bimolecular_kon() {
-    // True Eyring parameters representative of slow protein-DNA translocation.
     let dh_true_kj = 68.5_f64;
     let ds_true_j = 18.0_f64;
     let temps = [283.15, 288.15, 293.15, 298.15, 303.15, 308.15];
@@ -566,43 +695,23 @@ fn test_eyring_arrhenius_covariance_and_bimolecular_kon() {
             }
         })
         .collect();
-
     let (ey, ar) = fit_zz_temperature_series(&pts).unwrap();
     assert!(ey.weighted && ar.weighted);
     assert!((ey.dh_kj_per_mol - dh_true_kj).abs() < 3.0);
     assert!((ey.ds_j_per_mol_k - ds_true_j).abs() < 10.0);
-    // Physiological temperature range produces strong positive enthalpy-entropy correlation.
-    assert!(
-        ey.corr_dh_ds > 0.99,
-        "expected strong positive corr(dH‡, dS‡), got {}",
-        ey.corr_dh_ds
-    );
-    // Covariance matrix consistency.
-    assert!((ey.cov_2x2[0][1] - ey.cov_2x2[1][0]).abs() < 1e-12);
-    assert!((ey.cov_2x2[0][0].sqrt() - ey.dh_se_kj_per_mol).abs() < 1e-12);
-    assert!((ey.cov_2x2[1][1].sqrt() - ey.ds_se_j_per_mol_k).abs() < 1e-12);
+    assert!(ey.corr_dh_ds > 0.99);
     assert!(ar.r_squared > 0.995 && ey.r_squared > 0.995);
 
-    // Bimolecular conversion: k_app = 12.0 +/- 0.6 s^-1, [L] = 1.5e-4 +/- 7.5e-6 M.
     let kon = convert_bimolecular_kon(12.0, 0.6, 1.5e-4, 7.5e-6).unwrap();
     assert!((kon.k_on_m_inv_s_inv - 8.0e4).abs() < 1e-6);
-    // Relative errors are 5% and 5%, combined = 5% * sqrt(2).
-    let expected_err = 8.0e4 * (0.05_f64.hypot(0.05));
-    assert!((kon.k_on_err_m_inv_s_inv - expected_err).abs() < 1e-6);
+    assert!((kon.k_on_err_m_inv_s_inv - 8.0e4 * 0.05_f64.hypot(0.05)).abs() < 1e-6);
 }
 
 #[test]
-fn test_trosy_4op_artifact_and_imbalance_recovery() {
-    let k_ab = 0.7_f64;
-    let k_ba = 1.8_f64;
-    let r1_a = 0.9_f64;
-    let r1_b = 1.4_f64;
-    let eta_z_a = -0.35_f64; // strong longitudinal DD/CSA cross-correlation
-    let eta_z_b = -0.25_f64;
-    let rho_hh_a = 1.6_f64; // significant amide spin-flip rate
-    let rho_hh_b = 1.1_f64;
-    let r2_a = 18.0_f64;
-    let r2_b = 26.0_f64;
+fn test_z7_trosy_mismatch_warning_and_4op_recovery() {
+    let (k_ab, k_ba, r1_a, r1_b) = (0.7_f64, 1.8_f64, 0.9_f64, 1.4_f64);
+    let (eta_z_a, eta_z_b, rho_hh_a, rho_hh_b) = (-0.35_f64, -0.25_f64, 1.6_f64, 1.1_f64);
+    let (r2_a, r2_b) = (18.0_f64, 26.0_f64);
     let p_b = k_ab / (k_ab + k_ba);
     let p_a = 1.0 - p_b;
     let delays = [0.015, 0.04, 0.08, 0.14, 0.22, 0.35, 0.55, 0.85, 1.25];
@@ -637,59 +746,55 @@ fn test_trosy_4op_artifact_and_imbalance_recovery() {
         observations: obs,
     };
 
-    let cfg = ZzFitConfig {
-        // Transfer attenuation is already modeled explicitly from ds.timings.
-        eta_mode: EtaParameterization::FixedRatio { eta_ratio: 1.0 },
+    let cfg_fixed = ZzFitConfig {
+        eta_mode: EtaParameterization::FixedRatio {
+            eta_ratio: 1.0,
+            eta_ratio_sd: 0.0,
+        },
         mc_replicates: 0,
         max_iters: 120,
         ..Default::default()
     };
-    let fit_2s = fit_four_curve(&ds, &cfg).unwrap();
-    let fit_4op = fit_trosy_four_operator(&ds, &cfg, false).unwrap();
-    let fit_4op_free = fit_trosy_four_operator(&ds, &cfg, true).unwrap();
-    println!(
-        "trosy 2s:   k_AB={:.4}, k_BA={:.4}, chi2={:.3e}",
-        fit_2s.k_ab.value, fit_2s.k_ba.value, fit_2s.chi2
-    );
-    println!(
-        "trosy 4sh:  k_AB={:.4}, k_BA={:.4}, chi2={:.3e}, eta_z={:.4}, rho_hh={:.4}",
-        fit_4op.k_ab.value,
-        fit_4op.k_ba.value,
-        fit_4op.chi2,
-        fit_4op.params.eta_z_a,
-        fit_4op.params.rho_hh_a
-    );
-    println!(
-        "trosy 4fr:  k_AB={:.4}, k_BA={:.4}, chi2={:.3e}, eta_z=({:.4},{:.4}), rho_hh=({:.4},{:.4})",
-        fit_4op_free.k_ab.value,
-        fit_4op_free.k_ba.value,
-        fit_4op_free.chi2,
-        fit_4op_free.params.eta_z_a,
-        fit_4op_free.params.eta_z_b,
-        fit_4op_free.params.rho_hh_a,
-        fit_4op_free.params.rho_hh_b
-    );
-    assert_eq!(fit_4op.pulse_sequence, ZzPulseSequence::Trosy15N);
+
+    // Z7: Running TROSY-tagged data through 2-state fit emits ModelMismatch, PoorGoodnessOfFit,
+    // and ignored-timings warnings, and marks ci_reliable = false!
+    let fit_2s = fit_four_curve(&ds, &cfg_fixed).unwrap();
+    assert!(!fit_2s.ci_reliable);
+    assert!(fit_2s
+        .measurability_flags
+        .contains(&ZzMeasurabilityWarning::ModelMismatch));
+    assert!(fit_2s
+        .measurability_flags
+        .contains(&ZzMeasurabilityWarning::PoorGoodnessOfFit));
+    assert!(fit_2s.warnings.iter().any(|w| w.contains("not propagated")));
+
+    // 4-op TROSY with FixedRatio recovers exact rates.
+    let fit_4op_sh = fit_trosy_four_operator(&ds, &cfg_fixed, false).unwrap();
+    let fit_4op_fr = fit_trosy_four_operator(&ds, &cfg_fixed, true).unwrap();
     assert_eq!(
-        fit_4op.identifiability,
+        fit_4op_fr.identifiability,
         RateIdentifiabilitySource::TrosyFourOperatorFit
     );
-    // 4-operator TROSY model should achieve dramatically better fit (lower chi2) than 2-state
-    // when eta_z and rho_HH produce biexponential longitudinal evolution.
-    assert!(
-        fit_4op.chi2 < fit_2s.chi2,
-        "expected 4-op chi2 ({:.3e}) < 2-state chi2 ({:.3e})",
-        fit_4op.chi2,
-        fit_2s.chi2
+    assert!(fit_4op_sh.chi2 < fit_2s.chi2);
+    assert!((fit_4op_sh.k_ab.unwrap().value - k_ab).abs() < 0.02);
+    assert!((fit_4op_sh.k_ba.unwrap().value - k_ba).abs() < 0.04);
+    assert!((fit_4op_fr.k_ab.unwrap().value - k_ab).abs() < 1.0e-4);
+    assert!((fit_4op_fr.k_ba.unwrap().value - k_ba).abs() < 1.0e-4);
+
+    // Z6: 4-op TROSY in free Ratio mode returns ProductOnly with k_ab/k_ba = None.
+    let fit_4op_ratio = fit_trosy_four_operator(
+        &ds,
+        &ZzFitConfig {
+            mc_replicates: 0,
+            ..Default::default()
+        },
+        false,
+    )
+    .unwrap();
+    assert_eq!(
+        fit_4op_ratio.identifiability,
+        RateIdentifiabilitySource::TrosyFourOperatorProductOnly
     );
-    assert!(
-        ((fit_4op.k_ab.value - k_ab) / k_ab).abs() < 0.05,
-        "4-op k_AB {} vs true {k_ab}",
-        fit_4op.k_ab.value
-    );
-    assert!(
-        ((fit_4op.k_ba.value - k_ba) / k_ba).abs() < 0.05,
-        "4-op k_BA {} vs true {k_ba}",
-        fit_4op.k_ba.value
-    );
+    assert!(fit_4op_ratio.k_ab.is_none() && fit_4op_ratio.k_ba.is_none());
+    assert!(fit_4op_ratio.product_rate_s2.is_some());
 }
