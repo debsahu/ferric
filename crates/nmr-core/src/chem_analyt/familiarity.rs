@@ -1088,12 +1088,15 @@ pub fn widen_sd_ppm(sd_ppm: f64, fam: &AtomFamiliarity, max_sigma_ppm: f64) -> f
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "embedded-models")]
     use crate::chem_analyt::heteronuclei_nmrexp::{
         assess_hetero_calibration, assess_hetero_calibration_with_warning,
         embedded_hetero_gnn_bundle, predict_heteronucleus_shifts_with_mode, HeteroNucleus,
         HeteroPredictorMode,
     };
+    #[cfg(feature = "embedded-models")]
     use crate::chem_analyt::nmr_gnn::try_extract_nmr_graph_features_t25_1;
+    #[cfg(feature = "embedded-models")]
     use crate::chem_analyt::nmr_predict::{
         predict_nmr_with_options, NmrNucleus, NmrPredictOptions, NmrPredictorMode,
     };
