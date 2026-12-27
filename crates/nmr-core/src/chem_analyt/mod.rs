@@ -22,6 +22,7 @@ pub mod mass_props;
 pub mod nmr_gnn;
 pub mod nmr_predict;
 pub mod stoichiometry;
+pub mod structure_gen;
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
