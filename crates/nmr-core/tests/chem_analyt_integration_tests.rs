@@ -799,9 +799,13 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
     for sig in &h1_add.signals {
         assert_eq!(sig.source, ShiftSource::Additivity);
         assert_eq!(sig.sphere_level, 0);
+        let base_sd = match sig.familiarity {
+            Some(ref f) if !f.is_familiar => sig.sd_ppm / f64::from(f.sigma_multiplier),
+            _ => sig.sd_ppm,
+        };
         assert!(
-            (0.25..=0.45).contains(&sig.sd_ppm),
-            "1H additivity sd_ppm={} should be in 0.25..=0.45",
+            (0.25..=0.45).contains(&base_sd),
+            "1H additivity base sd_ppm={base_sd} (raw sd_ppm={}) should be in 0.25..=0.45",
             sig.sd_ppm
         );
         assert_eq!(sig.quality(NmrNucleus::H1), ShiftQuality::Rough);
@@ -1231,9 +1235,13 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
         for (sig, &exp) in nonlabile_add.iter().zip(c.exp_h1_nonlabile_desc.iter()) {
             assert_eq!(sig.source, ShiftSource::Additivity, "{} 1H source", c.name);
             assert_eq!(sig.sphere_level, 0, "{} 1H sphere_level", c.name);
+            let base_sd = match sig.familiarity {
+                Some(ref f) if !f.is_familiar => sig.sd_ppm / f64::from(f.sigma_multiplier),
+                _ => sig.sd_ppm,
+            };
             assert!(
-                (0.25..=0.45).contains(&sig.sd_ppm),
-                "{} 1H sd_ppm={} out of [0.25, 0.45]",
+                (0.25..=0.45).contains(&base_sd),
+                "{} 1H base sd_ppm={base_sd} (raw sd_ppm={}) out of [0.25, 0.45]",
                 c.name,
                 sig.sd_ppm
             );

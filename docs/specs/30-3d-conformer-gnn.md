@@ -30,7 +30,7 @@ Implemented exclusively from peer-reviewed methods and public chemical constants
 ## 2. Per-Atom Unfamiliar-Chemistry Check (`crates/nmr-core/src/chem_analyt/familiarity.rs`, `REQUEST_02`)
 
 ### 2.1 Method & Packaging
-- Compact binary support table `crates/nmr-core/data/nmr_familiarity_v1.bin` (`FAMV0001`, `171,280` bytes / `167.27 KiB`), storing training environment hashes at radii `r0`, `r1`, and `r2` (with `r2` stored for count `>= 5`) across all six nuclei (`1H`, `13C`, `19F`, `31P`, `11B`, `29Si`).
+- Compact binary support table `crates/nmr-core/data/nmr_familiarity_v1.bin` (`FAMV0001`, `201,562` bytes / `196.84 KiB`), storing training environment hashes at radii `r0`, `r1`, and `r2` across all six nuclei (`1H`, `13C`, `19F`, `31P`, `11B`, `29Si`). Development OOD calibration splits `ACYCLIC` / empty / `UNKNOWN` scaffolds by `InChIKey-14` (preventing acyclic molecules such as ethanol from being excluded from dev-train), and the shipped table encodes full firewalled training counts (zero overlap with `all_eval_forbidden_r5_ik14.txt`).
 - **Strict invariant:** never alters predicted `shift_ppm`. When an atom falls outside training support, it widens `sd_ppm` by the calibrated nucleus multiplier and replaces any `"calibrated"` label with a plain unfamiliar-chemistry warning.
 - Wired into `nmr_predict.rs`, `heteronuclei_nmrexp.rs`, and `elucidation.rs` (normalized Gaussian NLL including `+ ln(sigma / min_sigma)` so high-uncertainty unfamiliar decoys cannot outrank accurate familiar candidates).
 - **WASM lazy-loading:** `nmr_familiarity_v1.bin` is staged in `models/manifest.json` (`build_web_demo.sh`) and loaded lazily via `WebModelKey::Familiarity` (`web_models.rs`). It is **not** embedded in `ferric_gui_bg.wasm`.
@@ -40,12 +40,12 @@ Implemented exclusively from peer-reviewed methods and public chemical constants
 
 | Nucleus | Eval Atoms | Familiar | Unfamiliar | FP Rate (`r1 >= 20`) | Error Inflation | `σ` Multiplier | Status |
 |---|---:|---:|---:|---:|---:|---:|---|
-| `¹H` | `4,267` | `4,191` | `76` | `0.00%` | `1.58×` | `1.5×` | active |
-| `¹³C` | `25,143` | `24,736` | `407` | `0.00%` | `1.67×` | `1.5×` | active |
-| `¹⁹F` | `3,018` | `2,987` | `31` | `0.63%` | **`6.04×`** | `2.5×` | active |
-| `³¹P` | `3,352` | `3,092` | `260` | `0.00%` | `2.33×` | `2.0×` | active |
-| `¹¹B` | `1,520` | `1,407` | `113` | `0.00%` | `1.23×` | `1.5×` | active |
-| `²⁹Si` | `196` | `160` | `36` | `0.00%` | `1.56×` | `1.5×` | `insufficient_data` |
+| `¹H` | `8,740` | `8,472` | `268` | `0.00%` | `1.43×` | `1.5×` | active |
+| `¹³C` | `25,553` | `25,365` | `188` | `0.00%` | `1.42×` | `1.5×` | active |
+| `¹⁹F` | `3,018` | `2,985` | `33` | `0.70%` | **`5.70×`** | `2.5×` | active |
+| `³¹P` | `3,527` | `3,240` | `287` | `0.00%` | `2.24×` | `1.5×` | active |
+| `¹¹B` | `1,541` | `1,424` | `117` | `0.00%` | `1.25×` | `1.5×` | active |
+| `²⁹Si` | `210` | `117` | `93` | `0.00%` | `1.51×` | `1.5×` | `insufficient_data` |
 
 ## 3. Experimental `FNMR3D01` Codec (`crates/nmr-core/src/chem_analyt/conformer_gnn_3d.rs`) & Honest Promotion Decision
 

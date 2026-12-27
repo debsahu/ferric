@@ -270,7 +270,7 @@ Phase 35 adds **3 new read-only sandboxed MCP tools** to `nmr-core::mcp`, bringi
 
 ## 8. Per-Atom Unfamiliar-Chemistry Check (`nmr-core::chem_analyt::familiarity`)
 
-Every `1H`, `13C`, `19F`, `31P`, `11B`, and `29Si` chemical-shift prediction runs a lightweight, strictly per-atom familiarity check backed by the compact `FAMV0001` table `crates/nmr-core/data/nmr_familiarity_v1.bin` (`171,280` bytes, `~167 KiB`):
+Every `1H`, `13C`, `19F`, `31P`, `11B`, and `29Si` chemical-shift prediction runs a lightweight, strictly per-atom familiarity check backed by the compact `FAMV0001` table `crates/nmr-core/data/nmr_familiarity_v1.bin` (`201,562` bytes, `~197 KiB`):
 
 - **Strictly per-atom & rule-free**: Computes Kekulé- and atom-order-invariant `(r0, r1, r2)` local bond-environment hashes (Bremser 1978; Rogers & Hahn 2010) and looks up development-set support counts (plus optional ensemble epistemic disagreement thresholds, Lakshminarayanan et al. 2017). An unusual substituent on one side of a molecule never flags ordinary atoms elsewhere on the same molecule.
 - **Never alters predicted shifts**: `shift_ppm` is preserved bit-for-bit. For unfamiliar atoms, uncertainty (`sd_ppm`) is widened by `sigma_multiplier` (capped at the per-nucleus `max_sigma_ppm`) and paired with a plain-English warning naming the atom, nucleus, and reason.

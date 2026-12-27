@@ -24,7 +24,7 @@ pub const KNOWN_MODEL_BYTES: &[(&str, u64)] = &[
     ("nmr_gnn_v2.bin", 5_429_070),
     ("nmr_hose_v2.onmr", 2_003_464),
     ("nmr_train_scaffolds_v2.bin", 59_872),
-    ("nmr_familiarity_v1.bin", 171_280),
+    ("nmr_familiarity_v1.bin", 201_562),
     ("nmr_gnn_19f_v1.bin", 1_637_213),
     ("nmr_gnn_31p_v1.bin", 1_208_859),
     ("nmr_gnn_11b_v1.bin", 924_442),
@@ -1563,7 +1563,7 @@ mod tests {
         );
         assert_eq!(
             known_model_uncompressed_bytes("nmr_familiarity_v1.bin"),
-            Some(171_280)
+            Some(201_562)
         );
         assert_eq!(
             short_failure_summary(WebModelKey::Familiarity, "HTTP 404"),

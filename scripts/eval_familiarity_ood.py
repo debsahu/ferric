@@ -82,8 +82,11 @@ def load_eval(nuc: str):
     return rows
 
 
-def load_counts(nuc: str):
-    path = DEV_DIR / f"counts_{nuc}.tsv"
+def load_counts(nuc: str, full: bool = False):
+    prefix = "counts_full" if full else "counts"
+    path = DEV_DIR / f"{prefix}_{nuc}.tsv"
+    if full and not path.exists():
+        path = DEV_DIR / f"counts_{nuc}.tsv"
     r0, r1, r2 = {}, {}, {}
     with open(path, "r", encoding="utf-8") as f:
         reader = csv.DictReader(f, delimiter="\t")
@@ -272,20 +275,25 @@ def encode_table(method_id, entries):
 def main():
     report = {
         "firewall_note": (
-            "Dev-only evaluation: 1H/13C from corpus_firewalled.jsonl split by "
-            "p37_3d_{train,val}_ik14.txt; 19F/31P/11B/29Si from nmrexp_v0221/train_*.jsonl "
-            "split 80/20 by Murcko scaffold hash. Holdout C, Set A, Set B, Google-20 untouched."
+            "Dev-only evaluation: 1H/13C from corpus_firewalled.jsonl excluding "
+            "all_eval_forbidden_r5_ik14.txt, split 85/15 by Murcko scaffold (ACYCLIC/empty/UNKNOWN "
+            "split by inchikey14); 19F/31P/11B/29Si from nmrexp_v0221/train_*.jsonl split 80/20 "
+            "by Murcko scaffold (ACYCLIC/empty/UNKNOWN split by inchikey14). OOD metrics evaluated "
+            "strictly on dev-train vs dev-val; final shipped table encoded from full firewalled "
+            "training counts (zero overlap with Holdout C, Holdout D, Dev Unseen, Set A/A2, Set B, Google-20)."
         ),
         "nuclei": {},
     }
 
     raw_tables = {}
+    full_tables = {}
     chosen_params = {}
 
     for nuc_id, nuc, max_sigma in NUCLEI:
         rows = load_eval(nuc)
-        r0, r1, r2 = load_counts(nuc)
+        r0, r1, r2 = load_counts(nuc, full=False)
         raw_tables[nuc] = (r0, r1, r2)
+        full_tables[nuc] = load_counts(nuc, full=True)
 
         # Binary labels:
         # 1) under-covered error: |y - mu| > 2 * sigma_pred
@@ -443,7 +451,7 @@ def main():
     entries = []
     for nuc_id, nuc, _ in NUCLEI:
         p = chosen_params[nuc]
-        r0, r1, r2 = raw_tables[nuc]
+        r0, r1, r2 = full_tables[nuc]
         r2_keep = dict(r2) if p["min_r2"] > 0 else {h: c for h, c in r2.items() if c >= 5}
         entries.append({
             "nuc_id": nuc_id,
@@ -465,7 +473,7 @@ def main():
         for e in entries:
             if e["min_r2"] > 0:
                 continue
-            _, _, r2_full = raw_tables[e["nuc"]]
+            _, _, r2_full = full_tables[e["nuc"]]
             e["r2"] = {h: c for h, c in r2_full.items() if c >= min_r2_count}
     if total_size(entries) > target_bytes:
         for e in entries:

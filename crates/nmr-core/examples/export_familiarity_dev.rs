@@ -2,11 +2,17 @@
 //! across all 6 nuclei (`1H`, `13C`, `19F`, `31P`, `11B`, `29Si`).
 //!
 //! Strictly obeys the Phase 37 firewall:
-//! - `1H`/`13C`: reads `corpus_firewalled.jsonl` filtered strictly by
-//!   `p37_3d_train_ik14.txt` (dev-train) and `p37_3d_val_ik14.txt` (dev-val).
+//! - `1H`/`13C`: reads `corpus_firewalled.jsonl` filtered strictly to exclude
+//!   `all_eval_forbidden_r5_ik14.txt` (zero overlap with Holdout C, Holdout D,
+//!   Dev Unseen, Set A, Set A2-350, Set B, Google-20, or `test_300_checked`),
+//!   split deterministically 85/15 by Murcko scaffold hash (splitting `ACYCLIC`
+//!   / empty / `UNKNOWN` by `inchikey14` so acyclic molecules appear in train).
 //! - `19F`/`31P`/`11B`/`29Si`: reads `train_{19F,31P,11B,29Si}.jsonl` split
-//!   deterministically by Murcko scaffold hash (`fnv1a64(scaffold) % 5 == 0` -> dev-val).
-//! - Never reads Holdout C, Set A, Set B, Google-20, or `test_*_50.jsonl`.
+//!   deterministically 80/20 by Murcko scaffold hash (splitting `ACYCLIC` /
+//!   empty / `UNKNOWN` by `inchikey14`).
+//! - Exports BOTH dev-train-only (`counts_*.tsv`) for leak-free evaluation AND
+//!   full firewalled training counts (`counts_full_*.tsv`) for the shipped table.
+//! - Never reads Holdout C, Holdout D, Dev Unseen, Set A, Set A2, Set B, Google-20, or `test_*_50.jsonl`.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, File};
@@ -104,18 +110,31 @@ fn sanitize_tsv(s: &str) -> String {
     s.replace(['\t', '\n', '\r'], " ")
 }
 
+fn split_key_for_scaffold<'a>(scaffold: &'a str, inchikey14: &'a str) -> &'a str {
+    let sc = scaffold.trim();
+    if sc.is_empty() || sc.eq_ignore_ascii_case("ACYCLIC") || sc.eq_ignore_ascii_case("UNKNOWN") {
+        inchikey14
+    } else {
+        sc
+    }
+}
+
 fn process_c13_h1(out_dir: &Path) {
     let base = Path::new("/Users/debsahu/Workspace/nmr_software/data/private");
-    let train_set = load_ik14_set(&base.join("p37_eval/ik14_lists/p37_3d_train_ik14.txt"));
-    let val_set = load_ik14_set(&base.join("p37_eval/ik14_lists/p37_3d_val_ik14.txt"));
+    let forbidden =
+        load_ik14_set(&base.join("p37_eval/ik14_lists_v2/all_eval_forbidden_r5_ik14.txt"));
     let corpus_path = base.join("p37_3d_training/corpus_firewalled.jsonl");
 
-    // 1. Collect support counts on 100% of dev-train, store val rows for GNN evaluation.
+    // 1. Collect dev-train counts (for leak-free eval) AND full firewalled train counts (for shipped table).
     let mut c_r0: HashMap<u32, u32> = HashMap::new();
     let mut c_r1: HashMap<u32, u32> = HashMap::new();
     let mut c_r2: HashMap<u32, u32> = HashMap::new();
     let mut c_r0_d: HashMap<u32, String> = HashMap::new();
     let mut c_r1_d: HashMap<u32, String> = HashMap::new();
+
+    let mut c_full_r0: HashMap<u32, u32> = HashMap::new();
+    let mut c_full_r1: HashMap<u32, u32> = HashMap::new();
+    let mut c_full_r2: HashMap<u32, u32> = HashMap::new();
 
     let mut h_r0: HashMap<u32, u32> = HashMap::new();
     let mut h_r1: HashMap<u32, u32> = HashMap::new();
@@ -123,10 +142,15 @@ fn process_c13_h1(out_dir: &Path) {
     let mut h_r0_d: HashMap<u32, String> = HashMap::new();
     let mut h_r1_d: HashMap<u32, String> = HashMap::new();
 
+    let mut h_full_r0: HashMap<u32, u32> = HashMap::new();
+    let mut h_full_r1: HashMap<u32, u32> = HashMap::new();
+    let mut h_full_r2: HashMap<u32, u32> = HashMap::new();
+
     type ValRowEntry = (CorpusRow, AnalytMol, Vec<(u32, u32, u32, usize)>);
     let mut val_rows: Vec<ValRowEntry> = Vec::new();
     let mut n_train = 0usize;
     let mut n_val_all = 0usize;
+    let mut n_excluded = 0usize;
 
     let reader = BufReader::new(File::open(&corpus_path).expect("open corpus"));
     for line in reader.lines() {
@@ -134,16 +158,42 @@ fn process_c13_h1(out_dir: &Path) {
         let Ok(row) = serde_json::from_str::<CorpusRow>(&line) else {
             continue;
         };
-        let is_train = train_set.contains(&row.inchikey14);
-        let is_val = !is_train && val_set.contains(&row.inchikey14);
-        if !is_train && !is_val {
+        if forbidden.contains(&row.inchikey14) {
+            n_excluded += 1;
             continue;
         }
+        let fallback_key = if row.inchikey14.is_empty() {
+            &row.smiles
+        } else {
+            &row.inchikey14
+        };
+        let skey = split_key_for_scaffold(&row.scaffold, fallback_key);
+        let is_val = (fnv1a64(skey) % 100) < 15;
+        let is_train = !is_val;
         let Ok(mol) = AnalytMol::from_smiles(&row.smiles) else {
             continue;
         };
         let env = perceive_topological_env(&mol);
         let hashes = compute_env_hashes_all(&env);
+
+        for k_str in row.c13_by_heavy.keys() {
+            if let Ok(hi) = k_str.parse::<usize>() {
+                if let Some(eh) = hashes.get(hi) {
+                    *c_full_r0.entry(eh.r0).or_insert(0) += 1;
+                    *c_full_r1.entry(eh.r1).or_insert(0) += 1;
+                    *c_full_r2.entry(eh.r2).or_insert(0) += 1;
+                }
+            }
+        }
+        for k_str in row.h1_by_heavy.keys() {
+            if let Ok(hi) = k_str.parse::<usize>() {
+                if let Some(eh) = hashes.get(hi) {
+                    *h_full_r0.entry(eh.r0).or_insert(0) += 1;
+                    *h_full_r1.entry(eh.r1).or_insert(0) += 1;
+                    *h_full_r2.entry(eh.r2).or_insert(0) += 1;
+                }
+            }
+        }
 
         if is_train {
             n_train += 1;
@@ -226,15 +276,37 @@ fn process_c13_h1(out_dir: &Path) {
         &h_r0_d,
         &h_r1_d,
     );
+    write_counts(
+        &out_dir.join("counts_full_13C.tsv"),
+        &c_full_r0,
+        &c_full_r1,
+        &c_full_r2,
+        &c_r0_d,
+        &c_r1_d,
+    );
+    write_counts(
+        &out_dir.join("counts_full_1H.tsv"),
+        &h_full_r0,
+        &h_full_r1,
+        &h_full_r2,
+        &h_r0_d,
+        &h_r1_d,
+    );
     println!(
-        "[13C/1H] train_mols={n_train}, val_mols={n_val_all}, eval_selected={}; unique r0/r1/r2: 13C=({}/{}/{}), 1H=({}/{}/{})",
+        "[13C/1H] train_mols={n_train}, val_mols={n_val_all}, excluded_forbidden={n_excluded}, eval_selected={}; dev r0/r1/r2: 13C=({}/{}/{}), 1H=({}/{}/{}); full r0/r1/r2: 13C=({}/{}/{}), 1H=({}/{}/{})",
         val_rows.len(),
         c_r0.len(),
         c_r1.len(),
         c_r2.len(),
         h_r0.len(),
         h_r1.len(),
-        h_r2.len()
+        h_r2.len(),
+        c_full_r0.len(),
+        c_full_r1.len(),
+        c_full_r2.len(),
+        h_full_r0.len(),
+        h_full_r1.len(),
+        h_full_r2.len()
     );
 
     let gnn = embedded_gnn_ensemble().expect("embedded gnn v2");
@@ -370,6 +442,10 @@ fn process_hetero(
     let mut r0_d: HashMap<u32, String> = HashMap::new();
     let mut r1_d: HashMap<u32, String> = HashMap::new();
 
+    let mut full_r0: HashMap<u32, u32> = HashMap::new();
+    let mut full_r1: HashMap<u32, u32> = HashMap::new();
+    let mut full_r2: HashMap<u32, u32> = HashMap::new();
+
     let mut train_rows = 0usize;
     let mut val_rows_all: Vec<HeteroRow> = Vec::new();
     let reader = BufReader::new(File::open(&path).expect("open hetero jsonl"));
@@ -378,11 +454,13 @@ fn process_hetero(
         let Ok(row) = serde_json::from_str::<HeteroRow>(&line) else {
             continue;
         };
-        let is_val = fnv1a64(&row.scaffold).is_multiple_of(5);
-        if is_val {
-            val_rows_all.push(row);
-            continue;
-        }
+        let fallback_key = if row.inchikey14.is_empty() {
+            &row.smiles
+        } else {
+            &row.inchikey14
+        };
+        let skey = split_key_for_scaffold(&row.scaffold, fallback_key);
+        let is_val = fnv1a64(skey).is_multiple_of(5);
         let Ok(mol) = AnalytMol::from_smiles(&row.smiles) else {
             continue;
         };
@@ -399,10 +477,17 @@ fn process_hetero(
         if target_hi.is_empty() || sym_classes.len() != 1 {
             continue;
         }
-        train_rows += 1;
-        // Count once per distinct single-env molecule observation.
         let hi = target_hi[0];
         let eh = hashes[hi];
+        *full_r0.entry(eh.r0).or_insert(0) += 1;
+        *full_r1.entry(eh.r1).or_insert(0) += 1;
+        *full_r2.entry(eh.r2).or_insert(0) += 1;
+        if is_val {
+            val_rows_all.push(row);
+            continue;
+        }
+        train_rows += 1;
+        // Count once per distinct single-env molecule observation.
         *r0.entry(eh.r0).or_insert(0) += 1;
         *r1.entry(eh.r1).or_insert(0) += 1;
         *r2.entry(eh.r2).or_insert(0) += 1;
@@ -421,12 +506,23 @@ fn process_hetero(
         &r0_d,
         &r1_d,
     );
+    write_counts(
+        &out_dir.join(format!("counts_full_{label}.tsv")),
+        &full_r0,
+        &full_r1,
+        &full_r2,
+        &r0_d,
+        &r1_d,
+    );
     println!(
-        "[{label}] train_rows={train_rows}, val_rows={}; unique r0/r1/r2=({}/{}/{})",
+        "[{label}] train_rows={train_rows}, val_rows={}; dev r0/r1/r2=({}/{}/{}); full r0/r1/r2=({}/{}/{})",
         val_rows_all.len(),
         r0.len(),
         r1.len(),
-        r2.len()
+        r2.len(),
+        full_r0.len(),
+        full_r1.len(),
+        full_r2.len()
     );
 
     // Regression probes: print counts for CH3F, Selectfluor, DAST, Ar-F, CF3 when 19F

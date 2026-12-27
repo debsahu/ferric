@@ -1326,4 +1326,51 @@ mod tests {
             h_fam.len()
         );
     }
+
+    #[cfg(feature = "embedded-models")]
+    #[test]
+    fn common_acyclic_and_aromatic_familiar_vs_exotic_19f_unfamiliar() {
+        let etoh = AnalytMol::from_smiles("CCO").expect("parse ethanol");
+        let etoh_c = assess_molecule_familiarity(&etoh, FamiliarityNucleus::C13);
+        assert!(!etoh_c.is_empty());
+        assert!(
+            etoh_c.iter().all(|af| af.is_familiar),
+            "ethanol 13C must have zero unfamiliar atoms, got: {:?}",
+            etoh_c
+                .iter()
+                .filter(|af| !af.is_familiar)
+                .collect::<Vec<_>>()
+        );
+        // After fixing the ACYCLIC split, ethanol 1H CH2 has genuine training support (>= 1)
+        // even though the dev-val-selected 1H min_r1 threshold is 5.
+        let etoh_h = assess_molecule_familiarity(&etoh, FamiliarityNucleus::H1);
+        assert!(
+            etoh_h.iter().all(|af| af.support_r1 >= 1),
+            "ethanol 1H atoms must have real r1 support after ACYCLIC split fix, got: {etoh_h:?}"
+        );
+
+        let tol = AnalytMol::from_smiles("Cc1ccccc1").expect("parse toluene");
+        for nuc in [FamiliarityNucleus::C13, FamiliarityNucleus::H1] {
+            let res = assess_molecule_familiarity(&tol, nuc);
+            assert!(!res.is_empty(), "toluene {nuc} familiarity list non-empty");
+            assert!(
+                res.iter().all(|af| af.is_familiar),
+                "toluene {nuc} must have zero unfamiliar atoms, got: {:?}",
+                res.iter().filter(|af| !af.is_familiar).collect::<Vec<_>>()
+            );
+        }
+        for (name, smi) in [
+            ("CH3F", "CF"),
+            ("DAST", "CCN(CC)S(F)(F)F"),
+            ("Selectfluor", "F[N+]12CC[N+](CC1)(CC2)CCl"),
+        ] {
+            let mol = AnalytMol::from_smiles(smi).expect("parse exotic 19F molecule");
+            let res = assess_molecule_familiarity(&mol, FamiliarityNucleus::F19);
+            assert!(!res.is_empty(), "{name} 19F familiarity list non-empty");
+            assert!(
+                res.iter().all(|af| !af.is_familiar),
+                "{name} 19F must remain flagged unfamiliar, got: {res:?}"
+            );
+        }
+    }
 }
