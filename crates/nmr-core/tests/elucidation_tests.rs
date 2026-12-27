@@ -1557,3 +1557,377 @@ fn phase38_r2_a3_a4_a5_b4_canonical_dedup_verdict_2d_outlier_and_strict_fields()
         "legacy unknown fields on ObservedCrossPeak2D must deserialize (warned at API boundary)"
     );
 }
+
+#[test]
+fn p38_1d_physics_diastereotopic_ch2_detection_and_scoring() {
+    use nmr_core::chem_analyt::elucidation::{parse_h1_multiplicity, ObservedH1Peak};
+
+    // 1. ACS quintet/pent/pentet/p aliases
+    for raw in ["p", "pent", "pentet", "quint", "quintet", "quin"] {
+        assert_eq!(parse_h1_multiplicity(raw).unwrap().orders, vec![5], "{raw}");
+    }
+
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+
+    // 2. Achiral / symmetric controls must NOT flag CH2 as diastereotopic.
+    for (name, smi) in [
+        ("ethanol", "CCO"),
+        ("ethyl acetate", "CCOC(=O)C"),
+        ("cyclohexane", "C1CCCCC1"),
+    ] {
+        let cand = validate_candidate_smiles(smi, None).unwrap();
+        let sim = simulate_candidate_spectra(&cand, &sim_cfg, None).unwrap();
+        assert!(
+            sim.h1_peaks
+                .iter()
+                .filter(|p| p.group_label == "CH2")
+                .all(|p| !p.diastereotopic),
+            "{name} must have equivalent CH2 protons: {:?}",
+            sim.h1_peaks
+        );
+    }
+
+    // 3. Chiral / ring-face-nonequivalent controls MUST flag diastereotopic CH2.
+    for (name, smi) in [
+        ("2-butanol", "CCC(C)O"),
+        ("methylcyclohexane", "CC1CCCCC1"),
+        ("L-phenylalanine", "N[C@@H](Cc1ccccc1)C(=O)O"),
+    ] {
+        let cand = validate_candidate_smiles(smi, None).unwrap();
+        let sim = simulate_candidate_spectra(&cand, &sim_cfg, None).unwrap();
+        assert!(
+            sim.h1_peaks
+                .iter()
+                .any(|p| p.group_label == "CH2" && p.diastereotopic),
+            "{name} must flag at least one diastereotopic CH2: {:?}",
+            sim.h1_peaks
+        );
+    }
+
+    // Norbornane: C7 bridge (single bridgehead pair) is equivalent, while C2/C3/C5/C6 are diastereotopic.
+    let norb = validate_candidate_smiles("C1CC2CCC1C2", None).unwrap();
+    let norb_sim = simulate_candidate_spectra(&norb, &sim_cfg, None).unwrap();
+    assert!(
+        norb_sim
+            .h1_peaks
+            .iter()
+            .any(|p| p.group_label == "CH2" && p.diastereotopic),
+        "norbornane ring CH2s must be diastereotopic"
+    );
+    assert!(
+        norb_sim
+            .h1_peaks
+            .iter()
+            .any(|p| p.group_label == "CH2" && !p.diastereotopic),
+        "norbornane C7 bridge CH2 must remain equivalent"
+    );
+
+    // 4. Resolved vs unresolved diastereotopic CH2 on 2-butanol.
+    let but_cand = validate_candidate_smiles("CCC(C)O", None).unwrap();
+    let but_sim = simulate_candidate_spectra(&but_cand, &sim_cfg, None).unwrap();
+    let ch2_idx = but_sim
+        .h1_peaks
+        .iter()
+        .position(|p| p.group_label == "CH2" && p.diastereotopic)
+        .unwrap();
+    let ch2_ppm = but_sim.h1_peaks[ch2_idx].shift_ppm;
+
+    // 4a. Unresolved single 2H peak -> 0 missing, 0 spurious, 0.0 integration cost.
+    let mut obs_merged = Vec::new();
+    for (i, p) in but_sim.h1_peaks.iter().enumerate() {
+        if i == ch2_idx {
+            obs_merged.push(ObservedH1Peak {
+                shift_ppm: p.shift_ppm,
+                integral: Some(2.0),
+                multiplicity: None,
+                j_hz: None,
+            });
+        } else {
+            obs_merged.push(ObservedH1Peak {
+                shift_ppm: p.shift_ppm,
+                integral: Some(p.nuclei_count as f64),
+                multiplicity: None,
+                j_hz: None,
+            });
+        }
+    }
+    let sc_merged = score_candidate_against_experiment(
+        &but_cand,
+        &but_sim,
+        &ObservedSpectra {
+            h1_peaks: Some(obs_merged),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let h1_merged = sc_merged
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::H1)
+        .unwrap();
+    assert_eq!(h1_merged.missing_count, 0);
+    assert_eq!(h1_merged.spurious_count, 0);
+    let int_merged = sc_merged
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "h1_integration")
+        .unwrap();
+    assert!(
+        int_merged.raw_cost.abs() < 1e-12,
+        "got {}",
+        int_merged.raw_cost
+    );
+
+    // 4b. Resolved pair of 1H doublets separated by 0.4 ppm with 2J_gem = 13.0 Hz
+    //     -> 0 spurious peaks, exact 0.0 integration cost, and 2J_gem included in J scoring.
+    let mut obs_split = Vec::new();
+    for (i, p) in but_sim.h1_peaks.iter().enumerate() {
+        if i == ch2_idx {
+            obs_split.push(ObservedH1Peak {
+                shift_ppm: ch2_ppm + 0.20,
+                integral: Some(1.0),
+                multiplicity: None,
+                j_hz: Some(vec![13.0]),
+            });
+            obs_split.push(ObservedH1Peak {
+                shift_ppm: ch2_ppm - 0.20,
+                integral: Some(1.0),
+                multiplicity: None,
+                j_hz: Some(vec![13.0]),
+            });
+        } else {
+            obs_split.push(ObservedH1Peak {
+                shift_ppm: p.shift_ppm,
+                integral: Some(p.nuclei_count as f64),
+                multiplicity: None,
+                j_hz: None,
+            });
+        }
+    }
+    let sc_split = score_candidate_against_experiment(
+        &but_cand,
+        &but_sim,
+        &ObservedSpectra {
+            h1_peaks: Some(obs_split),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let h1_split = sc_split
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::H1)
+        .unwrap();
+    assert_eq!(h1_split.missing_count, 0);
+    assert_eq!(
+        h1_split.spurious_count, 0,
+        "resolved diastereotopic CH2 pair must not incur spurious penalty"
+    );
+    let int_split = sc_split
+        .evidence_breakdown
+        .iter()
+        .find(|e| e.evidence_type == "h1_integration")
+        .unwrap();
+    assert!(
+        int_split.raw_cost.abs() < 1e-12,
+        "resolved 1H+1H diastereotopic CH2 must give 0.0 integration cost, got {}",
+        int_split.raw_cost
+    );
+
+    // 5. Achiral symmetric CH2 control (ethanol): extra peak near CH2 STILL pays full 4.0 spurious.
+    let eth = validate_candidate_smiles("CCO", None).unwrap();
+    let eth_sim = simulate_candidate_spectra(&eth, &sim_cfg, None).unwrap();
+    let eth_ch2 = eth_sim
+        .h1_peaks
+        .iter()
+        .find(|p| p.group_label == "CH2")
+        .unwrap();
+    let mut eth_obs: Vec<f64> = eth_sim.h1_peaks.iter().map(|p| p.shift_ppm).collect();
+    eth_obs.push(eth_ch2.shift_ppm + 0.30);
+    let sc_eth = score_candidate_against_experiment(
+        &eth,
+        &eth_sim,
+        &ObservedSpectra {
+            h1_ppm: Some(eth_obs),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let eth_h1 = sc_eth
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::H1)
+        .unwrap();
+    assert_eq!(
+        eth_h1.spurious_count, 1,
+        "achiral ethanol CH2 must NOT absorb an extra peak"
+    );
+    assert!(
+        eth_h1.total_cost >= 3.9,
+        "achiral ethanol spurious peak must pay full ~4.0 penalty, got {}",
+        eth_h1.total_cost
+    );
+}
+
+#[test]
+fn p38_1d_physics_overlap_aware_13c_and_1h_matching() {
+    let sim_cfg = ForwardSimulationConfig::default();
+    let score_cfg = ScoringConfig::default();
+
+    // 1. Coincident 13C pair vs missing carbonyl:
+    // Use toluene (4 distinct aromatic signals + CH3; C-ortho/C-meta are nuclei_count=2).
+    let tol = validate_candidate_smiles("Cc1ccccc1", None).unwrap();
+    let tol_sim = simulate_candidate_spectra(&tol, &sim_cfg, None).unwrap();
+    let mut tol_c13: Vec<f64> = tol_sim.c13_peaks.iter().map(|p| p.shift_ppm).collect();
+
+    // 1a. Drop one of two close aromatic peaks (~0.1-1.0 ppm apart): overlap cost << 4.0.
+    let mut tol_overlap = tol_c13.clone();
+    tol_overlap.sort_by(f64::total_cmp);
+    // Merge the two closest aromatic carbons (at high ppm > 120).
+    let aro: Vec<usize> = (0..tol_overlap.len())
+        .filter(|&i| tol_overlap[i] > 120.0)
+        .collect();
+    assert!(aro.len() >= 2);
+    let mut best_pair = (aro[0], aro[1]);
+    let mut best_gap = f64::INFINITY;
+    for w in aro.windows(2) {
+        let gap = (tol_overlap[w[1]] - tol_overlap[w[0]]).abs();
+        if gap < best_gap {
+            best_gap = gap;
+            best_pair = (w[0], w[1]);
+        }
+    }
+    let merged_ppm = 0.5 * (tol_overlap[best_pair.0] + tol_overlap[best_pair.1]);
+    tol_overlap[best_pair.0] = merged_ppm;
+    tol_overlap.remove(best_pair.1);
+    let sc_ov = score_candidate_against_experiment(
+        &tol,
+        &tol_sim,
+        &ObservedSpectra {
+            c13_ppm: Some(tol_overlap),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let c13_ov = sc_ov
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::C13)
+        .unwrap();
+    assert_eq!(c13_ov.missing_count, 1);
+    assert!(
+        c13_ov.total_cost < 3.0,
+        "coincident 13C pair (gap={best_gap:.2}) should pay overlap cost < 3.0, got {}",
+        c13_ov.total_cost
+    );
+
+    // 1b. Exact 1-to-1 line count still beats the overlapped spectrum (overlap_prior > 0).
+    let sc_exact = score_candidate_against_experiment(
+        &tol,
+        &tol_sim,
+        &ObservedSpectra {
+            c13_ppm: Some(tol_c13.clone()),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let c13_exact = sc_exact
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::C13)
+        .unwrap();
+    assert!(c13_exact.total_cost < c13_ov.total_cost);
+
+    // 1c. Symmetry-split 2C peak (nuclei_count == 2) pays bounded ~1.0 cost,
+    //     while splitting a 1C peak (CH3, nuclei_count == 1) STILL pays full 4.0 spurious penalty.
+    let two_c = tol_sim
+        .c13_peaks
+        .iter()
+        .find(|p| p.nuclei_count >= 2)
+        .expect("toluene has 2C aromatic peaks");
+    let mut tol_split_2c = tol_c13.clone();
+    tol_split_2c.push(two_c.shift_ppm + 0.25);
+    let sc_split2 = score_candidate_against_experiment(
+        &tol,
+        &tol_sim,
+        &ObservedSpectra {
+            c13_ppm: Some(tol_split_2c),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let c13_split2 = sc_split2
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::C13)
+        .unwrap();
+    assert!(
+        c13_split2.total_cost < 2.5,
+        "splitting a 2C symmetry peak should pay overlap cost < 2.5, got {}",
+        c13_split2.total_cost
+    );
+
+    let one_c = tol_sim
+        .c13_peaks
+        .iter()
+        .find(|p| p.nuclei_count == 1 && p.shift_ppm < 50.0)
+        .expect("toluene has 1C methyl peak");
+    tol_c13.push(one_c.shift_ppm + 0.25);
+    let sc_split1 = score_candidate_against_experiment(
+        &tol,
+        &tol_sim,
+        &ObservedSpectra {
+            c13_ppm: Some(tol_c13),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let c13_split1 = sc_split1
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::C13)
+        .unwrap();
+    assert!(
+        c13_split1.total_cost >= 3.9,
+        "splitting a 1C peak must still pay full ~4.0 spurious penalty, got {}",
+        c13_split1.total_cost
+    );
+
+    // 1d. Distant missing carbonyl (ethyl acetate C=O at ~171 ppm dropped) STILL pays full 4.0.
+    let ea = validate_candidate_smiles("CCOC(=O)C", None).unwrap();
+    let ea_sim = simulate_candidate_spectra(&ea, &sim_cfg, None).unwrap();
+    let ea_no_co: Vec<f64> = ea_sim
+        .c13_peaks
+        .iter()
+        .filter(|p| p.shift_ppm < 150.0)
+        .map(|p| p.shift_ppm)
+        .collect();
+    let sc_no_co = score_candidate_against_experiment(
+        &ea,
+        &ea_sim,
+        &ObservedSpectra {
+            c13_ppm: Some(ea_no_co),
+            ..Default::default()
+        },
+        &score_cfg,
+    )
+    .unwrap();
+    let c13_no_co = sc_no_co
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::C13)
+        .unwrap();
+    assert!(
+        c13_no_co.total_cost >= 3.9,
+        "missing isolated carbonyl must still pay full ~4.0 penalty, got {}",
+        c13_no_co.total_cost
+    );
+}

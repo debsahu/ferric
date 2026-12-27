@@ -580,10 +580,19 @@ pub fn parse_h1_multiplicity(raw: &str) -> Result<ParsedMultiplicity, Elucidatio
     let mut orders = Vec::new();
     let mut rest = body;
     while !rest.is_empty() {
-        if let Some(r) = rest.strip_prefix("quint") {
+        if let Some(r) = rest.strip_prefix("quintet") {
+            orders.push(5);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("quint") {
             orders.push(5);
             rest = r;
         } else if let Some(r) = rest.strip_prefix("quin") {
+            orders.push(5);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("pentet") {
+            orders.push(5);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("pent") {
             orders.push(5);
             rest = r;
         } else if let Some(r) = rest.strip_prefix("sext") {
@@ -663,6 +672,11 @@ pub struct SimulatedPeak1D {
     pub broad: bool,
     #[serde(default)]
     pub carbon_type: Option<CarbonType>,
+    /// True when this `CH2` signal sits on a diastereotopic carbon whose two geminal protons
+    /// are symmetry-nonequivalent (chiral neighbor, stereogenic ring face, or rigid cage) and
+    /// may resolve into two `1H` doublets with geminal `2J ~ 12–16 Hz`.
+    #[serde(default)]
+    pub diastereotopic: bool,
 }
 
 /// One simulated 2D NMR correlation cross-peak.
@@ -770,10 +784,40 @@ pub fn simulate_candidate_spectra(
     let h1_pred = predict_nmr_with_options(&candidate.mol, NmrNucleus::H1, solvent, &opts);
     let c13_pred = predict_nmr_with_options(&candidate.mol, NmrNucleus::C13, solvent, &opts);
 
-    let h1_peaks = prediction_to_peaks(&h1_pred, NmrNucleus::H1);
+    let mut h1_peaks = prediction_to_peaks(&h1_pred, NmrNucleus::H1);
     let c13_peaks = prediction_to_peaks(&c13_pred, NmrNucleus::C13);
 
     let (parent_heavy, dist) = heavy_atom_shortest_paths(&candidate.mol);
+
+    // Perceive diastereotopic CH2 geminal-proton nonequivalence via the graph symmetry engine
+    // (skip the symmetry build when the molecule has no eligible CH2 signals).
+    let has_ch2_candidate = h1_peaks.iter().any(|p| {
+        !p.broad
+            && p.group_label == "CH2"
+            && p.nuclei_count >= 2
+            && p.nuclei_count.is_multiple_of(2)
+    });
+    if has_ch2_candidate {
+        if let Some(sym_map) = analyt_mol_to_chem_mol(&candidate.mol)
+            .and_then(|cm| crate::chem_mol::symmetry::build_symmetry_constraint_map(&cm).ok())
+        {
+            for p in &mut h1_peaks {
+                if !p.broad
+                    && p.group_label == "CH2"
+                    && p.nuclei_count >= 2
+                    && p.nuclei_count.is_multiple_of(2)
+                {
+                    let heavies = map_to_heavy_indices(&p.atom_indices, &parent_heavy);
+                    if heavies
+                        .iter()
+                        .any(|&ha| !sym_map.has_equivalent_geminal_protons(ha))
+                    {
+                        p.diastereotopic = true;
+                    }
+                }
+            }
+        }
+    }
 
     // Map each predicted signal to its unique heavy-atom parent indices.
     let h_heavy_sets: Vec<Vec<usize>> = h1_peaks
@@ -1233,6 +1277,161 @@ pub struct OptimalMatchResult {
     pub spurious_obs_indices: Vec<usize>,
     /// Exact global minimum objective value including missing & spurious penalties.
     pub total_cost: f64,
+}
+
+/// Convert an [`AnalytMol`] into a [`crate::chem_mol::Molecule`] preserving exact `0..n` atom
+/// indices for `build_symmetry_constraint_map`. Returns `None` for empty graphs or graphs larger
+/// than [`crate::chem_mol::symmetry::MAX_SYMMETRY_ATOMS`].
+fn analyt_mol_to_chem_mol(mol: &AnalytMol) -> Option<crate::chem_mol::Molecule> {
+    if mol.atoms.is_empty() || mol.atoms.len() > crate::chem_mol::symmetry::MAX_SYMMETRY_ATOMS {
+        return None;
+    }
+    let n = mol.atoms.len();
+    let mut is_arom_atom = vec![false; n];
+    for b in &mol.bonds {
+        if b.aromatic {
+            if b.a < n {
+                is_arom_atom[b.a] = true;
+            }
+            if b.b < n {
+                is_arom_atom[b.b] = true;
+            }
+        }
+    }
+    let mut cm = crate::chem_mol::Molecule::new();
+    cm.atoms.reserve(n);
+    for (i, a) in mol.atoms.iter().enumerate() {
+        let mut ca = crate::chem_mol::Atom::new(&a.element);
+        if let Some(iso) = a.isotope {
+            ca.isotope = Some(iso);
+        }
+        ca.formal_charge = a.formal_charge;
+        ca.explicit_hydrogens = Some(mol.implicit_h_count(i));
+        ca.aromatic = is_arom_atom[i];
+        ca.x = a.x;
+        ca.y = a.y;
+        cm.atoms.push(ca);
+    }
+    cm.bonds.reserve(mol.bonds.len());
+    for b in &mol.bonds {
+        if b.a >= n || b.b >= n || b.a == b.b {
+            continue;
+        }
+        let kind = if b.aromatic {
+            crate::chem_mol::BondKind::Aromatic
+        } else {
+            match b.order {
+                2 => crate::chem_mol::BondKind::Double,
+                3 => crate::chem_mol::BondKind::Triple,
+                _ => crate::chem_mol::BondKind::Single,
+            }
+        };
+        cm.bonds.push(crate::chem_mol::Bond::new(b.a, b.b, kind));
+    }
+    Some(cm)
+}
+
+/// Optimal assignment with explicit per-row missing penalties (reusing Kuhn–Munkres).
+fn hungarian_optimal_match_per_row(
+    cost_matrix: &[Vec<f64>],
+    n_obs: usize,
+    missing_penalties: &[f64],
+    spurious_penalty: f64,
+) -> Result<OptimalMatchResult, ElucidationError> {
+    let n_pred = cost_matrix.len();
+    if missing_penalties.len() != n_pred {
+        return Err(ElucidationError::InvalidInput {
+            message: format!(
+                "missing_penalties length ({}) does not match row count ({n_pred})",
+                missing_penalties.len()
+            ),
+        });
+    }
+    if !spurious_penalty.is_finite() || spurious_penalty < 0.0 {
+        return Err(ElucidationError::InvalidInput {
+            message: "spurious_penalty must be finite and >= 0".to_string(),
+        });
+    }
+    if missing_penalties.iter().any(|&p| !p.is_finite() || p < 0.0) {
+        return Err(ElucidationError::InvalidInput {
+            message: "missing_penalties must be finite and >= 0".to_string(),
+        });
+    }
+    if n_pred == 0 {
+        return Ok(OptimalMatchResult {
+            matched_pairs: Vec::new(),
+            missing_pred_indices: Vec::new(),
+            spurious_obs_indices: (0..n_obs).collect(),
+            total_cost: (n_obs as f64) * spurious_penalty,
+        });
+    }
+    if n_obs == 0 {
+        return Ok(OptimalMatchResult {
+            matched_pairs: Vec::new(),
+            missing_pred_indices: (0..n_pred).collect(),
+            spurious_obs_indices: Vec::new(),
+            total_cost: missing_penalties.iter().sum(),
+        });
+    }
+    for (i, row) in cost_matrix.iter().enumerate() {
+        if row.len() != n_obs {
+            return Err(ElucidationError::InvalidInput {
+                message: format!(
+                    "cost matrix row {i} has length {}, expected {n_obs}",
+                    row.len()
+                ),
+            });
+        }
+        if row.iter().any(|v| !v.is_finite() || *v < 0.0) {
+            return Err(ElucidationError::InvalidInput {
+                message: format!("cost matrix row {i} contains non-finite or negative entry"),
+            });
+        }
+    }
+
+    let dim = n_pred + n_obs;
+    let mut aug = vec![vec![0.0f64; dim]; dim];
+    for (i, row) in cost_matrix.iter().enumerate() {
+        aug[i][..n_obs].copy_from_slice(row);
+        let mp = missing_penalties[i];
+        for cell in &mut aug[i][n_obs..] {
+            *cell = mp;
+        }
+    }
+    for aug_row in &mut aug[n_pred..] {
+        for cell in &mut aug_row[..n_obs] {
+            *cell = spurious_penalty;
+        }
+    }
+
+    let (row_to_col, total_cost) = hungarian_min_cost_assignment(&aug)
+        .map_err(|message| ElucidationError::NumericalError { message })?;
+
+    let mut matched_pairs = Vec::new();
+    let mut missing_pred_indices = Vec::new();
+    let mut obs_matched = vec![false; n_obs];
+
+    for (i, &col) in row_to_col.iter().enumerate().take(n_pred) {
+        if col < n_obs {
+            matched_pairs.push((i, col, cost_matrix[i][col]));
+            obs_matched[col] = true;
+        } else {
+            missing_pred_indices.push(i);
+        }
+    }
+
+    let spurious_obs_indices: Vec<usize> = obs_matched
+        .iter()
+        .enumerate()
+        .filter_map(|(j, &used)| (!used).then_some(j))
+        .collect();
+
+    Ok(OptimalMatchResult {
+        matched_pairs,
+        missing_pred_indices,
+        spurious_obs_indices,
+        total_cost,
+    })
 }
 
 /// Solve the exact minimum-cost bipartite matching problem between `n_pred` predicted peaks
@@ -2542,6 +2741,7 @@ fn prediction_to_peaks(pred: &NmrPrediction, nucleus: NmrNucleus) -> Vec<Simulat
                 j_hz,
                 broad: s.broad,
                 carbon_type,
+                diastereotopic: false,
             }
         })
         .collect();
@@ -2575,6 +2775,13 @@ fn score_h1_integration_evidence(
         .map(|r| r.pred_index)
         .collect();
 
+    let mut match_counts = vec![0usize; pred.len()];
+    for r in residuals {
+        if r.pred_index < match_counts.len() {
+            match_counts[r.pred_index] += 1;
+        }
+    }
+
     let mut ratios = Vec::new();
     let mut eval_pairs: Vec<(usize, usize, f64)> = Vec::new();
     let mut skipped_broad = 0usize;
@@ -2586,7 +2793,12 @@ fn score_h1_integration_evidence(
             skipped_broad += 1;
             continue;
         }
-        let sim_self = pred[r.pred_index].nuclei_count.max(1) as f64;
+        let raw_n = pred[r.pred_index].nuclei_count.max(1);
+        let sim_self = if pred[r.pred_index].diastereotopic && match_counts[r.pred_index] >= 2 {
+            (raw_n / 2).max(1) as f64
+        } else {
+            raw_n as f64
+        };
         ratios.push(integ / sim_self);
         eval_pairs.push((r.pred_index, r.obs_index, integ));
     }
@@ -2610,7 +2822,12 @@ fn score_h1_integration_evidence(
 
     let mut raw_cost = 0.0;
     for &(pi, oi, obs_int) in &eval_pairs {
-        let sim_self = pred[pi].nuclei_count.max(1) as f64;
+        let raw_n = pred[pi].nuclei_count.max(1);
+        let sim_self = if pred[pi].diastereotopic && match_counts[pi] >= 2 {
+            (raw_n / 2).max(1) as f64
+        } else {
+            raw_n as f64
+        };
         let is_mult = obs[oi]
             .multiplicity
             .as_deref()
@@ -2681,18 +2898,31 @@ fn score_h1_multiplicity_evidence(
     let mut raw_cost = 0.0;
     let mut skipped_m = 0usize;
 
+    let mut match_counts = vec![0usize; pred.len()];
+    for r in residuals {
+        if r.pred_index < match_counts.len() {
+            match_counts[r.pred_index] += 1;
+        }
+    }
+
     for r in residuals {
         let Some(ref obs_mult_str) = obs[r.obs_index].multiplicity else {
             continue;
         };
         let obs_m = parse_h1_multiplicity(obs_mult_str)?;
         let p = &pred[r.pred_index];
-        let pred_m = parse_h1_multiplicity(&p.multiplicity).unwrap_or(ParsedMultiplicity {
+        let mut pred_m = parse_h1_multiplicity(&p.multiplicity).unwrap_or(ParsedMultiplicity {
             normalized: "m".to_string(),
             is_multiplet: true,
             is_broad: p.broad,
             orders: Vec::new(),
         });
+        let split_diast = p.diastereotopic && match_counts[r.pred_index] >= 2;
+        if split_diast && !p.broad {
+            // A resolved diastereotopic CH2 proton gains a geminal doublet (2J_gem ~ 12.5 Hz).
+            pred_m.is_multiplet = false;
+            pred_m.orders.push(2);
+        }
         evaluated += 1;
 
         if obs_m.is_multiplet {
@@ -2721,7 +2951,11 @@ fn score_h1_multiplicity_evidence(
             .iter()
             .enumerate()
             .filter_map(|(idx, &ord)| {
-                let j = p.j_hz.get(idx).copied().unwrap_or(7.0);
+                let j = if split_diast && idx == pred_m.orders.len() - 1 {
+                    12.5
+                } else {
+                    p.j_hz.get(idx).copied().unwrap_or(7.0)
+                };
                 (j >= 2.5).then_some(ord)
             })
             .collect();
@@ -2765,6 +2999,13 @@ fn score_h1_j_coupling_evidence(
     let mut evaluated = 0usize;
     let mut raw_cost = 0.0;
 
+    let mut match_counts = vec![0usize; pred.len()];
+    for r in residuals {
+        if r.pred_index < match_counts.len() {
+            match_counts[r.pred_index] += 1;
+        }
+    }
+
     for r in residuals {
         let Some(ref obs_js) = obs[r.obs_index].j_hz else {
             continue;
@@ -2774,7 +3015,15 @@ fn score_h1_j_coupling_evidence(
         }
         evaluated += 1;
         let p = &pred[r.pred_index];
-        let pred_js = &p.j_hz;
+        let mut pred_j_buf;
+        let pred_js: &[f64] = if p.diastereotopic && match_counts[r.pred_index] >= 2 && !p.broad {
+            // Typical sp3 geminal 2J(H,H) ~ 12.5 Hz (Pretsch, Bühlmann & Badertscher 2009 §5.2).
+            pred_j_buf = p.j_hz.clone();
+            pred_j_buf.push(12.5);
+            &pred_j_buf
+        } else {
+            &p.j_hz
+        };
         let mut cost_mat = vec![vec![0.0f64; obs_js.len()]; pred_js.len()];
         for (i, &pj) in pred_js.iter().enumerate() {
             for (j, &oj) in obs_js.iter().enumerate() {
@@ -3018,50 +3267,216 @@ fn score_1d_experiment(
             message: format!("observed {experiment} spectrum contains non-finite ppm value"),
         });
     }
-    let mut cost = vec![vec![0.0f64; obs.len()]; pred.len()];
+
+    // Typical diastereotopic CH2 geminal shift spread (Pretsch et al. 2009 §5.1).
+    const DIAST_GEM_SPREAD_PPM: f64 = 0.35;
+    const DIAST_MAX_WINDOW_PPM: f64 = 1.25;
+    const DIAST_SPLIT_PRIOR: f64 = 0.50;
+    const DIAST_DISTANT_COST: f64 = 1e6;
+
+    // Build primary rows (0..pred.len()) plus optional diastereotopic CH2 partner slots for 1H.
+    let mut cost: Vec<Vec<f64>> = Vec::with_capacity(pred.len());
+    let mut missing_pens: Vec<f64> = Vec::with_capacity(pred.len());
+    let mut row_to_pred: Vec<(usize, bool)> = Vec::with_capacity(pred.len());
+
     for (i, p) in pred.iter().enumerate() {
         let sigma = p.sd_ppm.max(min_sigma);
-        for (j, &o_ppm) in obs.iter().enumerate() {
+        let mut row = Vec::with_capacity(obs.len());
+        for &o_ppm in obs {
             // Use 0.5 * z^2 in Hungarian assignment to match the Gaussian NLL term identically,
             // so outliers with 0.5 * z^2 > missing_penalty + spurious_penalty (e.g. exchangeable
             // OH/NH peaks with z > 4.0) stay cleanly unmatched instead of exploding in NLL.
             let z = (p.shift_ppm - o_ppm).abs() / sigma;
-            cost[i][j] = 0.5 * z * z;
+            row.push(0.5 * z * z);
+        }
+        cost.push(row);
+        missing_pens.push(missing_penalty);
+        row_to_pred.push((i, false));
+    }
+
+    if experiment == ElucidationExperimentKind::H1 {
+        for (i, p) in pred.iter().enumerate() {
+            if !p.diastereotopic {
+                continue;
+            }
+            let sigma = p.sd_ppm.max(min_sigma);
+            let sigma_diast = sigma.hypot(DIAST_GEM_SPREAD_PPM);
+            let mut row = Vec::with_capacity(obs.len());
+            for &o_ppm in obs {
+                let d = (p.shift_ppm - o_ppm).abs();
+                if d <= DIAST_MAX_WINDOW_PPM {
+                    let z_d = d / sigma_diast;
+                    row.push(0.5 * z_d * z_d + (sigma_diast / sigma).ln() + DIAST_SPLIT_PRIOR);
+                } else {
+                    row.push(DIAST_DISTANT_COST);
+                }
+            }
+            cost.push(row);
+            // Unresolved diastereotopic CH2 pays zero missing penalty when the partner slot is unused.
+            missing_pens.push(0.0);
+            row_to_pred.push((i, true));
         }
     }
-    let matched = hungarian_optimal_match(&cost, obs.len(), missing_penalty, spurious_penalty)?;
-    let mut residuals_1d = Vec::with_capacity(matched.matched_pairs.len());
+
+    let matched_raw =
+        hungarian_optimal_match_per_row(&cost, obs.len(), &missing_pens, spurious_penalty)?;
+
+    // Canonicalize so a primary row for `pi` always activates before its partner row.
+    let mut primary_match: Vec<Option<usize>> = vec![None; pred.len()];
+    let mut partner_matches: Vec<(usize, usize)> = Vec::new();
+    for &(ri, oi, _c) in &matched_raw.matched_pairs {
+        let (pi, is_partner) = row_to_pred[ri];
+        if !is_partner {
+            primary_match[pi] = Some(oi);
+        } else {
+            partner_matches.push((pi, oi));
+        }
+    }
+    let mut active_partners: Vec<(usize, usize)> = Vec::new();
+    for (pi, oi) in partner_matches {
+        if primary_match[pi].is_none() {
+            primary_match[pi] = Some(oi);
+        } else {
+            active_partners.push((pi, oi));
+        }
+    }
+
+    let mut residuals_1d = Vec::with_capacity(pred.len() + active_partners.len());
+    let mut missing_pred_indices = Vec::new();
+    let mut obs_matched = vec![false; obs.len()];
     let mut sum_abs = 0.0;
     let mut sum_sq = 0.0;
     let mut max_err = 0.0f64;
     let mut nll = 0.0;
+    let mut adjusted_match_cost = 0.0;
 
-    for &(pi, oi, half_z2) in &matched.matched_pairs {
-        let err = pred[pi].shift_ppm - obs[oi];
+    for (pi, p) in pred.iter().enumerate() {
+        let Some(oi) = primary_match[pi] else {
+            missing_pred_indices.push(pi);
+            continue;
+        };
+        obs_matched[oi] = true;
+        let err = p.shift_ppm - obs[oi];
         let ae = err.abs();
         sum_abs += ae;
         sum_sq += err * err;
         if ae > max_err {
             max_err = ae;
         }
-        // Properly normalized Gaussian NLL (up to constant -0.5*ln(2*pi*min_sigma^2))
-        // so widening uncertainty on an unfamiliar candidate never beats a sharp,
-        // accurate familiar candidate.
-        let sigma = pred[pi].sd_ppm.max(min_sigma);
+        let sigma = p.sd_ppm.max(min_sigma);
         let z = ae / sigma;
+        let half_z2 = 0.5 * z * z;
+        adjusted_match_cost += half_z2;
         nll += half_z2 + (sigma / min_sigma).ln();
         residuals_1d.push(PeakResidual1D {
             pred_index: pi,
             obs_index: oi,
-            group_label: pred[pi].group_label.clone(),
-            pred_ppm: pred[pi].shift_ppm,
+            group_label: p.group_label.clone(),
+            pred_ppm: p.shift_ppm,
             obs_ppm: obs[oi],
             error_ppm: err,
             z_score: z,
         });
     }
-    nll += matched.missing_pred_indices.len() as f64 * missing_penalty
-        + matched.spurious_obs_indices.len() as f64 * spurious_penalty;
+
+    for (pi, oi) in active_partners {
+        obs_matched[oi] = true;
+        let p = &pred[pi];
+        let err = p.shift_ppm - obs[oi];
+        let ae = err.abs();
+        sum_abs += ae;
+        sum_sq += err * err;
+        if ae > max_err {
+            max_err = ae;
+        }
+        let sigma = p.sd_ppm.max(min_sigma);
+        let sigma_diast = sigma.hypot(DIAST_GEM_SPREAD_PPM);
+        let z_d = ae / sigma_diast;
+        let half_zd2 = 0.5 * z_d * z_d;
+        adjusted_match_cost += half_zd2 + (sigma_diast / sigma).ln() + DIAST_SPLIT_PRIOR;
+        nll += half_zd2 + (sigma_diast / min_sigma).ln() + DIAST_SPLIT_PRIOR;
+        residuals_1d.push(PeakResidual1D {
+            pred_index: pi,
+            obs_index: oi,
+            group_label: p.group_label.clone(),
+            pred_ppm: p.shift_ppm,
+            obs_ppm: obs[oi],
+            error_ppm: err,
+            z_score: z_d,
+        });
+    }
+
+    // Overlap-aware post-Hungarian penalty adjustment (smooth, bounded, zero-tuning physics).
+    let spurious_obs_indices = matched_raw.spurious_obs_indices;
+    if experiment == ElucidationExperimentKind::C13 {
+        const C13_OVERLAP_PRIOR: f64 = 1.0;
+        const C13_OVERLAP_SIGMA: f64 = 1.5;
+        const C13_OVERLAP_WINDOW: f64 = 3.0;
+        for &pi in &missing_pred_indices {
+            let p_ppm = pred[pi].shift_ppm;
+            let best_d = obs
+                .iter()
+                .map(|&o| (p_ppm - o).abs())
+                .fold(f64::INFINITY, f64::min);
+            let pen = if best_d <= C13_OVERLAP_WINDOW {
+                missing_penalty.min(C13_OVERLAP_PRIOR + 0.5 * (best_d / C13_OVERLAP_SIGMA).powi(2))
+            } else {
+                missing_penalty
+            };
+            adjusted_match_cost += pen;
+            nll += pen;
+        }
+        let mut used_extra = vec![0usize; pred.len()];
+        for &oi in &spurious_obs_indices {
+            let o_ppm = obs[oi];
+            let best_pred = pred
+                .iter()
+                .enumerate()
+                .filter(|(pi, p)| {
+                    p.nuclei_count >= 2 && used_extra[*pi] < p.nuclei_count.saturating_sub(1)
+                })
+                .map(|(pi, p)| (pi, (p.shift_ppm - o_ppm).abs()))
+                .filter(|&(_, d)| d <= C13_OVERLAP_WINDOW)
+                .min_by(|a, b| a.1.total_cmp(&b.1));
+            let pen = if let Some((pi, best_d)) = best_pred {
+                used_extra[pi] += 1;
+                spurious_penalty.min(C13_OVERLAP_PRIOR + 0.5 * (best_d / C13_OVERLAP_SIGMA).powi(2))
+            } else {
+                spurious_penalty
+            };
+            adjusted_match_cost += pen;
+            nll += pen;
+        }
+    } else if experiment == ElucidationExperimentKind::H1 {
+        const H1_OVERLAP_PRIOR: f64 = 1.5;
+        const H1_OVERLAP_SIGMA: f64 = 0.25;
+        const H1_OVERLAP_WINDOW: f64 = 0.50;
+        for &pi in &missing_pred_indices {
+            let p_ppm = pred[pi].shift_ppm;
+            let best_d = obs
+                .iter()
+                .enumerate()
+                .filter(|&(j, _)| obs_matched[j])
+                .map(|(_, &o)| (p_ppm - o).abs())
+                .fold(f64::INFINITY, f64::min);
+            let pen = if best_d <= H1_OVERLAP_WINDOW {
+                missing_penalty.min(H1_OVERLAP_PRIOR + 0.5 * (best_d / H1_OVERLAP_SIGMA).powi(2))
+            } else {
+                missing_penalty
+            };
+            adjusted_match_cost += pen;
+            nll += pen;
+        }
+        let spur_cost = spurious_obs_indices.len() as f64 * spurious_penalty;
+        adjusted_match_cost += spur_cost;
+        nll += spur_cost;
+    } else {
+        let rem = missing_pred_indices.len() as f64 * missing_penalty
+            + spurious_obs_indices.len() as f64 * spurious_penalty;
+        adjusted_match_cost += rem;
+        nll += rem;
+    }
+
     let mc = residuals_1d.len();
     let mae = if mc > 0 { sum_abs / mc as f64 } else { 0.0 };
     let rmsd = if mc > 0 {
@@ -3073,15 +3488,15 @@ fn score_1d_experiment(
     Ok(ExperimentMatchScore {
         experiment,
         matched_count: mc,
-        missing_count: matched.missing_pred_indices.len(),
-        spurious_count: matched.spurious_obs_indices.len(),
+        missing_count: missing_pred_indices.len(),
+        spurious_count: spurious_obs_indices.len(),
         mae_ppm: mae,
         rmsd_ppm: rmsd,
         max_error_ppm: max_err,
-        total_cost: weight * matched.total_cost,
+        total_cost: weight * adjusted_match_cost,
         log_likelihood: -weight * nll,
-        missing_pred_indices: matched.missing_pred_indices,
-        spurious_obs_indices: matched.spurious_obs_indices,
+        missing_pred_indices,
+        spurious_obs_indices,
         residuals_1d,
         residuals_2d: Vec::new(),
     })
