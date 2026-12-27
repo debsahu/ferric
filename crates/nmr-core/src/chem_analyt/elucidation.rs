@@ -492,11 +492,12 @@ pub struct ParsedMultiplicity {
     pub orders: Vec<usize>,
 }
 
-/// Strictly parse an ACS-style `1H` multiplicity token (`s`, `d`, `t`, `q`, `quin`/`quint`/`p`,
-/// `sext`/`sx`, `sept`/`sp`, `oct`, `non`, compound `dd`/`dt`/`ddt`/etc., `br`/`br s`/`br d`/etc.,
-/// or `m`). Rejects empty or unrecognized strings with [`ElucidationError::InvalidInput`].
+/// Strictly parse an ACS/IUPAC-style `1H` multiplicity token (`s`, `d`, `t`, `q`, `quin`/`quint`/`p`,
+/// `sext`/`sx`/`hex`/`hext`, `sept`/`sp`/`hept`, `oct`, `non`, compound `dd`/`dt`/`ddt`/etc.,
+/// `br`/`br s`/`brs`/`br.s`/`br. s`/`brd`/`brt`/`brq`/`brm`, leading `app`/`ap`, or `m`).
+/// Rejects empty or unrecognized strings with [`ElucidationError::InvalidInput`].
 pub fn parse_h1_multiplicity(raw: &str) -> Result<ParsedMultiplicity, ElucidationError> {
-    let norm = raw
+    let mut norm = raw
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ")
@@ -506,7 +507,14 @@ pub fn parse_h1_multiplicity(raw: &str) -> Result<ParsedMultiplicity, Elucidatio
             message: "empty 1H multiplicity string".to_string(),
         });
     }
-    let (is_broad, body) = if norm == "br" || norm == "broad" {
+    // Strip optional leading apparent qualifier (`app `, `app. `, `ap `, `ap. `).
+    for prefix in ["app. ", "app ", "ap. ", "ap "] {
+        if let Some(rest) = norm.strip_prefix(prefix) {
+            norm = rest.trim().to_string();
+            break;
+        }
+    }
+    let (is_broad, body) = if norm == "br" || norm == "br." || norm == "broad" {
         return Ok(ParsedMultiplicity {
             normalized: "br".to_string(),
             is_multiplet: false,
@@ -514,10 +522,21 @@ pub fn parse_h1_multiplicity(raw: &str) -> Result<ParsedMultiplicity, Elucidatio
             orders: Vec::new(),
         });
     } else if let Some(rest) = norm
-        .strip_prefix("br ")
+        .strip_prefix("br. ")
+        .or_else(|| norm.strip_prefix("br."))
+        .or_else(|| norm.strip_prefix("br "))
         .or_else(|| norm.strip_prefix("broad "))
     {
         (true, rest.trim())
+    } else if let Some(rest) = match norm.as_str() {
+        "brs" => Some("s"),
+        "brd" => Some("d"),
+        "brt" => Some("t"),
+        "brq" => Some("q"),
+        "brm" => Some("m"),
+        _ => None,
+    } {
+        (true, rest)
     } else {
         (false, norm.as_str())
     };
@@ -556,7 +575,16 @@ pub fn parse_h1_multiplicity(raw: &str) -> Result<ParsedMultiplicity, Elucidatio
         } else if let Some(r) = rest.strip_prefix("sext") {
             orders.push(6);
             rest = r;
+        } else if let Some(r) = rest.strip_prefix("hext") {
+            orders.push(6);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("hex") {
+            orders.push(6);
+            rest = r;
         } else if let Some(r) = rest.strip_prefix("sept") {
+            orders.push(7);
+            rest = r;
+        } else if let Some(r) = rest.strip_prefix("hept") {
             orders.push(7);
             rest = r;
         } else if let Some(r) = rest.strip_prefix("oct") {
@@ -2943,7 +2971,11 @@ fn score_1d_experiment(
     for (i, p) in pred.iter().enumerate() {
         let sigma = p.sd_ppm.max(min_sigma);
         for (j, &o_ppm) in obs.iter().enumerate() {
-            cost[i][j] = (p.shift_ppm - o_ppm).abs() / sigma;
+            // Use 0.5 * z^2 in Hungarian assignment to match the Gaussian NLL term identically,
+            // so outliers with 0.5 * z^2 > missing_penalty + spurious_penalty (e.g. exchangeable
+            // OH/NH peaks with z > 4.0) stay cleanly unmatched instead of exploding in NLL.
+            let z = (p.shift_ppm - o_ppm).abs() / sigma;
+            cost[i][j] = 0.5 * z * z;
         }
     }
     let matched = hungarian_optimal_match(&cost, obs.len(), missing_penalty, spurious_penalty)?;
@@ -2953,7 +2985,7 @@ fn score_1d_experiment(
     let mut max_err = 0.0f64;
     let mut nll = 0.0;
 
-    for &(pi, oi, z) in &matched.matched_pairs {
+    for &(pi, oi, half_z2) in &matched.matched_pairs {
         let err = pred[pi].shift_ppm - obs[oi];
         let ae = err.abs();
         sum_abs += ae;
@@ -2965,7 +2997,8 @@ fn score_1d_experiment(
         // so widening uncertainty on an unfamiliar candidate never beats a sharp,
         // accurate familiar candidate.
         let sigma = pred[pi].sd_ppm.max(min_sigma);
-        nll += 0.5 * z * z + (sigma / min_sigma).ln();
+        let z = ae / sigma;
+        nll += half_z2 + (sigma / min_sigma).ln();
         residuals_1d.push(PeakResidual1D {
             pred_index: pi,
             obs_index: oi,

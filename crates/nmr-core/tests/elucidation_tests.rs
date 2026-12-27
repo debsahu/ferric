@@ -1323,3 +1323,79 @@ fn phase38_s3_calibration_metrics_none_of_these_fit_and_beta_override() {
     .unwrap();
     assert!(r_sharp.top_candidate_posterior > r_soft.top_candidate_posterior);
 }
+
+#[test]
+fn commit_a_acs_multiplicity_aliases_and_outlier_nll_bound() {
+    use nmr_core::chem_analyt::elucidation::parse_h1_multiplicity;
+
+    for (raw, exp_broad, exp_mult, exp_orders) in [
+        ("brs", true, false, vec![]),
+        ("br.s", true, false, vec![]),
+        ("br. s", true, false, vec![]),
+        ("br s", true, false, vec![]),
+        ("br", true, false, vec![]),
+        ("brd", true, false, vec![2]),
+        ("brt", true, false, vec![3]),
+        ("brq", true, false, vec![4]),
+        ("brm", true, true, vec![]),
+        ("app t", false, false, vec![3]),
+        ("app d", false, false, vec![2]),
+        ("ap dd", false, false, vec![2, 2]),
+        ("hex", false, false, vec![6]),
+        ("hext", false, false, vec![6]),
+        ("sext", false, false, vec![6]),
+        ("hept", false, false, vec![7]),
+        ("sept", false, false, vec![7]),
+        ("oct", false, false, vec![8]),
+        ("non", false, false, vec![9]),
+    ] {
+        let parsed = parse_h1_multiplicity(raw)
+            .unwrap_or_else(|e| panic!("expected '{raw}' to parse cleanly, got {e}"));
+        assert_eq!(parsed.is_broad, exp_broad, "{raw} is_broad");
+        assert_eq!(parsed.is_multiplet, exp_mult, "{raw} is_multiplet");
+        assert_eq!(parsed.orders, exp_orders, "{raw} orders");
+    }
+
+    for bad in ["", "xyz", "foo", "br foo", "app xyz", "s2", "dx"] {
+        assert!(
+            parse_h1_multiplicity(bad).is_err(),
+            "expected '{bad}' to be rejected"
+        );
+    }
+
+    // Exchangeable/outlier peak with z ~ 7.5 must stay unmatched at miss+spur (8.0),
+    // NOT forced to match and explode to 0.5 * 7.5^2 = 28.125.
+    let cand = validate_candidate_smiles("CCO", None).unwrap();
+    let sim_cfg = ForwardSimulationConfig::default();
+    let sim = simulate_candidate_spectra(&cand, &sim_cfg, None).unwrap();
+    let mut obs_shifts: Vec<f64> = sim.h1_peaks.iter().map(|p| p.shift_ppm).collect();
+    // Push the exchangeable OH proton ~7.5 sigma away from its predicted shift.
+    let oh_idx = sim.h1_peaks.iter().position(|p| p.broad).expect("OH peak");
+    let oh_sigma = sim.h1_peaks[oh_idx].sd_ppm.max(0.25);
+    obs_shifts[oh_idx] += 7.5 * oh_sigma;
+
+    let score_cfg = ScoringConfig::default();
+    let obs = ObservedSpectra {
+        h1_ppm: Some(obs_shifts),
+        ..Default::default()
+    };
+    let sc = score_candidate_against_experiment(&cand, &sim, &obs, &score_cfg).unwrap();
+    let h1_es = sc
+        .experiment_scores
+        .iter()
+        .find(|e| e.experiment == ElucidationExperimentKind::H1)
+        .unwrap();
+    assert_eq!(
+        h1_es.missing_count, 1,
+        "z~7.5 outlier must be left unmatched (missing)"
+    );
+    assert_eq!(
+        h1_es.spurious_count, 1,
+        "z~7.5 outlier must be left unmatched (spurious)"
+    );
+    let nll = -h1_es.log_likelihood / score_cfg.weight_h1;
+    assert!(
+        nll <= 8.0 + 2.0,
+        "outlier NLL must stay bounded near miss+spur=8.0, got {nll}"
+    );
+}

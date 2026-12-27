@@ -174,7 +174,7 @@ def score_1d_nll(
     miss_pen: float = 4.0,
     spur_pen: float = 4.0,
 ) -> float:
-    """Exact parity with elucidation.rs::score_1d_experiment (linear z match, Gaussian NLL)."""
+    """Exact parity with elucidation.rs::score_1d_experiment (0.5 * z^2 match and Gaussian NLL)."""
     np_, no = len(pred_peaks), len(obs_shifts)
     if np_ == 0:
         return no * spur_pen
@@ -185,7 +185,8 @@ def score_1d_nll(
     for i, (sh, sd) in enumerate(pred_peaks):
         sig = max(sd, min_sigma)
         for j, o in enumerate(obs_shifts):
-            aug[i][j] = abs(sh - o) / sig
+            z = abs(sh - o) / sig
+            aug[i][j] = 0.5 * z * z
         for j in range(no, dim):
             aug[i][j] = miss_pen
     for i in range(np_, dim):
@@ -199,8 +200,7 @@ def score_1d_nll(
         if col < no:
             matched_obs[col] = True
             sig = max(pred_peaks[i][1], min_sigma)
-            z = aug[i][col]
-            nll += 0.5 * z * z + math.log(sig / min_sigma)
+            nll += aug[i][col] + math.log(sig / min_sigma)
         else:
             nll += miss_pen
     nll += sum(spur_pen for used in matched_obs if not used)
