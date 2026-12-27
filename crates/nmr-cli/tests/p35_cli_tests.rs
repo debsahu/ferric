@@ -322,7 +322,7 @@ fn test_heteronuclei_cli_predictions_honest_sigma_and_fail_closed_nmrexp_loader(
     let txt = String::from_utf8_lossy(&txt_out.stdout);
     assert!(
         txt.contains(
-            "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)"
+            nmr_core::chem_analyt::heteronuclei_nmrexp::NMREXP_CALIBRATED_UNCERTAINTY_LABEL
         ),
         "missing calibrated GNN uncertainty label in:\n{txt}"
     );

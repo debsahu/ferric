@@ -16,21 +16,33 @@ Implemented exclusively from peer-reviewed methods and public chemical constants
 - Nocedal, J., *Math. Comp.* **1980**, 35, 773–782 (L-BFGS minimization).
 
 ### 1.2 Capabilities & Interfaces
-- Deterministic seeded distance-geometry embedding, chiral volume and planar restraints, L-BFGS force-field minimization, quaternion Kabsch RMSD deduplication, Boltzmann weighting (`298.15 K`, Kish `N_eff`), automatic `AromaticRing3D` / `AnisotropicGroup3D` detection, and SDF/XYZ export.
+- Deterministic seeded (`seed = 42` default across library, CLI, MCP, Python, and GUI) distance-geometry embedding, real CIP ligand ranking (`rank_cip_ligands_full`) for tetrahedral `R`/`S`, 3-coordinate pyramidal `S`/`P` (e.g. sulfoxides, preserving `@`/`@@` in `to_smiles()`), and `E`/`Z` double bonds (incl. oximes and tetrasubstituted alkenes), mandatory post-generation 3D stereo verification (`verify_output_stereo_3d`, dropping mismatches and failing closed if 0 survive), RMS-gradient-converged L-BFGS (`rms_grad <= 0.05 kcal/(mol·Å)`, counting only truly converged attempts), quaternion Kabsch RMSD deduplication, Boltzmann weighting (`298.15 K`, Kish `N_eff`), V2000 `"3D"` header (`cols 20..22`, RDKit `Is3D() == True`), `M  ISO` isotope preservation (`[2H]`/`[3H]`/`[13C]`), automatic `AromaticRing3D` / `AnisotropicGroup3D` detection, and SDF/XYZ export.
 - `wasm32-unknown-unknown` clean; exposed via:
-  - CLI: `ferric conformers` (`--smiles` / `--input`, `--n-conformers`, `--seed`, `--temp-k`, `--format sdf|xyz|json`, `--out`)
+  - CLI: `ferric conformers` (`--smiles` / `--input`, `--n-conformers`, `--max-attempts` capped `1..=256`, `--seed 42`, `--temp-k`, `--format sdf|xyz|json`, `--out`)
   - Python (`nmr-py`): `generate_conformers(smiles, n_conformers=8, seed=42, temperature_k=298.15, ...)`
   - MCP (`nmr-core::mcp`): `generate_3d_conformers` (read-only, zero host paths)
-  - GUI (`nmr-gui`): `"Generate 3D Conformers (SDF/XYZ)"` action in `File` menu and `Inspector` drawer with modal summary and SDF/XYZ copy/save.
+  - GUI (`nmr-gui`): `"Generate 3D Conformers (SDF/XYZ)"` action in `File` menu and `Inspector` drawer (clearing stale results on molecule change and titling SDF from the active molecule's IUPAC name or Hill formula).
 
-### 1.3 Independent Geometry Benchmark & Known Limitations
-- **53-molecule benchmark vs reference ETKDGv3+MMFF94 geometries:** `53/53` (`100.0%`) success, bond-length MAE `0.00994 Å` (p95 `0.02811 Å`, max `0.0888 Å`), bond-angle MAE `2.24°` (p95 `7.802°`), aromatic ring planarity mean `0.01037 Å`, global min non-bonded distance `2.073 Å`, chiral retention `19/19` (`100.0%`), `E/Z` retention `4/4` (`100.0%`), `18.37 ms/mol` single-threaded batch mean (ibuprofen 8-conformer solo latency `< 50 ms`).
-- **Known limitation (isotope heavy-atom indexing):** In `Set A2-350` failure accounting, `8/350` pairs failed with `length mismatch in heavy_to_3d` on explicit deuterium (`[2H]`) and tritium (`[3H]`) isotopologues (e.g., `expected 19, got 18` when hydrogen isotopes are treated as heavy atoms in one graph builder and explicit hydrogens in the other). Additionally `2/350` `Set A2` pairs (bulky TBS-protected polyenes/macrocycles) and `6/453` `Holdout D` molecules failed conformer convergence within the attempt cap.
+### 1.3 External RDKit Referee Benchmark & Physical Energy Verification (`scripts/bench_conformers_3d.py`)
+- **Geometry & stereo benchmark:** `53/53` (`100.0%`) geometry success vs ETKDGv3+MMFF94 (`0.00994 Å` bond MAE, `2.24°` angle MAE, `0.01037 Å` ring planarity, `2.073 Å` min non-bonded); R2 `27`-molecule stereo suite (`chiral`, `E`/`Z`, tetrasubstituted alkenes, oximes, sulfoxides, pyramidal phosphines) passes across seeds `[1, 42, 99]`, plus 2D/3D `.mol` inputs, `[2H]`/`[13C]` isotopes, and `Is3D() == True`. Note: RDKit's legacy CIP disagrees with IUPAC 2013 on `C[S@@](=O)c1ccccc1` (`legacy=S`, `IUPAC2013=R`); FERRIC's 3D signed volume and RDKit `useLegacyImplementation=False` agree (`C[S@@](=O)c1ccccc1` → `R`, `C[S@](=O)c1ccccc1` → `S`).
+- **6/6 physical energy cases (`VERDICT_R1` H3, `rms_grad <= 0.05 kcal/(mol·Å)`):**
+
+| Molecule | Metric | Target Range | FERRIC `ΔE` (kcal/mol) | RDKit MMFF94 on FERRIC geoms |
+|---|---|---|---:|---:|
+| N-methylacetamide | cis − trans | `+2.0 .. +3.5` | **`+2.739`** | `+1.954` |
+| Methyl acetate | E − Z | `+5.0 .. +9.0` | **`+7.319`** | `+7.821` |
+| Butane | gauche − anti | `+0.6 .. +1.2` | **`+0.734`** | `+0.827` |
+| Cyclohexane | chair spread | `< 0.02` | **`0.00023`** | — (`24/24` conv) |
+| Methylcyclohexane | axial − equatorial | `+1.4 .. +2.0` | **`+1.414`** | `+1.416` |
+| t-Butylcyclohexane | axial − equatorial | `+4.0 .. +6.0` | **`+5.817`** | `+6.694` |
+
+- **Flexible ensemble diversity (`n_conformers=8, max_attempts=24, seed=42`):** `24/24` converged on all 8 targets (`icosane 8/8`, `dodecane 8/8`, `ibuprofen 8/8` [`44.86 ms` release], `lidocaine 8/8`, `atropine 8/8`, `quinine 6/8`, `penicillin_g 8/8`, `cholesterol 3/8`).
+- **Data-hygiene note (`test_300`):** While `v2` 3D train/val sets have `0` overlap with `test_300_checked`, **3 of the 300 `test_300` molecules appear in the shipped `v0.24.1` 2D/HOSE key list**; note this caveat whenever `2D` `test_300` accuracy is quoted.
 
 ## 2. Per-Atom Unfamiliar-Chemistry Check (`crates/nmr-core/src/chem_analyt/familiarity.rs`, `REQUEST_02`)
 
 ### 2.1 Method & Packaging
-- Compact binary support table `crates/nmr-core/data/nmr_familiarity_v1.bin` (`FAMV0001`, `201,562` bytes / `196.84 KiB`), storing training environment hashes at radii `r0`, `r1`, and `r2` across all six nuclei (`1H`, `13C`, `19F`, `31P`, `11B`, `29Si`). Development OOD calibration splits `ACYCLIC` / empty / `UNKNOWN` scaffolds by `InChIKey-14` (preventing acyclic molecules such as ethanol from being excluded from dev-train), and the shipped table encodes full firewalled training counts (zero overlap with `all_eval_forbidden_r5_ik14.txt`).
+- Compact binary table `crates/nmr-core/data/nmr_familiarity_v1.bin` (`FAMV0001`, `6,718` bytes / `6.56 KiB`, SHA-256 `7801a3b908e86fb709b625ebe4fe97effd37dbadd86c94aa37de52af41fa0dad`). Following `VERDICT_R1` (`H5`/`H6`), `1H`/`13C` were evaluated strictly on zero-leakage `dev_unseen_v2.jsonl` (`521` mols) with no forced `1.5×` floor and **zero widening where raw `2σ` coverage is already `>= 95%`**. Because neither support nor ensemble disagreement beat chance for `1H`/`13C` (`1H` support AUROC `0.4763`, `13C` support AUROC `0.4459`, `ep_ratio` CI `[0.501, 0.579]`), `1H`/`13C` familiarity warnings and widening are **disabled**, eliminating false flags on everyday molecules (ethanol, methanol, alanine, etc.). `11B` (raw `2σ` `99.15%`, AUROC `0.4673`) is likewise not widened. Active checks run strictly where evidence supports them: **`19F`** (local support `min=(1,5,1)`, `5.70×` error inflation, raw `2σ` `90.91% → 100.0%` at `2.5×`, catching `CH3F`/`Selectfluor`/`DAST`), **`31P`** (ensemble disagreement `ep_abs > 2.4893 ppm`, AUROC `0.5836`, `35.34×` inflation, raw `2σ` `90.14% → 95.77%` at `2.0×`), and **`29Si`** (`insufficient_data` notice only, `n=210 < 500`, raw `2σ` `97.85%`, zero `"0 training examples"` confusion on `TMS`).
 - **Strict invariant:** never alters predicted `shift_ppm`. When an atom falls outside training support, it widens `sd_ppm` by the calibrated nucleus multiplier and replaces any `"calibrated"` label with a plain unfamiliar-chemistry warning.
 - Wired into `nmr_predict.rs`, `heteronuclei_nmrexp.rs`, and `elucidation.rs` (normalized Gaussian NLL including `+ ln(sigma / min_sigma)` so high-uncertainty unfamiliar decoys cannot outrank accurate familiar candidates).
 - **WASM lazy-loading:** `nmr_familiarity_v1.bin` is staged in `models/manifest.json` (`build_web_demo.sh`) and loaded lazily via `WebModelKey::Familiarity` (`web_models.rs`). It is **not** embedded in `ferric_gui_bg.wasm`.
@@ -38,14 +50,14 @@ Implemented exclusively from peer-reviewed methods and public chemical constants
 
 ### 2.2 Development-Set Calibration Summary (`request02_familiarity_dev_report.json`)
 
-| Nucleus | Eval Atoms | Familiar | Unfamiliar | FP Rate (`r1 >= 20`) | Error Inflation | `σ` Multiplier | Status |
-|---|---:|---:|---:|---:|---:|---:|---|
-| `¹H` | `8,740` | `8,472` | `268` | `0.00%` | `1.43×` | `1.5×` | active |
-| `¹³C` | `25,553` | `25,365` | `188` | `0.00%` | `1.42×` | `1.5×` | active |
-| `¹⁹F` | `3,018` | `2,985` | `33` | `0.70%` | **`5.70×`** | `2.5×` | active |
-| `³¹P` | `3,527` | `3,240` | `287` | `0.00%` | `2.24×` | `1.5×` | active |
-| `¹¹B` | `1,541` | `1,424` | `117` | `0.00%` | `1.25×` | `1.5×` | active |
-| `²⁹Si` | `210` | `117` | `93` | `0.00%` | `1.51×` | `1.5×` | `insufficient_data` |
+| Nucleus | Eval Split (Atoms) | Support `AUROC(\|e\|>2σ)` | `ep_abs` `AUROC(\|e\|>2σ)` | Flagged (%) | Error Inflation | Raw `2σ` (Flagged) | Widened `2σ` | Mult | Status |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---|
+| `¹H` | `dev_unseen_v2` (`3,940`) | `0.4763` | `0.4691` | `1.09%` | `2.81×` | `93.0%` | — | `1.0×` | disabled (≤ chance) |
+| `¹³C` | `dev_unseen_v2` (`5,692`) | `0.4459` | `0.5094` | `0.83%` | `3.04×` | `91.5%` | — | `1.0×` | disabled (≤ chance) |
+| `¹⁹F` | `nmrexp` val (`3,018`) | `0.4906` (`raw>2med: 0.668`) | `0.4666` | `1.09%` | **`5.70×`** | `90.91%` | **`100.0%`** | **`2.5×`** | active (`support_r0_r1_r2`) |
+| `³¹P` | `nmrexp` val (`3,527`) | `0.4514` | **`0.5836`** | `2.01%` | **`35.34×`** | `90.14%` | **`95.77%`** | **`2.0×`** | active (`epistemic_abs_q98`) |
+| `¹¹B` | `nmrexp` val (`1,541`) | `0.4673` | `0.4893` | `7.59%` | `1.25×` | `99.15%` | — | `1.0×` | disabled (already ≥ 95%) |
+| `²⁹Si` | `nmrexp` val (`210`) | `0.4539` | `0.7614` | `44.3%` | `1.51×` | `97.85%` | — | `1.0×` | `insufficient_data` notice |
 
 ## 3. Experimental `FNMR3D01` Codec (`crates/nmr-core/src/chem_analyt/conformer_gnn_3d.rs`) & Honest Promotion Decision
 

@@ -4406,7 +4406,7 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
     assert_eq!(hsc["uncertainty_calibrated"], true);
     assert_eq!(
         hsc["uncertainty_label"],
-        "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)"
+        nmr_core::chem_analyt::heteronuclei_nmrexp::NMREXP_CALIBRATED_UNCERTAINTY_LABEL
     );
     assert_eq!(hsc["solvent_bucket"], "CDCl3");
     assert_eq!(hsc["prediction_count"], 3);

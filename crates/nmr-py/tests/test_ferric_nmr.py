@@ -62,11 +62,11 @@ def test_predict_heteronucleus_shifts():
     assert phf[0]["unfamiliar"] is False
     assert phf[0]["is_familiar"] is True
 
-    # Small-molecule prediction exposes familiarity & warning fields
+    # Small-molecule 1H/13C familiarity is disabled (did not beat chance on dev_unseen_v2)
     tol = ferric_nmr.predict_small_molecule_shifts("Cc1ccccc1", solvent="CDCl3", mode="ensemble")
     assert tol["has_unfamiliar_atoms"] is False
     assert tol["uncertainty_calibrated"] is True
-    assert tol["h1"][0]["familiarity"] is not None
+    assert tol["h1"][0]["familiarity"] is None
     assert tol["h1"][0]["unfamiliar"] is False
 
 
