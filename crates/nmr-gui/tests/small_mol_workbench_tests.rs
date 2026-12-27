@@ -101,6 +101,7 @@ impl ChemBackendAdapter for TestOctetAnalytBackend {
                         source: format!("{:?}", s.source),
                         sphere_level: s.sphere_level,
                         quality,
+                        familiarity: s.familiarity,
                     };
                     (sig, meta)
                 })

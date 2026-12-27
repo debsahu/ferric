@@ -152,6 +152,7 @@ impl ChemBackendAdapter for MockAdapter {
                         source: "ensemble".to_string(),
                         sphere_level: 5,
                         quality: "good".to_string(),
+                        familiarity: None,
                     },
                 )
             })
@@ -166,6 +167,7 @@ impl ChemBackendAdapter for MockAdapter {
                         source: "gnn".to_string(),
                         sphere_level: 4,
                         quality: "good".to_string(),
+                        familiarity: None,
                     },
                 )
             })
