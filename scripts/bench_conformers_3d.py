@@ -516,6 +516,14 @@ def bench_n2_symmetry_dedup(ferric_bin: str) -> dict:
         ("triethylamine", "CCN(CC)CC", None, 5, False),
         ("pentane", "CCCCC", 6, 4, False),
         ("diisopropyl_ether", "CC(C)OC(C)C", None, 5, False),
+        ("tri_t_butylbenzene", "CC(C)(C)c1cc(C(C)(C)C)cc(C(C)(C)C)c1", 2, 2, False),
+        (
+            "Si_SiMe3_4",
+            "C[Si](C)(C)[Si]([Si](C)(C)C)([Si](C)(C)C)[Si](C)(C)C",
+            2,
+            2,
+            False,
+        ),
     ]
     rows = []
     all_ok = True
@@ -642,6 +650,98 @@ def bench_n2_symmetry_dedup(ferric_bin: str) -> dict:
     }
 
 
+def bench_p1_conjugation_limits(ferric_bin: str) -> dict:
+    """Verify R4 P1 cases: aryl esters/carbamates, di-ortho aryl ethers, enones, and enamines."""
+    def _twist(phi: float) -> float:
+        a = abs(phi) % 180.0
+        return min(a, 180.0 - a)
+
+    cases = [
+        ("aspirin", "CC(=O)Oc1ccccc1C(=O)O", "[#6;a]:[#6;a]-[#8;X2]-[#6](=O)", 55.0, 90.0),
+        ("phenyl_benzoate", "O=C(Oc1ccccc1)c1ccccc1", "[#6;a]:[#6;a]-[#8;X2]-[#6](=O)", 55.0, 90.0),
+        ("4-nitrophenyl_acetate", "CC(=O)Oc1ccc([N+](=O)[O-])cc1", "[#6;a]:[#6;a]-[#8;X2]-[#6](=O)", 55.0, 90.0),
+        ("phenyl_N-methylcarbamate", "CNC(=O)Oc1ccccc1", "[#6;a]:[#6;a]-[#8;X2]-[#6](=O)", 55.0, 90.0),
+        ("trimethoprim_mid", "COc1cc(Cc2cnc(N)nc2N)cc(OC)c1OC", "[#6;a]:[#6;a](-[!#1])-[#8;X2]-[CH3]", 60.0, 90.0),
+        ("1,2,3-trimethoxybenzene", "COc1cccc(OC)c1OC", "[#6;a](-[OX2])-[#6;a](-[OX2])-[#6;a](-[OX2])", 60.0, 90.0),
+        ("2,6-dichloroanisole", "COc1c(Cl)cccc1Cl", "[#6;a]:[#6;a]-[#8;X2]-[CH3]", 60.0, 90.0),
+        ("chalcone", "O=C(/C=C/c1ccccc1)c1ccccc1", "[#6]=[#6]-[#6](=O)-[#6]", 0.0, 20.0),
+        ("4-methoxychalcone", "COc1ccc(/C=C/C(=O)c2ccccc2)cc1", "[#6]=[#6]-[#6](=O)-[#6]", 0.0, 20.0),
+        ("N,N-dimethylvinylamine", "CN(C)C=C", "[#6]-[#7](-[#6])-[#6]=[#6]", 0.0, 20.0),
+        ("enaminone", "CN(C)/C=C/C(=O)C", "[#6]-[#7](-[#6])-[#6]=[#6]", 0.0, 20.0),
+    ]
+    rows = []
+    all_ok = True
+    for name, smi, smarts, lo, hi in cases:
+        sdf = run_ferric(ferric_bin, smiles=smi, n_conformers=8, max_attempts=24, seed=42)
+        mols = load_sdf_mols(sdf)
+        if not mols:
+            all_ok = False
+            rows.append({"name": name, "ok": False, "error": "no conformers"})
+            continue
+        m0 = Chem.RemoveHs(Chem.Mol(mols[0]))
+        conf = m0.GetConformer()
+        if name == "trimethoprim_mid":
+            patt = Chem.MolFromSmarts("[#6;a]:[#6;a](:[#6;a](-[#8;X2])):([#8;X2]-[CH3])")
+            # Directly find central OMe bonded to an aromatic C with two substituted ortho neighbors.
+            mid_o = None
+            for a in m0.GetAtoms():
+                if a.GetSymbol() == "O":
+                    nbs = a.GetNeighbors()
+                    ar_nbs = [x for x in nbs if x.GetIsAromatic()]
+                    c_nbs = [x for x in nbs if not x.GetIsAromatic() and x.GetSymbol() == "C"]
+                    if ar_nbs and c_nbs:
+                        ar = ar_nbs[0]
+                        ortho_sub = sum(
+                            1 for nb in ar.GetNeighbors() if nb.GetIsAromatic() and nb.GetDegree() >= 3
+                        )
+                        if ortho_sub >= 2:
+                            ring_nb = [nb for nb in ar.GetNeighbors() if nb.GetIsAromatic()][0]
+                            phi = float(rdMolTransforms.GetDihedralDeg(conf, ring_nb.GetIdx(), ar.GetIdx(), a.GetIdx(), c_nbs[0].GetIdx()))
+                            mid_o = phi
+                            break
+            tw = _twist(mid_o) if mid_o is not None else None
+        elif name == "1,2,3-trimethoxybenzene":
+            tw = None
+            mid_o = None
+            for a in m0.GetAtoms():
+                if a.GetSymbol() == "O":
+                    ar_nbs = [x for x in a.GetNeighbors() if x.GetIsAromatic()]
+                    c_nbs = [x for x in a.GetNeighbors() if not x.GetIsAromatic() and x.GetSymbol() == "C"]
+                    if ar_nbs and c_nbs:
+                        ar = ar_nbs[0]
+                        ortho_sub = sum(
+                            1 for nb in ar.GetNeighbors() if nb.GetIsAromatic() and nb.GetDegree() >= 3
+                        )
+                        if ortho_sub >= 2:
+                            ring_nb = [nb for nb in ar.GetNeighbors() if nb.GetIsAromatic()][0]
+                            mid_o = float(rdMolTransforms.GetDihedralDeg(conf, ring_nb.GetIdx(), ar.GetIdx(), a.GetIdx(), c_nbs[0].GetIdx()))
+                            tw = _twist(mid_o)
+                            break
+        else:
+            patt = Chem.MolFromSmarts(smarts)
+            match = m0.GetSubstructMatch(patt) if patt else ()
+            if len(match) >= 4:
+                mid_o = float(rdMolTransforms.GetDihedralDeg(conf, match[0], match[1], match[2], match[3]))
+                tw = _twist(mid_o)
+            else:
+                mid_o = None
+                tw = None
+        ok = tw is not None and lo <= tw <= hi
+        all_ok = all_ok and ok
+        rows.append(
+            {
+                "name": name,
+                "smiles": smi,
+                "phi_deg": round(mid_o, 2) if mid_o is not None else None,
+                "twist_deg": round(tw, 2) if tw is not None else None,
+                "target": [lo, hi],
+                "kept": len(mols),
+                "ok": ok,
+            }
+        )
+    return {"all_ok": all_ok, "rows": rows}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ferric", default="target/release/ferric", help="Path to ferric binary")
@@ -655,6 +755,7 @@ def main() -> int:
     iso_s = bench_isotopes_and_sulfur_stereo(args.ferric)
     n1 = bench_n1_conjugated_torsions(args.ferric)
     n2 = bench_n2_symmetry_dedup(args.ferric)
+    p1 = bench_p1_conjugation_limits(args.ferric)
 
     report = {
         "geometry_is3d": geom,
@@ -664,6 +765,7 @@ def main() -> int:
         "isotopes_and_sulfur_stereo": iso_s,
         "n1_conjugated_torsions": n1,
         "n2_symmetry_dedup": n2,
+        "p1_conjugation_limits": p1,
     }
     print(json.dumps(report, indent=2))
     if args.json_out is not None:
@@ -676,6 +778,7 @@ def main() -> int:
         or any(not r["ok"] for r in iso_s["sulfur_stereo"])
         or not n1["all_ok"]
         or not n2["all_ok"]
+        or not p1["all_ok"]
     )
     return 1 if failed else 0
 

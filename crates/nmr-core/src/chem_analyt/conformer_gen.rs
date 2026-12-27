@@ -18,18 +18,28 @@
 //!   out-of-plane, and Lennard-Jones 12-6 force-field terms).
 //! - Horn, B. K. P., *J. Opt. Soc. Am. A* **1987**, 4, 629–642
 //!   (closed-form 4×4 quaternion eigensystem for optimal rigid-body RMSD alignment).
-//! - Conjugated planar torsion barriers cited inline by class: Larsen, N. W.,
-//!   *J. Mol. Struct.* **1979**, 51, 175–190 (phenol); Konschin, H., *J. Mol. Struct.*
-//!   **1983**, 92, 173–189 (anisole); Schweig, A. & Thon, N., *Chem. Phys. Lett.*
-//!   **1976**, 38, 482–485 (thioanisole); Lister, D. G. et al., *J. Mol. Struct.*
-//!   **1974**, 23, 253–264 (aniline / N,N-dimethylaniline); Domenicano, A. et al.,
-//!   *J. Am. Chem. Soc.* **1990**, 112, 5728–5732 (nitrobenzene); Grindley, T. B. et al.,
-//!   *J. Chem. Soc., Perkin Trans. 2* **1974**, 276–281 (aryl carbonyls); Wiberg, K. B.
-//!   & Laidig, K. E., *J. Am. Chem. Soc.* **1987**, 109, 5935–5943 (esters & thioesters);
-//!   Owen, N. L. & Sheppard, N., *Trans. Faraday Soc.* **1964**, 60, 634–645 (methyl vinyl
-//!   ether); Hollas, J. M. et al., *J. Mol. Spectrosc.* **1982**, 96, 131–145 (styrene);
+//! - Conjugated torsion geometry preferences (papers establish preferred planar vs
+//!   orthogonal geometries; numerical barrier heights `v_tot` in `build_expanded_mol` are
+//!   empirically fitted to balance this UFF-inspired force field's non-bonded terms):
+//!   Larsen, N. W., *J. Mol. Struct.* **1979**, 51, 175–190 (phenol);
+//!   Seip, H. M. & Seip, R., *Acta Chem. Scand.* **1973**, 27, 4024–4027 and
+//!   Vincent, M. A. & Hillier, I. H., *Chem. Phys.* **1990**, 140, 35–40 (anisole);
+//!   Schweig, A. & Thon, N., *Chem. Phys. Lett.* **1976**, 38, 482–485 (thioanisole);
+//!   Lister, D. G. et al., *J. Mol. Struct.* **1974**, 23, 253–264 (aniline / N,N-dimethylaniline);
+//!   Domenicano, A., Schultz, G., Hargittai, I. et al., *Struct. Chem.* **1990**, 1, 107–122
+//!   (nitrobenzene);
+//!   Grindley, T. B., Katritzky, A. R. & Topsom, R. D., *J. Chem. Soc., Perkin Trans. 2*
+//!   **1974**, 289–293 (aryl carbonyls & monosubstituted benzene rotational barriers);
+//!   Wiberg, K. B. & Laidig, K. E., *J. Am. Chem. Soc.* **1987**, 109, 5935–5943
+//!   (esters & thioesters);
+//!   Owen, N. L. & Sheppard, N., *Trans. Faraday Soc.* **1964**, 60, 634–645
+//!   (methyl vinyl ether);
+//!   Hollas, J. M. & Ridley, T., *J. Mol. Spectrosc.* **1981**, 89, 232–253 (styrene);
 //!   Almenningen, A. et al., *J. Mol. Struct.* **1985**, 128, 59–76 (biphenyl);
-//!   Göller, A. & Grummt, U.-W., *Chem. Phys. Lett.* **2000**, 321, 399–405 (2,2'-bipyridine).
+//!   Göller, A. & Grummt, U.-W., *Chem. Phys. Lett.* **2000**, 321, 399–405 (2,2'-bipyridine);
+//!   Schweizer, W. B. & Dunitz, J. D., *Helv. Chim. Acta* **1982**, 65, 1547–1554 and
+//!   Brameld, K. A., Kuhn, B., Reuter, D. C. & Stahl, M., *J. Chem. Inf. Model.* **2008**,
+//!   48, 1–24 (aryl esters, di-ortho-substituted aryl ethers, and CSD torsion preferences).
 //! - Weisfeiler, B. & Lehman, A. A., *Nauch. Tekh. Inf. Ser. 2* **1968**, 9, 12–16;
 //!   McKay, B. D., *Congr. Numer.* **1981**, 30, 45–87 (1-WL color refinement and
 //!   automorphism search for symmetry-aware heavy-atom RMSD deduplication).
@@ -462,7 +472,7 @@ pub fn generate_conformers(
 
     let e_min = candidates[0].1;
     let heavy_indices = &em.heavy_to_3d;
-    let heavy_perms = heavy_atom_automorphisms(&em);
+    let heavy_sym = heavy_atom_symmetry(&em);
 
     // Align to lowest-energy conformer and deduplicate by symmetry-aware heavy-atom Kabsch RMSD + energy window.
     let mut kept: Vec<(f64, Vec<f64>)> = Vec::with_capacity(cfg.n_conformers);
@@ -487,15 +497,15 @@ pub fn generate_conformers(
                     is_dup = true;
                     break;
                 }
-                if heavy_perms.len() > 1
-                    && symmetry_aware_kabsch_rmsd(&c, prev_c, heavy_indices, &heavy_perms)
+                if (heavy_sym.core_perms.len() > 1 || !heavy_sym.leaf_groups.is_empty())
+                    && symmetry_aware_kabsch_rmsd(&c, prev_c, heavy_indices, &heavy_sym)
                         < cfg.rmsd_threshold_a
                 {
                     is_dup = true;
                     break;
                 }
             } else {
-                let rmsd = symmetry_aware_kabsch_rmsd(&c, prev_c, heavy_indices, &heavy_perms);
+                let rmsd = symmetry_aware_kabsch_rmsd(&c, prev_c, heavy_indices, &heavy_sym);
                 if rmsd < cfg.rmsd_threshold_a {
                     is_dup = true;
                     break;
@@ -1058,9 +1068,11 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
             }
         } else if z_nums[i] == 7
             && adj[i].len() == 3
-            && adj[i].iter().any(|&(nb, _)| is_arom_atom[nb])
+            && adj[i]
+                .iter()
+                .any(|&(nb, _)| is_arom_atom[nb] || is_alkene_c(nb))
         {
-            // Aniline-like nitrogen partially planarizes.
+            // Aniline- and enamine-like nitrogens partially planarize through conjugation.
             hyb[i] = Hybridization::Sp2;
         } else {
             hyb[i] = Hybridization::Sp3;
@@ -1528,61 +1540,95 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
             })
         });
 
-        // Classify conjugated single bonds for literature-derived 2-fold planar barriers.
-        // Returns `Some((n, s, v_tot))` when a class-specific barrier applies.
+        // Classify conjugated single bonds for 2-fold planar/orthogonal torsion terms.
+        // Returns `Some((s, v_tot))` for `0.5 * v_tot * (1 + s * cos(2 * phi))`:
+        //   `s = -1.0` -> planar minimum (0° / 180°);
+        //   `s = +1.0` -> orthogonal minimum (90°).
+        // Cited papers establish the preferred geometry; numerical `v_tot` heights are
+        // empirically fitted to balance this UFF-inspired force field's non-bonded terms.
         let is_single_non_arom = !bond.aromatic && !in_arom_ring && bond.order == 1;
-        let conjugated_barrier: Option<f64> = if is_single_non_arom {
+        let conjugated_torsion: Option<(f64, f64)> = if is_single_non_arom {
             let (arom_j, arom_k) = (is_arom_atom[j], is_arom_atom[k]);
             if arom_j && arom_k {
-                // Biaryl Ar-Ar (biphenyl ~44° twist, Almenningen et al. 1985):
-                // balanced 2-fold barrier preserves twist in biphenyl and >65° in 2,2'-dimethylbiphenyl.
-                Some(6.0)
+                // Biaryl Ar-Ar (geometry: Almenningen et al. 1985, biphenyl ~44° twist).
+                Some((-1.0, 6.0))
             } else if arom_j != arom_k {
                 let (ar, sub) = if arom_j { (j, k) } else { (k, j) };
-                let _ = ar;
                 if is_nitro_n(sub) {
-                    // Nitroaryl Ar-NO2 (Domenicano et al. 1990).
-                    Some(10.5)
+                    // Nitroaryl Ar-NO2 (geometry: Domenicano et al. 1990).
+                    Some((-1.0, 10.5))
                 } else if is_carbonyl_c(sub) {
-                    // Aryl carbonyl Ar-C(=O)X (Grindley et al. 1974).
-                    Some(10.5)
+                    // Aryl carbonyl Ar-C(=O)X (geometry: Grindley et al. 1974).
+                    Some((-1.0, 10.5))
                 } else if z_nums[sub] == 7 && is_amide_n[sub] {
-                    // Anilide Ar-NH-C(=O)R (acetanilide twist <20°; lidocaine still twists ~60°).
-                    Some(13.0)
+                    // Anilide Ar-NH-C(=O)R (fitted: acetanilide planar, lidocaine twisted ~60°).
+                    Some((-1.0, 13.0))
                 } else if z_nums[sub] == 7 && adj[sub].len() == 3 {
-                    // Aniline Ar-N(R)2 (Lister et al. 1974; overcomes ortho-H/N-Me clash in N,N-DMA).
-                    Some(16.0)
+                    // Aniline Ar-N(R)2 (geometry: Lister et al. 1974; fitted to balance N-Me/ortho-H).
+                    Some((-1.0, 16.0))
                 } else if is_alkene_c(sub) {
-                    // Vinyl-aryl Ar-C=C (styrene; Hollas et al. 1982).
-                    Some(7.5)
+                    // Vinyl-aryl Ar-C=C (geometry: Hollas & Ridley 1981).
+                    Some((-1.0, 7.5))
                 } else if z_nums[sub] == 8 && adj[sub].len() >= 2 {
                     let has_heavy_other = adj[sub].iter().any(|&(x, _)| x != ar && z_nums[x] != 1);
-                    if has_heavy_other {
-                        // Aryl ether Ar-O-R (anisole, vanillin; Konschin 1983).
-                        // 9.0 suppresses the spurious 90° UFF ortho-H well in anisole (>5 kcal/mol)
-                        // while preserving orthogonal twist in 2,6-dimethylanisole (E(0°)-E(90°) > 0).
-                        Some(9.0)
+                    let is_other_carbonyl =
+                        adj[sub].iter().any(|&(x, _)| x != ar && is_carbonyl_c(x));
+                    if is_other_carbonyl {
+                        // Aryl ester / aryl carbamate Ar-O-C(=O)X (Schweizer & Dunitz 1982;
+                        // Brameld et al. 2008): O lone pair is delocalized into C=O, so the
+                        // Ar-O bond prefers a perpendicular (~60–90°) conformation.
+                        Some((1.0, 1.8))
+                    } else if has_heavy_other {
+                        // Count ortho aromatic ring neighbors carrying a non-H substituent
+                        // (degree >= 3 in heavy-atom graph, i.e., Me/OMe/Cl/Br/fused junction).
+                        let ortho_sub_count = adj[ar]
+                            .iter()
+                            .filter(|&&(nb, bi_nb)| {
+                                nb != sub
+                                    && is_arom_atom[nb]
+                                    && (raw_bonds[bi_nb].3 || bond_aromatic_override[bi_nb])
+                                    && adj[nb].iter().filter(|&&(w, _)| z_nums[w] != 1).count() >= 3
+                            })
+                            .count();
+                        if ortho_sub_count >= 2 {
+                            // Di-ortho-substituted aryl ether (Brameld et al. 2008): middle OMe
+                            // in trimethoprim / 1,2,3-trimethoxybenzene, 2,6-dichloroanisole, and
+                            // 2,6-dimethylanisole prefer an orthogonal (~90°) orientation.
+                            Some((1.0, 2.0))
+                        } else {
+                            // Unsubstituted / mono-ortho aryl ether (geometry: Seip & Seip 1973;
+                            // Vincent & Hillier 1990; fitted to suppress spurious 90° UFF well).
+                            Some((-1.0, 9.0))
+                        }
                     } else {
-                        // Phenol Ar-O-H (Larsen 1979).
-                        Some(5.0)
+                        // Phenol Ar-O-H (geometry: Larsen 1979).
+                        Some((-1.0, 5.0))
                     }
                 } else if z_nums[sub] == 16
                     && adj[sub].len() == 2
                     && !has_non_arom_multiple_bond(sub)
                 {
-                    // Aryl thioether Ar-S-R (thioanisole; Schweig & Thon 1976).
-                    Some(4.8)
+                    // Aryl thioether Ar-S-R (geometry: Schweig & Thon 1976).
+                    Some((-1.0, 4.8))
                 } else {
                     None
                 }
             } else if is_alkene_c(j) && is_alkene_c(k) {
                 // Conjugated diene C=C-C=C (1,3-butadiene).
-                Some(7.5)
+                Some((-1.0, 7.5))
+            } else if (is_alkene_c(j) && is_carbonyl_c(k)) || (is_alkene_c(k) && is_carbonyl_c(j)) {
+                // Enone / acrylamide C=C-C=O (chalcone, 4-methoxychalcone; fitted to stay planar).
+                Some((-1.0, 11.5))
+            } else if (is_alkene_c(j) && z_nums[k] == 7 && adj[k].len() == 3)
+                || (is_alkene_c(k) && z_nums[j] == 7 && adj[j].len() == 3)
+            {
+                // Enamine / enaminone C=C-N (fitted to keep N lone pair conjugated & planar).
+                Some((-1.0, 14.0))
             } else if (is_alkene_c(j) && z_nums[k] == 8 && adj[k].len() >= 2)
                 || (is_alkene_c(k) && z_nums[j] == 8 && adj[j].len() >= 2)
             {
-                // Enol ether C=C-O-R (methyl vinyl ether; Owen & Sheppard 1964).
-                Some(6.5)
+                // Enol ether C=C-O-R (geometry: Owen & Sheppard 1964).
+                Some((-1.0, 6.5))
             } else {
                 None
             }
@@ -1656,14 +1702,14 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                         s: -1.0,
                         v: 10.0 / n_pairs,
                     });
-                } else if let Some(v_tot) = conjugated_barrier {
+                } else if let Some((s, v_tot)) = conjugated_torsion {
                     torsions.push(TorsionTerm {
                         i,
                         j,
                         k,
                         l,
                         n: 2.0,
-                        s: -1.0,
+                        s,
                         v: v_tot / n_pairs,
                     });
                 } else if matches!(hyb[j], Hybridization::Sp3)
@@ -3577,15 +3623,44 @@ fn dihedral_deg_slice(c: &[f64], i: usize, j: usize, k: usize, l: usize) -> f64 
 /// Compute heavy-atom graph automorphisms via 1-WL color refinement (Weisfeiler & Lehman 1968)
 /// followed by deterministic backtracking (McKay 1981) preserving bond order, aromaticity,
 /// formal charge, isotope, attached-H count, and chiral stereo-tag kind.
-///
-/// Always returns the identity permutation at index `0`, early-exits immediately with
-/// `[identity]` when all heavy atoms have unique WL colors, and caps output at
+#[derive(Debug, Clone)]
+struct TerminalLeafGroup {
+    hub: usize,
+    color: usize,
+    leaves: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct HeavySymmetry {
+    /// Core heavy-atom indices (all heavy atoms not belonging to a terminal sibling leaf group).
+    core_atoms: Vec<usize>,
+    /// Automorphisms over `core_atoms` (length == `n_heavy`, leaf slots hold identity placeholders).
+    core_perms: Vec<Vec<usize>>,
+    /// Terminal equivalent leaf groups factored out of core automorphism search (e.g. -tBu, -SiMe3, -CF3, -iPr).
+    leaf_groups: Vec<TerminalLeafGroup>,
+    /// Map `(hub, leaf_color) -> index into leaf_groups`.
+    leaf_group_by_hub_color: HashMap<(usize, usize), usize>,
+    /// True if core automorphism search hit `MAX_SYMMETRY_AUTOMORPHISMS`.
+    #[allow(dead_code)]
+    cap_hit: bool,
+}
+
+/// Compute heavy-atom graph symmetry using 1-WL color refinement (Weisfeiler & Lehman 1968),
+/// factoring out equivalent terminal sibling leaf groups (degree-1 heavy atoms sharing a hub
+/// and WL color, such as the three methyls of `-tBu`/`-SiMe3` or two methyls of `-iPr`) so
+/// molecules like `tri-t-butylbenzene` and `Si(SiMe3)4` stay far below
 /// [`MAX_SYMMETRY_AUTOMORPHISMS`].
-fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
+fn heavy_atom_symmetry(em: &ExpandedMol) -> HeavySymmetry {
     let n_heavy = em.heavy_to_3d.len();
     let identity: Vec<usize> = (0..n_heavy).collect();
     if n_heavy <= 1 {
-        return vec![identity];
+        return HeavySymmetry {
+            core_atoms: identity.clone(),
+            core_perms: vec![identity],
+            leaf_groups: Vec::new(),
+            leaf_group_by_hub_color: HashMap::new(),
+            cap_hit: false,
+        };
     }
 
     // Build heavy-only adjacency matrix and list.
@@ -3640,7 +3715,13 @@ fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
     let mut sigs: Vec<(usize, Vec<(u8, usize)>)> = vec![(0, Vec::new()); n_heavy];
     for _ in 0..n_heavy {
         if n_classes == n_heavy {
-            return vec![identity];
+            return HeavySymmetry {
+                core_atoms: identity.clone(),
+                core_perms: vec![identity],
+                leaf_groups: Vec::new(),
+                leaf_group_by_hub_color: HashMap::new(),
+                cap_hit: false,
+            };
         }
         for u in 0..n_heavy {
             let mut nb_sig: Vec<(u8, usize)> =
@@ -3662,20 +3743,64 @@ fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
     }
 
     if n_classes == n_heavy {
-        return vec![identity];
+        return HeavySymmetry {
+            core_atoms: identity.clone(),
+            core_perms: vec![identity],
+            leaf_groups: Vec::new(),
+            leaf_group_by_hub_color: HashMap::new(),
+            cap_hit: false,
+        };
     }
 
-    // Group heavy atoms by stable color class.
+    // Factor out equivalent terminal sibling leaf groups (degree-1 heavy atoms sharing a hub
+    // and WL color). This eliminates combinatorial blow-up from multiple -tBu/-SiMe3/-CF3/-iPr.
+    let mut leaves_by_hub_color: HashMap<(usize, usize), Vec<usize>> = HashMap::new();
+    for u in 0..n_heavy {
+        if adj_list[u].len() == 1 {
+            let hub = adj_list[u][0].0;
+            leaves_by_hub_color
+                .entry((hub, colors[u]))
+                .or_default()
+                .push(u);
+        }
+    }
+    let mut is_factored_leaf = vec![false; n_heavy];
+    let mut leaf_groups: Vec<TerminalLeafGroup> = Vec::new();
+    let mut leaf_group_by_hub_color: HashMap<(usize, usize), usize> = HashMap::new();
+    let mut keys: Vec<(usize, usize)> = leaves_by_hub_color.keys().copied().collect();
+    keys.sort_unstable();
+    for (hub, color) in keys {
+        let mut leaves = leaves_by_hub_color.remove(&(hub, color)).unwrap();
+        if leaves.len() >= 2 {
+            leaves.sort_unstable();
+            for &lf in &leaves {
+                is_factored_leaf[lf] = true;
+            }
+            let gi = leaf_groups.len();
+            leaf_groups.push(TerminalLeafGroup { hub, color, leaves });
+            leaf_group_by_hub_color.insert((hub, color), gi);
+        }
+    }
+
+    let core_atoms: Vec<usize> = (0..n_heavy).filter(|&u| !is_factored_leaf[u]).collect();
+
+    // Group core heavy atoms by stable color class.
     let mut color_classes: Vec<Vec<usize>> = vec![Vec::new(); n_classes];
-    for (u, &c) in colors.iter().enumerate() {
-        color_classes[c].push(u);
+    for &u in &core_atoms {
+        color_classes[colors[u]].push(u);
     }
 
     let mut perm = vec![usize::MAX; n_heavy];
     let mut used = vec![false; n_heavy];
-    // Fix singleton color classes immediately.
     let mut assigned_count = 0usize;
-    let mut assigned_list: Vec<usize> = Vec::with_capacity(n_heavy);
+    let mut assigned_list: Vec<usize> = Vec::with_capacity(core_atoms.len());
+    // Pre-assign factored leaves to themselves as placeholders; matched locally during RMSD.
+    for (u, &is_lf) in is_factored_leaf.iter().enumerate() {
+        if is_lf {
+            perm[u] = u;
+            used[u] = true;
+        }
+    }
     for cls in &color_classes {
         if cls.len() == 1 {
             let u = cls[0];
@@ -3688,46 +3813,50 @@ fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
 
     let mut perms: Vec<Vec<usize>> = Vec::new();
     perms.push(identity.clone());
+    let mut cap_hit = false;
 
     #[allow(clippy::too_many_arguments)]
     fn backtrack(
         n_heavy: usize,
+        core_len: usize,
         adj_mat: &[u8],
         adj_list: &[Vec<(usize, u8)>],
         colors: &[usize],
         color_classes: &[Vec<usize>],
+        is_factored_leaf: &[bool],
         perm: &mut [usize],
         used: &mut [bool],
         assigned_list: &mut Vec<usize>,
         assigned_count: usize,
         identity: &[usize],
         perms: &mut Vec<Vec<usize>>,
+        cap_hit: &mut bool,
     ) {
         if perms.len() >= MAX_SYMMETRY_AUTOMORPHISMS {
+            *cap_hit = true;
             return;
         }
-        if assigned_count == n_heavy {
+        if assigned_count == core_len {
             if perm != identity {
                 perms.push(perm.to_vec());
             }
             return;
         }
 
-        // Choose unassigned atom u: prefer atoms with at least one already-assigned neighbor
-        // (for instant adjacency pruning), breaking ties by smallest color class then atom index.
+        // Choose unassigned core atom u: prefer atoms with at least one already-assigned core
+        // neighbor (for instant adjacency pruning), breaking ties by smallest color class then index.
         let mut best_u = 0usize;
         let mut best_key = (usize::MAX, usize::MAX, usize::MAX);
         for u in 0..n_heavy {
-            if perm[u] != usize::MAX {
+            if is_factored_leaf[u] || perm[u] != usize::MAX {
                 continue;
             }
             let assigned_nbs = adj_list[u]
                 .iter()
-                .filter(|&&(w, _)| perm[w] != usize::MAX)
+                .filter(|&&(w, _)| !is_factored_leaf[w] && perm[w] != usize::MAX)
                 .count();
             let has_nb = usize::from(assigned_nbs > 0);
             let cls_len = color_classes[colors[u]].len();
-            // Higher has_nb is better; lower cls_len and lower u are better.
             let key = (1 - has_nb, cls_len, u);
             if key < best_key {
                 best_key = key;
@@ -3741,7 +3870,6 @@ fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
             if used[v] {
                 continue;
             }
-            // Enforce exact edge-key preservation against all already-assigned atoms.
             let mut ok = true;
             for &w in assigned_list.iter() {
                 if adj_mat[u * n_heavy + w] != adj_mat[v * n_heavy + perm[w]] {
@@ -3757,21 +3885,25 @@ fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
             assigned_list.push(u);
             backtrack(
                 n_heavy,
+                core_len,
                 adj_mat,
                 adj_list,
                 colors,
                 color_classes,
+                is_factored_leaf,
                 perm,
                 used,
                 assigned_list,
                 assigned_count + 1,
                 identity,
                 perms,
+                cap_hit,
             );
             assigned_list.pop();
             used[v] = false;
             perm[u] = usize::MAX;
             if perms.len() >= MAX_SYMMETRY_AUTOMORPHISMS {
+                *cap_hit = true;
                 return;
             }
         }
@@ -3779,30 +3911,133 @@ fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
 
     backtrack(
         n_heavy,
+        core_atoms.len(),
         &adj_mat,
         &adj_list,
         &colors,
         &color_classes,
+        &is_factored_leaf,
         &mut perm,
         &mut used,
         &mut assigned_list,
         assigned_count,
         &identity,
         &mut perms,
+        &mut cap_hit,
     );
 
-    perms
+    HeavySymmetry {
+        core_atoms,
+        core_perms: perms,
+        leaf_groups,
+        leaf_group_by_hub_color,
+        cap_hit,
+    }
+}
+
+/// Apply rigid transform `(rot, cm, ct)` to a single 3D point.
+#[inline]
+fn apply_kabsch_pt(p: [f64; 3], rot: &[[f64; 3]; 3], cm: [f64; 3], ct: [f64; 3]) -> [f64; 3] {
+    let x = p[0] - cm[0];
+    let y = p[1] - cm[1];
+    let z = p[2] - cm[2];
+    [
+        rot[0][0] * x + rot[0][1] * y + rot[0][2] * z + ct[0],
+        rot[1][0] * x + rot[1][1] * y + rot[1][2] * z + ct[1],
+        rot[2][0] * x + rot[2][1] * y + rot[2][2] * z + ct[2],
+    ]
+}
+
+/// Find the leaf assignment `m_leaves -> t_leaves` minimizing sum of squared Euclidean distances.
+fn match_leaf_group_best(
+    m_pts: &[[f64; 3]],
+    t_pts: &[[f64; 3]],
+    m_leaves: &[usize],
+    t_leaves: &[usize],
+    full_perm: &mut [usize],
+) {
+    let k = t_leaves.len();
+    if k == 0 || m_leaves.len() != k {
+        return;
+    }
+    if k <= 4 {
+        let mut order: Vec<usize> = (0..k).collect();
+        let mut best_order = order.clone();
+        let mut best_d2 = f64::INFINITY;
+        fn perm_search(
+            pos: usize,
+            k: usize,
+            order: &mut [usize],
+            m_pts: &[[f64; 3]],
+            t_pts: &[[f64; 3]],
+            best_d2: &mut f64,
+            best_order: &mut [usize],
+        ) {
+            if pos == k {
+                let mut d2 = 0.0;
+                for (i, &oi) in order.iter().enumerate() {
+                    let dx = m_pts[oi][0] - t_pts[i][0];
+                    let dy = m_pts[oi][1] - t_pts[i][1];
+                    let dz = m_pts[oi][2] - t_pts[i][2];
+                    d2 += dx * dx + dy * dy + dz * dz;
+                }
+                if d2 < *best_d2 {
+                    *best_d2 = d2;
+                    best_order.copy_from_slice(order);
+                }
+                return;
+            }
+            for i in pos..k {
+                order.swap(pos, i);
+                perm_search(pos + 1, k, order, m_pts, t_pts, best_d2, best_order);
+                order.swap(pos, i);
+            }
+        }
+        perm_search(
+            0,
+            k,
+            &mut order,
+            m_pts,
+            t_pts,
+            &mut best_d2,
+            &mut best_order,
+        );
+        for (i, &mi) in best_order.iter().enumerate() {
+            full_perm[t_leaves[i]] = m_leaves[mi];
+        }
+    } else {
+        let mut used = vec![false; k];
+        for i in 0..k {
+            let mut best_j = 0usize;
+            let mut best_d2 = f64::INFINITY;
+            for (j, &u) in used.iter().enumerate() {
+                if u {
+                    continue;
+                }
+                let dx = m_pts[j][0] - t_pts[i][0];
+                let dy = m_pts[j][1] - t_pts[i][1];
+                let dz = m_pts[j][2] - t_pts[i][2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_j = j;
+                }
+            }
+            used[best_j] = true;
+            full_perm[t_leaves[i]] = m_leaves[best_j];
+        }
+    }
 }
 
 /// Minimum proper-rotation (`det(R) = +1`) heavy-atom Kabsch RMSD (`Å`) over all graph
-/// automorphisms in `perms`.
+/// automorphisms in `sym` (with local optimal matching of factored terminal sibling leaf groups).
 fn symmetry_aware_kabsch_rmsd(
     mobile: &[f64],
     target: &[f64],
     heavy_indices: &[usize],
-    perms: &[Vec<usize>],
+    sym: &HeavySymmetry,
 ) -> f64 {
-    if perms.len() <= 1 {
+    if sym.core_perms.len() <= 1 && sym.leaf_groups.is_empty() {
         return horn_kabsch_rmsd_and_transform(mobile, target, heavy_indices).0;
     }
     let m = heavy_indices.len();
@@ -3817,10 +4052,80 @@ fn symmetry_aware_kabsch_rmsd(
         mobile_h.push(mobile[3 * idx + 2]);
     }
     let lin: Vec<usize> = (0..m).collect();
+    let core_lin: Vec<usize> = (0..sym.core_atoms.len()).collect();
     let mut perm_buf = vec![0.0_f64; 3 * m];
+    let mut core_t_buf = vec![0.0_f64; 3 * sym.core_atoms.len()];
+    let mut core_m_buf = vec![0.0_f64; 3 * sym.core_atoms.len()];
+    if !sym.leaf_groups.is_empty() {
+        for (k, &ci) in sym.core_atoms.iter().enumerate() {
+            core_t_buf[3 * k] = target_h[3 * ci];
+            core_t_buf[3 * k + 1] = target_h[3 * ci + 1];
+            core_t_buf[3 * k + 2] = target_h[3 * ci + 2];
+        }
+    }
+    let mut full_perm = vec![0usize; m];
     let mut best_rmsd = f64::INFINITY;
-    for perm in perms {
-        for (k, &pk) in perm.iter().enumerate() {
+    for core_perm in &sym.core_perms {
+        let perm_ref: &[usize] = if sym.leaf_groups.is_empty() {
+            core_perm
+        } else {
+            full_perm.copy_from_slice(core_perm);
+            let (rot, cm, ct) = if sym.core_atoms.len() >= 3 {
+                for (k, &ci) in sym.core_atoms.iter().enumerate() {
+                    let pk = core_perm[ci];
+                    core_m_buf[3 * k] = mobile_h[3 * pk];
+                    core_m_buf[3 * k + 1] = mobile_h[3 * pk + 1];
+                    core_m_buf[3 * k + 2] = mobile_h[3 * pk + 2];
+                }
+                let (_, rot, cm, ct) =
+                    horn_kabsch_rmsd_and_transform(&core_m_buf, &core_t_buf, &core_lin);
+                (rot, cm, ct)
+            } else {
+                for (k, &pk) in core_perm.iter().enumerate() {
+                    perm_buf[3 * k] = mobile_h[3 * pk];
+                    perm_buf[3 * k + 1] = mobile_h[3 * pk + 1];
+                    perm_buf[3 * k + 2] = mobile_h[3 * pk + 2];
+                }
+                let (_, rot, cm, ct) = horn_kabsch_rmsd_and_transform(&perm_buf, &target_h, &lin);
+                (rot, cm, ct)
+            };
+            for tg in &sym.leaf_groups {
+                let m_hub = core_perm[tg.hub];
+                if let Some(&mg_idx) = sym.leaf_group_by_hub_color.get(&(m_hub, tg.color)) {
+                    let mg = &sym.leaf_groups[mg_idx];
+                    let t_pts: Vec<[f64; 3]> = tg
+                        .leaves
+                        .iter()
+                        .map(|&idx| {
+                            [
+                                target_h[3 * idx],
+                                target_h[3 * idx + 1],
+                                target_h[3 * idx + 2],
+                            ]
+                        })
+                        .collect();
+                    let m_pts: Vec<[f64; 3]> = mg
+                        .leaves
+                        .iter()
+                        .map(|&idx| {
+                            apply_kabsch_pt(
+                                [
+                                    mobile_h[3 * idx],
+                                    mobile_h[3 * idx + 1],
+                                    mobile_h[3 * idx + 2],
+                                ],
+                                &rot,
+                                cm,
+                                ct,
+                            )
+                        })
+                        .collect();
+                    match_leaf_group_best(&m_pts, &t_pts, &mg.leaves, &tg.leaves, &mut full_perm);
+                }
+            }
+            &full_perm
+        };
+        for (k, &pk) in perm_ref.iter().enumerate() {
             perm_buf[3 * k] = mobile_h[3 * pk];
             perm_buf[3 * k + 1] = mobile_h[3 * pk + 1];
             perm_buf[3 * k + 2] = mobile_h[3 * pk + 2];
@@ -5503,7 +5808,7 @@ mod tests {
         };
 
         let min_pairwise_sym_rms = |em: &ExpandedMol, confs: &[Conformer3D], mirror: bool| -> f64 {
-            let perms = heavy_atom_automorphisms(em);
+            let sym = heavy_atom_symmetry(em);
             let mut min_r = f64::INFINITY;
             for i in 0..confs.len() {
                 let ci: Vec<f64> = confs[i]
@@ -5524,7 +5829,7 @@ mod tests {
                             }
                         })
                         .collect();
-                    let r = symmetry_aware_kabsch_rmsd(&cj, &ci, &em.heavy_to_3d, &perms);
+                    let r = symmetry_aware_kabsch_rmsd(&cj, &ci, &em.heavy_to_3d, &sym);
                     min_r = min_r.min(r);
                 }
             }
@@ -5532,7 +5837,7 @@ mod tests {
         };
 
         let count_unique_achiral = |em: &ExpandedMol, confs: &[Conformer3D]| -> usize {
-            let perms = heavy_atom_automorphisms(em);
+            let sym = heavy_atom_symmetry(em);
             let mut reps: Vec<Vec<f64>> = Vec::new();
             for c in confs {
                 let cc: Vec<f64> = c.atoms.iter().flat_map(|a| a.coords_angstrom).collect();
@@ -5548,8 +5853,8 @@ mod tests {
                     })
                     .collect();
                 let is_enantiomer = reps.iter().any(|r| {
-                    symmetry_aware_kabsch_rmsd(&cc, r, &em.heavy_to_3d, &perms) < 0.05
-                        || symmetry_aware_kabsch_rmsd(&cm, r, &em.heavy_to_3d, &perms) < 0.05
+                    symmetry_aware_kabsch_rmsd(&cc, r, &em.heavy_to_3d, &sym) < 0.05
+                        || symmetry_aware_kabsch_rmsd(&cm, r, &em.heavy_to_3d, &sym) < 0.05
                 });
                 if !is_enantiomer {
                     reps.push(cc);
@@ -5578,12 +5883,27 @@ mod tests {
             ("triethylamine", "CCN(CC)CC", None, 5usize, false),
             ("pentane", "CCCCC", Some(6usize), 4usize, false),
             ("diisopropyl_ether", "CC(C)OC(C)C", None, 5usize, false),
+            (
+                "tri_t_butylbenzene",
+                "CC(C)(C)c1cc(C(C)(C)C)cc(C(C)(C)C)c1",
+                Some(2usize),
+                2usize,
+                false,
+            ),
+            (
+                "Si_SiMe3_4",
+                "C[Si](C)(C)[Si]([Si](C)(C)C)([Si](C)(C)C)[Si](C)(C)C",
+                Some(2usize),
+                2usize,
+                false,
+            ),
         ];
 
         for (name, smi, max_so3, max_achiral, exact_one) in cases {
             let (mol, res) = generate_conformers_from_smiles(smi, &cfg).unwrap();
             let em = build_expanded_mol(&mol).unwrap();
-            let n_perms = heavy_atom_automorphisms(&em).len();
+            let sym = heavy_atom_symmetry(&em);
+            let n_perms = sym.core_perms.len();
             let kept = res.ensemble.conformers.len();
             let n_achiral = count_unique_achiral(&em, &res.ensemble.conformers);
             let min_rms = if kept > 1 {
@@ -5718,12 +6038,205 @@ mod tests {
         let (ibu_mol, _) =
             generate_conformers_from_smiles("CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1", &cfg).unwrap();
         let ibu_em = build_expanded_mol(&ibu_mol).unwrap();
-        let ibu_perms = heavy_atom_automorphisms(&ibu_em);
+        let ibu_perms = heavy_atom_symmetry(&ibu_em).core_perms;
         eprintln!("N2 ibuprofen perms={}", ibu_perms.len());
         if ibu_perms[0] != (0..ibu_em.heavy_to_3d.len()).collect::<Vec<_>>() {
             failures.push("ibuprofen perms[0] is not identity".to_string());
         }
 
         assert!(failures.is_empty(), "N2 failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn p1_aryl_esters_diortho_enones_enamines() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 8,
+            max_attempts: 24,
+            seed: 42,
+            energy_window_kcal_mol: 5.0,
+            rmsd_threshold_a: 0.35,
+            ..Default::default()
+        };
+
+        let twist_out_of_plane = |deg: f64| -> f64 {
+            let a = deg.abs() % 180.0;
+            a.min(180.0 - a)
+        };
+
+        // Find bond (j, k) matching predicate and return twist in [0, 90] deg across heaviest neighbors.
+        let find_bond_twist = |mol: &AnalytMol,
+                               conf: &Conformer3D,
+                               pred: &dyn Fn(usize, usize) -> bool|
+         -> Option<(f64, f64)> {
+            let adj = mol.adjacency();
+            for b in &mol.bonds {
+                let (j, k) = if pred(b.a, b.b) {
+                    (b.a, b.b)
+                } else if pred(b.b, b.a) {
+                    (b.b, b.a)
+                } else {
+                    continue;
+                };
+                let i_opt = adj[j]
+                    .iter()
+                    .map(|&(nb, _)| nb)
+                    .filter(|&nb| nb != k)
+                    .max_by_key(|&nb| atomic_number(&mol.atoms[nb].element));
+                let l_opt = adj[k]
+                    .iter()
+                    .map(|&(nb, _)| nb)
+                    .filter(|&nb| nb != j)
+                    .max_by_key(|&nb| atomic_number(&mol.atoms[nb].element));
+                if let (Some(i), Some(l)) = (i_opt, l_opt) {
+                    if let Ok(d) = compute_dihedral_deg(
+                        conf.atoms[i].coords_angstrom,
+                        conf.atoms[j].coords_angstrom,
+                        conf.atoms[k].coords_angstrom,
+                        conf.atoms[l].coords_angstrom,
+                    ) {
+                        return Some((d, twist_out_of_plane(d)));
+                    }
+                }
+            }
+            None
+        };
+
+        let is_arom_c = |mol: &AnalytMol, idx: usize| -> bool {
+            let (af, _) = mol.perceive_aromaticity_flags();
+            af[idx] && mol.atoms[idx].element == "C"
+        };
+        let is_carb_c = |mol: &AnalytMol, idx: usize| -> bool {
+            if mol.atoms[idx].element != "C" {
+                return false;
+            }
+            mol.bonds.iter().any(|b| {
+                !b.aromatic
+                    && b.order == 2
+                    && b.other(idx)
+                        .is_some_and(|nb| matches!(mol.atoms[nb].element.as_str(), "O" | "S"))
+            })
+        };
+        let is_alk_c = |mol: &AnalytMol, idx: usize| -> bool {
+            let (af, _) = mol.perceive_aromaticity_flags();
+            !af[idx]
+                && mol.atoms[idx].element == "C"
+                && mol.bonds.iter().any(|b| {
+                    !b.aromatic
+                        && b.order == 2
+                        && b.other(idx).is_some_and(|nb| mol.atoms[nb].element == "C")
+                })
+        };
+
+        let mut failures: Vec<String> = Vec::new();
+
+        // Aryl esters & carbamates: O-aryl twist in [55, 90] deg.
+        for (name, smi) in [
+            ("aspirin", "CC(=O)Oc1ccccc1C(=O)O"),
+            ("phenyl_benzoate", "O=C(Oc1ccccc1)c1ccccc1"),
+            ("4-nitrophenyl_acetate", "CC(=O)Oc1ccc([N+](=O)[O-])cc1"),
+            ("phenyl_N-methylcarbamate", "CNC(=O)Oc1ccccc1"),
+        ] {
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg).unwrap();
+            let c0 = &res.ensemble.conformers[0];
+            let adj = mol.adjacency();
+            let got = find_bond_twist(&mol, c0, &|j, k| {
+                is_arom_c(&mol, j)
+                    && mol.atoms[k].element == "O"
+                    && adj[k].iter().any(|&(nb, _)| nb != j && is_carb_c(&mol, nb))
+            });
+            match got {
+                Some((phi, tw)) => {
+                    eprintln!("P1 {name:26} O-aryl phi={phi:7.2} twist={tw:5.2} [55, 90]");
+                    if !(55.0..=90.0).contains(&tw) {
+                        failures.push(format!("{name}: O-aryl twist={tw:.2} outside [55, 90]"));
+                    }
+                }
+                None => failures.push(format!("{name}: O-aryl ester bond not found")),
+            }
+        }
+
+        // Di-ortho-substituted aryl ethers: orthogonal [60, 90] deg.
+        for (name, smi) in [
+            ("trimethoprim_mid", "COc1cc(Cc2cnc(N)nc2N)cc(OC)c1OC"),
+            ("1,2,3-trimethoxybenzene", "COc1cccc(OC)c1OC"),
+            ("2,6-dichloroanisole", "COc1c(Cl)cccc1Cl"),
+        ] {
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg).unwrap();
+            let c0 = &res.ensemble.conformers[0];
+            let adj = mol.adjacency();
+            let (af, bf) = mol.perceive_aromaticity_flags();
+            let got = find_bond_twist(&mol, c0, &|j, k| {
+                if !af[j] || mol.atoms[j].element != "C" || mol.atoms[k].element != "O" {
+                    return false;
+                }
+                let ortho_subs = adj[j]
+                    .iter()
+                    .filter(|&&(nb, bi)| {
+                        nb != k
+                            && af[nb]
+                            && bf[bi]
+                            && adj[nb]
+                                .iter()
+                                .filter(|&&(w, _)| mol.atoms[w].element != "H")
+                                .count()
+                                >= 3
+                    })
+                    .count();
+                ortho_subs >= 2
+            });
+            match got {
+                Some((phi, tw)) => {
+                    eprintln!("P1 {name:26} di-ortho OMe phi={phi:7.2} twist={tw:5.2} [60, 90]");
+                    if !(60.0..=90.0).contains(&tw) {
+                        failures.push(format!(
+                            "{name}: di-ortho OMe twist={tw:.2} outside [60, 90]"
+                        ));
+                    }
+                }
+                None => failures.push(format!("{name}: di-ortho OMe bond not found")),
+            }
+        }
+
+        // Enones (C=C-C=O): planar [0, 20] deg.
+        for (name, smi) in [
+            ("chalcone", "O=C(/C=C/c1ccccc1)c1ccccc1"),
+            ("4-methoxychalcone", "COc1ccc(/C=C/C(=O)c2ccccc2)cc1"),
+        ] {
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg).unwrap();
+            let c0 = &res.ensemble.conformers[0];
+            let got = find_bond_twist(&mol, c0, &|j, k| is_alk_c(&mol, j) && is_carb_c(&mol, k));
+            match got {
+                Some((phi, tw)) => {
+                    eprintln!("P1 {name:26} C=C-C=O phi={phi:7.2} twist={tw:5.2} [0, 20]");
+                    if tw > 20.0 {
+                        failures.push(format!("{name}: C=C-C=O twist={tw:.2} > 20"));
+                    }
+                }
+                None => failures.push(format!("{name}: enone bond not found")),
+            }
+        }
+
+        // Enamines / enaminones (N-C=C): planar [0, 20] deg.
+        for (name, smi) in [
+            ("N,N-dimethylvinylamine", "CN(C)C=C"),
+            ("enaminone", "CN(C)/C=C/C(=O)C"),
+        ] {
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg).unwrap();
+            let c0 = &res.ensemble.conformers[0];
+            let got = find_bond_twist(&mol, c0, &|j, k| {
+                mol.atoms[j].element == "N" && is_alk_c(&mol, k)
+            });
+            match got {
+                Some((phi, tw)) => {
+                    eprintln!("P1 {name:26} N-C=C phi={phi:7.2} twist={tw:5.2} [0, 20]");
+                    if tw > 20.0 {
+                        failures.push(format!("{name}: N-C=C twist={tw:.2} > 20"));
+                    }
+                }
+                None => failures.push(format!("{name}: enamine bond not found")),
+            }
+        }
+
+        assert!(failures.is_empty(), "P1 failures:\n{}", failures.join("\n"));
     }
 }

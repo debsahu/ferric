@@ -239,7 +239,7 @@ In `ferric-gui` (**Small molecule → Sketcher**), `crates/nmr-gui/src/chem_canv
 
 - **`"More"` → `"Exotic Nuclei"` tool menu**: One-click placement tools for **`F`**, **`P`**, **`B`**, and **`Si`** (preserving the 2D Sketcher `<= 12` primary control budget).
 - **Functional-group expansions**: Pre-built single-click templates for **`-CF3`**, **`-B(OH)2`**, **`-SiMe3`**, and **`-PO(OEt)2`** groups with clean 2D layout geometry.
-- **Live heteronuclear readout strip**: Displays predicted `19F`, `31P`, `11B`, and `29Si` chemical shifts (conditioned on the sketcher's active solvent), dynamic calibration scope note (single-env GNN vs multi-env/rule uncalibrated), and characteristic *J*-couplings interactively as the molecule is sketched or edited.
+- **Live heteronuclear readout strip**: Displays predicted `19F`, `31P`, `11B`, and `29Si` chemical shifts (conditioned on the sketcher's active solvent), dynamic calibration scope note (single-env GNN vs multi-env/rule uncalibrated), and characteristic *J*-couplings interactively as the molecule is sketched or edited. *(Note: at narrow phone widths `< 640 px`, the compact phone layout omits the live heteronuclear shift readout strip; use a tablet or desktop viewport to view it.)*
 
 ---
 
@@ -261,7 +261,7 @@ Phase 35 adds **3 new read-only sandboxed MCP tools** to `nmr-core::mcp`, bringi
 - **Defaults & safety bounds**: Deterministic `SplitMix64` PRNG (`seed = 42`), `n_conformers = 8`, `max_attempts = 24`, `rmsd_threshold_a = 0.35 Å`, `energy_window_kcal_mol = 5.0 kcal/mol`, `max_ff_iters = 600`, `temperature_k = 298.15 K`. Capped at `MAX_CONFORMER_GEN_ATOMS = 256` explicit atoms and `MAX_CONFORMER_GEN_COUNT = 64` retained conformers.
 - **Export & Boltzmann summary**: Formats multi-conformer `SDF` (`conformer_to_sdf_block`) and multi-frame `XYZ` (`conformer_to_xyz`) strings, reporting lowest energy (`kcal/mol`) and Kish effective sample size $N_{\text{eff}} = 1 / \sum_i w_i^2$ at `298.15 K`.
 - **Entry points across surfaces**:
-  - **GUI (`ferric-gui`)**: **Small molecule → File → Generate 3D Conformers (SDF/XYZ)** or **Inspector → 3D Conformers → Generate 3D Conformers (SDF/XYZ)** opens a conformer modal displaying conformer count, converged/pruned counts, lowest energy (`kcal/mol`), Boltzmann `N_eff`, format selector (`SDF`/`XYZ`), and one-click **Copy** / **Save** actions (native file write or browser Blob download on `wasm32`).
+  - **GUI (`ferric-gui`)**: **Small molecule → File → Generate 3D Conformers (SDF/XYZ)** or **Inspector → 3D Conformers → Generate 3D Conformers (SDF/XYZ)** opens a conformer modal displaying conformer count, converged/pruned counts, lowest energy (`kcal/mol`), Boltzmann `N_eff`, format selector (`SDF`/`XYZ`), and one-click **Copy** / **Save** actions (native file write or browser Blob download on `wasm32`). *(Note: at narrow phone widths `< 640 px`, the compact phone layout omits the 3D conformer generator action; use a tablet or desktop viewport or the CLI/Python/MCP surfaces.)*
   - **CLI**: `ferric conformers` (see [Chapter 6](06-mcp-and-cli-reference.md) for CLI integration notes).
   - **Python (`ferric-nmr`)**: `generate_conformers` (see [Chapter 15](15-python-bindings.md)).
   - **MCP (`nmr-core::mcp`)**: `generate_3d_conformers` (see [Chapter 6](06-mcp-and-cli-reference.md)).

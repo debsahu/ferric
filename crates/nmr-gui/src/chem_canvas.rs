@@ -2154,17 +2154,19 @@ impl ChemDrawPanel {
                 |ui| {
                     self.draw_left_tool_rail(ui);
                     ui.separator();
+                    let sep_pad = ui.spacing().item_spacing.x * 2.0 + 12.0;
                     let right_w = if self.show_right_drawer {
                         220.0_f32.min((ui.available_width() * 0.32).max(140.0))
                     } else {
                         0.0
                     };
-                    let canvas_w = (ui.available_width() - right_w - 8.0).max(120.0);
+                    let canvas_w = (ui.available_width() - right_w - sep_pad).max(120.0);
                     let canvas_size = egui::vec2(canvas_w, main_h);
                     self.draw_canvas_area(ui, canvas_size);
                     if self.show_right_drawer {
                         ui.separator();
-                        self.draw_right_drawer(ui, right_w, main_h);
+                        let actual_right_w = ui.available_width().min(right_w).max(120.0);
+                        self.draw_right_drawer(ui, actual_right_w, main_h);
                     }
                 },
             );
@@ -4239,6 +4241,7 @@ impl ChemDrawPanel {
     }
 
     fn draw_right_drawer(&mut self, ui: &mut egui::Ui, width: f32, height: f32) {
+        let content_w = (width - 16.0).max(80.0);
         ui.allocate_ui_with_layout(
             egui::vec2(width, height),
             egui::Layout::top_down(egui::Align::Min),
@@ -4246,6 +4249,7 @@ impl ChemDrawPanel {
                 egui::ScrollArea::vertical()
                     .id_salt("chem_canvas_right_drawer")
                     .show(ui, |ui| {
+                        ui.set_max_width(content_w);
                         ui.heading(egui::RichText::new("Inspector").size(14.0));
                         ui.separator();
 
@@ -4342,21 +4346,25 @@ impl ChemDrawPanel {
                         if !self.cached_stoich.is_empty() {
                             ui.label(egui::RichText::new("Stoichiometry").strong().size(11.0));
                             for row in &self.cached_stoich {
-                                ui.label(
-                                    egui::RichText::new(format!(
-                                        "{}: {} ({:.1} g/mol, {:.1} mg)",
-                                        row.role, row.formula, row.mw, row.mass_mg
-                                    ))
-                                    .size(11.0),
+                                ui.add(
+                                    egui::Label::new(
+                                        egui::RichText::new(format!(
+                                            "{}: {} ({:.1} g/mol, {:.1} mg)",
+                                            row.role, row.formula, row.mw, row.mass_mg
+                                        ))
+                                        .size(11.0),
+                                    )
+                                    .wrap(),
                                 );
                             }
                             ui.separator();
                         }
 
                         ui.label(egui::RichText::new("3D Conformers").strong().size(11.0));
+                        let btn_w = content_w.min(ui.available_width()).max(80.0);
                         if ui
                             .add_sized(
-                                [ui.available_width(), 28.0],
+                                [btn_w, 28.0],
                                 egui::Button::new(
                                     egui::RichText::new("Generate 3D Conformers (SDF/XYZ)")
                                         .size(11.0),
@@ -6289,10 +6297,12 @@ mod tests {
         }
 
         let mut btn_hits: Vec<(egui::Rect, egui::Rect)> = Vec::new();
+        let mut stoich_hits: Vec<(egui::Rect, egui::Rect)> = Vec::new();
         fn walk(
             shape: &egui::epaint::Shape,
             clip: egui::Rect,
             hits: &mut Vec<(egui::Rect, egui::Rect)>,
+            stoich_hits: &mut Vec<(egui::Rect, egui::Rect)>,
         ) {
             match shape {
                 egui::epaint::Shape::Text(t) => {
@@ -6303,18 +6313,23 @@ mod tests {
                     {
                         let r = t.galley.rect.translate(t.pos.to_vec2());
                         hits.push((r, clip));
+                    } else if t.galley.job.text.contains("g/mol")
+                        && t.galley.job.text.contains("mg)")
+                    {
+                        let r = t.galley.rect.translate(t.pos.to_vec2());
+                        stoich_hits.push((r, clip));
                     }
                 }
                 egui::epaint::Shape::Vec(v) => {
                     for s in v {
-                        walk(s, clip, hits);
+                        walk(s, clip, hits, stoich_hits);
                     }
                 }
                 _ => {}
             }
         }
         for cs in &out.shapes {
-            walk(&cs.shape, cs.clip_rect, &mut btn_hits);
+            walk(&cs.shape, cs.clip_rect, &mut btn_hits, &mut stoich_hits);
         }
         assert!(
             !btn_hits.is_empty(),
@@ -6328,6 +6343,16 @@ mod tests {
             assert!(
                 text_rect.right() <= viewport.right() + 0.5,
                 "conformer button text overflowed viewport: text_rect={text_rect:?}, viewport={viewport:?}"
+            );
+        }
+        for (text_rect, clip_rect) in stoich_hits {
+            assert!(
+                text_rect.right() <= clip_rect.right() + 0.5,
+                "stoichiometry text clipped on right: text_rect={text_rect:?}, clip_rect={clip_rect:?}"
+            );
+            assert!(
+                text_rect.right() <= viewport.right() + 0.5,
+                "stoichiometry text overflowed viewport: text_rect={text_rect:?}, viewport={viewport:?}"
             );
         }
     }
