@@ -20,7 +20,7 @@ use crate::chem_analyt::elucidation::{
     ElucidationVerdict, ForwardSimulationConfig, ObservedSpectra, RejectedCandidate, ScoringConfig,
     SuggestionConfig, ThroughSpaceContact,
 };
-use crate::chem_analyt::{atomic_number, AnalytBond, AnalytMol};
+use crate::chem_analyt::{atomic_number, AnalytBond, AnalytMol, AtomStereoTag, BondStereoTag};
 
 /// Graph-edit move provenance tag emitted by [`enumerate_regioisomers`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -348,12 +348,29 @@ pub fn diagnose_elucidation_residuals(session: &ElucidationSessionResult) -> Res
     }
 }
 
+fn flat_constitution_key(mol: &AnalytMol) -> String {
+    let mut flat = mol.clone();
+    for a in &mut flat.atoms {
+        a.stereo_tag = AtomStereoTag::None;
+        a.implicit_h = None;
+        a.smiles_neighbor_order.clear();
+    }
+    for b in &mut flat.bonds {
+        b.stereo = BondStereoTag::None;
+    }
+    canonicalize_elucidation_smiles(&flat.to_smiles())
+}
+
 /// Deterministically expand seed SMILES into exact-formula, valence-valid constitutional isomers.
 ///
 /// Always validates and preserves every valid supplied seed even when `seeds.len() > cfg.max_candidates`
 /// (setting `truncated = true` instead of silently dropping user seeds). Enforces `validation_spec`
 /// (formula, exact mass, neutrality) on both seeds and generated expansions, and records every
 /// rejected seed in `rejected_seeds`.
+///
+/// User-supplied stereoisomers are preserved as distinct candidates, while any *generated* isomer
+/// whose stereo-stripped constitution matches a seed or an already-generated isomer is skipped
+/// (preventing a stereochemical seed from being duplicated as its flat counterpart).
 pub fn enumerate_regioisomers(
     seeds: &[String],
     validation_spec: Option<&CandidateValidationSpec>,
@@ -361,6 +378,7 @@ pub fn enumerate_regioisomers(
 ) -> IsomerExpansionResult {
     let mut candidates = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut seen_constitutions: BTreeSet<String> = BTreeSet::new();
     let mut move_counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut queue: VecDeque<(String, AnalytMol, CandidateValidationSpec, usize)> = VecDeque::new();
     let mut rejected_seeds: Vec<RejectedCandidate> = Vec::new();
@@ -391,6 +409,7 @@ pub fn enumerate_regioisomers(
             duplicates_skipped += 1;
             continue;
         }
+        seen_constitutions.insert(flat_constitution_key(&validated.mol));
         let spec = CandidateValidationSpec {
             expected_formula: Some(validated.formula.clone()),
             expected_exact_mass_da: base_spec.expected_exact_mass_da,
@@ -444,7 +463,8 @@ pub fn enumerate_regioisomers(
             let Ok(val) = validate_candidate_smiles(&raw_smi, Some(&spec)) else {
                 continue;
             };
-            if seen.contains(&val.canonical_smiles) {
+            let const_key = flat_constitution_key(&val.mol);
+            if seen.contains(&val.canonical_smiles) || seen_constitutions.contains(&const_key) {
                 duplicates_skipped += 1;
                 continue;
             }
@@ -453,6 +473,7 @@ pub fn enumerate_regioisomers(
                 break;
             }
             seen.insert(val.canonical_smiles.clone());
+            seen_constitutions.insert(const_key);
             *move_counts.entry(kind.as_str().to_string()).or_insert(0) += 1;
             candidates.push(GeneratedIsomerCandidate {
                 smiles: raw_smi,
@@ -874,7 +895,9 @@ fn generate_functional_group_swaps(mol: &AnalytMol) -> Vec<(IsomerMoveKind, Stri
         }
     }
 
-    // CONH2 + OR -> NH2 + CO2R (move carbonyl C=O from u-CONH2 onto O-R)
+    // CONH2 + OR -> NH2 + CO2R (move carbonyl C=O from u-CONH2 onto O-R, both orientations:
+    //   (a) u-NH2 + R-C(=O)-O-v (carbonyl onto R side; e.g. 4-aminophenyl acetate)
+    //   (b) u-NH2 + v-C(=O)-O-R (carbonyl inserted between v and O; e.g. methyl 4-aminobenzoate))
     for &(c_carb, n_am, u_att) in &amides {
         let Some(bi_uc) = bond_idx_between(mol, u_att, c_carb) else {
             continue;
@@ -886,20 +909,45 @@ fn generate_functional_group_swaps(mol: &AnalytMol) -> Vec<(IsomerMoveKind, Stri
             if o_eth == u_att || r_sub == u_att || r_sub == c_carb || r_sub == n_am {
                 continue;
             }
+            // Orientation (a): detach r_sub from o_eth and place C=O between r_sub and o_eth.
             let comp_r = reachable_without_edge(mol, r_sub, bi_or);
-            if comp_r.contains(&c_carb) || comp_r.contains(&o_eth) {
-                continue;
+            if !comp_r.contains(&c_carb) && !comp_r.contains(&o_eth) {
+                let mut m2 = mol.clone();
+                // u-C -> u-N, C-N -> C-R, O-R -> O-C
+                rewire_bond_endpoint(&mut m2, bi_uc, c_carb, n_am);
+                rewire_bond_endpoint(&mut m2, bi_cn, n_am, r_sub);
+                rewire_bond_endpoint(&mut m2, bi_or, r_sub, c_carb);
+                out.push((
+                    IsomerMoveKind::FunctionalGroupSwap,
+                    format!("swap CONH2 at {u_att} + OR at {o_eth} -> NH2 + CO2R (acyl-R)"),
+                    m2,
+                ));
             }
-            let mut m2 = mol.clone();
-            // u-C -> u-N, C-N -> C-R, O-R -> O-C
-            rewire_bond_endpoint(&mut m2, bi_uc, c_carb, n_am);
-            rewire_bond_endpoint(&mut m2, bi_cn, n_am, r_sub);
-            rewire_bond_endpoint(&mut m2, bi_or, r_sub, c_carb);
-            out.push((
-                IsomerMoveKind::FunctionalGroupSwap,
-                format!("swap CONH2 at {u_att} + OR at {o_eth} -> NH2 + CO2R"),
-                m2,
-            ));
+            // Orientation (b): insert C=O directly between v_att (= r_sub) and o_eth, keeping the
+            // other ether substituent intact (exact inverse of NH2 + CO2R -> CONH2 + OR).
+            let mut other_o_nbs = adj[o_eth]
+                .iter()
+                .copied()
+                .filter(|&(nb, _)| nb != r_sub && atomic_number(&mol.atoms[nb].element) != 1);
+            if let Some((r_keep, _)) = other_o_nbs.next() {
+                if other_o_nbs.next().is_none()
+                    && r_keep != c_carb
+                    && r_keep != n_am
+                    && r_keep != u_att
+                    && r_sub != o_eth
+                {
+                    let mut m3 = mol.clone();
+                    // u-C -> u-N, C-N -> C-O, v-O -> v-C (O-r_keep untouched)
+                    rewire_bond_endpoint(&mut m3, bi_uc, c_carb, n_am);
+                    rewire_bond_endpoint(&mut m3, bi_cn, n_am, o_eth);
+                    rewire_bond_endpoint(&mut m3, bi_or, o_eth, c_carb);
+                    out.push((
+                        IsomerMoveKind::FunctionalGroupSwap,
+                        format!("swap CONH2 at {u_att} + OR at {o_eth} -> NH2 + CO2R (insert C=O)"),
+                        m3,
+                    ));
+                }
+            }
         }
     }
 
@@ -1153,6 +1201,78 @@ mod tests {
                 .collect::<Vec<_>>()
         );
         assert!(fg_rev_am.candidates.iter().all(|c| c.formula == "C8H9NO2"));
+
+        // D2 round-trip: 4-methoxybenzamide must generate methyl 4-aminobenzoate (CONH2+OR -> NH2+CO2R insert C=O)
+        let expected_ester = validate_candidate_smiles("Nc1ccc(C(=O)OC)cc1", None)
+            .unwrap()
+            .canonical_smiles;
+        assert!(
+            fg_am
+                .candidates
+                .iter()
+                .any(|c| c.canonical_smiles == expected_ester),
+            "expected {expected_ester} from NC(=O)c1ccc(OC)cc1, got {:?}",
+            fg_am
+                .candidates
+                .iter()
+                .map(|c| &c.canonical_smiles)
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn phase38_r3_c1_stereo_seed_not_duplicated_and_user_stereoisomers_preserved() {
+        let cfg = IsomerExpansionConfig {
+            max_candidates: 16,
+            max_depth: 1,
+            ..Default::default()
+        };
+
+        // C1 repro: chiral seed C[C@@H](O)c1ccccc1 expanded must NOT duplicate itself as flat CC(O)c1ccccc1.
+        let exp_chiral = enumerate_regioisomers(&["C[C@@H](O)c1ccccc1".to_string()], None, &cfg);
+        let flat_keys: BTreeSet<String> = exp_chiral
+            .candidates
+            .iter()
+            .map(|c| {
+                let m = AnalytMol::from_smiles(&c.canonical_smiles).unwrap();
+                flat_constitution_key(&m)
+            })
+            .collect();
+        assert_eq!(
+            flat_keys.len(),
+            exp_chiral.candidates.len(),
+            "chiral seed duplicated its flat constitution: {:?}",
+            exp_chiral
+                .candidates
+                .iter()
+                .map(|c| &c.canonical_smiles)
+                .collect::<Vec<_>>()
+        );
+
+        // User-supplied enantiomer pair MUST remain separate candidates.
+        let exp_pair = enumerate_regioisomers(
+            &[
+                "C[C@@H](O)c1ccccc1".to_string(),
+                "C[C@H](O)c1ccccc1".to_string(),
+            ],
+            None,
+            &cfg,
+        );
+        let seed_count = exp_pair
+            .candidates
+            .iter()
+            .filter(|c| c.move_kind == IsomerMoveKind::Seed)
+            .count();
+        assert_eq!(
+            seed_count,
+            2,
+            "user-supplied stereoisomers must remain separate seeds: {:?}",
+            exp_pair
+                .candidates
+                .iter()
+                .map(|c| &c.canonical_smiles)
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]

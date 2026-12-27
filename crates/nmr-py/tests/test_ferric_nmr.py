@@ -1557,12 +1557,32 @@ def test_elucidate_structure_rich_evidence():
     assert len(a2["ranked_candidates"]) == 5
     assert a2["ranked_candidates"][0]["canonical_smiles"] == "CCOC(C)=O"
 
-    # Phase 38 R2 B4: unknown field 'integration' raises ValueError.
+    # Phase 38 R2 B4: unknown field 'integration' on new h1_peaks raises ValueError.
     with pytest.raises(ValueError):
         ferric_nmr.elucidate_structure(
             ["CCOC(=O)C"],
             {"h1_peaks": [{"shift_ppm": 4.12, "integration": 2.0}]},
         )
+
+    # Phase 38 R3 C2: legacy unknown fields in observed and 2D peaks warn instead of failing.
+    c2 = ferric_nmr.elucidate_structure(
+        ["CCOC(=O)C", "CCC(=O)OC"],
+        {
+            "solvent": "CDCl3",
+            "h1_ppm": [4.12, 2.04, 1.26],
+            "hsqc": [{"f2_ppm": 4.12, "f1_ppm": 60.4, "intensity": 99.0}],
+        },
+    )
+    wjoined = " | ".join(c2["warnings"])
+    assert "solvent" in wjoined and "intensity" in wjoined
+
+    # Phase 38 R3 C1: chiral seed does not duplicate as flat constitution; pair preserved.
+    c1_single = ferric_nmr.enumerate_regioisomers(["C[C@@H](O)c1ccccc1"], max_candidates=16, max_steps=1)
+    assert len(c1_single["candidates"]) == len({c["canonical_smiles"] for c in c1_single["candidates"]})
+    c1_pair = ferric_nmr.enumerate_regioisomers(
+        ["C[C@@H](O)c1ccccc1", "C[C@H](O)c1ccccc1"], max_candidates=16, max_steps=1
+    )
+    assert sum(1 for c in c1_pair["candidates"] if c["move_kind"] == "seed") == 2
 
     # Phase 38 R2 B3: carbonyl-preserving Murcko scaffold.
     assert ferric_nmr.extract_murcko_scaffold(

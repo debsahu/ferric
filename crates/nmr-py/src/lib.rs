@@ -1897,7 +1897,43 @@ fn elucidate_structure(
     }
     let json_mod = py.import_bound("json")?;
     let obs_json_str: String = json_mod.call_method1("dumps", (observed,))?.extract()?;
-    let obs: ObservedSpectra = serde_json::from_str(&obs_json_str)
+    let obs_val: Value = serde_json::from_str(&obs_json_str)
+        .map_err(|e| PyValueError::new_err(format!("invalid observed spectra: {e}")))?;
+    let mut warnings: Vec<String> = Vec::new();
+    if let Some(obs_obj) = obs_val.as_object() {
+        for k in obs_obj.keys() {
+            if !matches!(
+                k.as_str(),
+                "h1_ppm"
+                    | "c13_ppm"
+                    | "h1_peaks"
+                    | "c13_peaks"
+                    | "hsqc"
+                    | "hmbc"
+                    | "cosy"
+                    | "noesy"
+                    | "roesy"
+            ) {
+                warnings.push(format!("unknown field 'observed.{k}' ignored"));
+            }
+        }
+        for spec in ["hsqc", "hmbc", "cosy", "noesy", "roesy"] {
+            if let Some(arr) = obs_obj.get(spec).and_then(Value::as_array) {
+                for (idx, item) in arr.iter().enumerate() {
+                    if let Some(pk) = item.as_object() {
+                        for k in pk.keys() {
+                            if !matches!(k.as_str(), "f2_ppm" | "f1_ppm" | "carbon_type") {
+                                warnings.push(format!(
+                                    "unknown field 'observed.{spec}[{idx}].{k}' ignored"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let obs: ObservedSpectra = serde_json::from_value(obs_val)
         .map_err(|e| PyValueError::new_err(format!("invalid observed spectra: {e}")))?;
     let sol_owned = solvent.trim().to_string();
     let val = run_released(py, move || {
@@ -1978,6 +2014,11 @@ fn elucidate_structure(
         let mut out_val = serde_json::to_value(&session)
             .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?;
         if let Value::Object(ref mut obj) = out_val {
+            obj.insert(
+                "warnings".to_string(),
+                serde_json::to_value(&warnings)
+                    .map_err(|e| PyValueError::new_err(format!("serialization error: {e}")))?,
+            );
             obj.insert(
                 "critique".to_string(),
                 serde_json::to_value(&critique)

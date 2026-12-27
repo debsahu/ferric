@@ -9312,8 +9312,34 @@ impl McpServer {
             Ok(Some(out))
         };
 
+        let mut warnings: Vec<String> = Vec::new();
+        for k in args.keys() {
+            if !matches!(
+                k.as_str(),
+                "demo"
+                    | "candidates"
+                    | "observed"
+                    | "acquired_experiments"
+                    | "formula"
+                    | "solvent"
+                    | "mhz"
+                    | "exact_mass_da"
+                    | "exact_mass_tol_da"
+                    | "require_neutral"
+                    | "beta"
+                    | "expand_isomers"
+                    | "max_expanded"
+                    | "max_steps"
+                    | "allow_ring_shifts"
+                    | "allow_linker_reversals"
+                    | "allow_fg_swaps"
+            ) {
+                warnings.push(format!("unknown top-level field '{k}' ignored"));
+            }
+        }
         let parse_2d = |obj: &Map<String, Value>,
-                        key: &str|
+                        key: &str,
+                        warnings: &mut Vec<String>|
          -> Result<Option<Vec<ObservedCrossPeak2D>>, McpCallToolResult> {
             let Some(val) = obj.get(key) else {
                 return Ok(None);
@@ -9334,7 +9360,7 @@ impl McpServer {
                 ));
             }
             let mut out = Vec::with_capacity(arr.len());
-            for item in arr {
+            for (idx, item) in arr.iter().enumerate() {
                 let Some(pk_obj) = item.as_object() else {
                     return Err(McpCallToolResult::domain_error(
                         "invalid_arguments",
@@ -9343,10 +9369,7 @@ impl McpServer {
                 };
                 for k in pk_obj.keys() {
                     if !matches!(k.as_str(), "f2_ppm" | "f1_ppm" | "carbon_type") {
-                        return Err(McpCallToolResult::domain_error(
-                            "invalid_arguments",
-                            format!("unknown field '{k}' in 'observed.{key}' entry"),
-                        ));
+                        warnings.push(format!("unknown field 'observed.{key}[{idx}].{k}' ignored"));
                     }
                 }
                 let f2 = pk_obj.get("f2_ppm").and_then(Value::as_f64);
@@ -9556,10 +9579,7 @@ impl McpServer {
                                 | "noesy"
                                 | "roesy"
                         ) {
-                            return McpCallToolResult::domain_error(
-                                "invalid_arguments",
-                                format!("unknown field '{k}' in 'observed'"),
-                            );
+                            warnings.push(format!("unknown field 'observed.{k}' ignored"));
                         }
                     }
                     let h1_ppm = match parse_1d(obs_obj, "h1_ppm") {
@@ -9578,23 +9598,23 @@ impl McpServer {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
-                    let hsqc = match parse_2d(obs_obj, "hsqc") {
+                    let hsqc = match parse_2d(obs_obj, "hsqc", &mut warnings) {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
-                    let hmbc = match parse_2d(obs_obj, "hmbc") {
+                    let hmbc = match parse_2d(obs_obj, "hmbc", &mut warnings) {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
-                    let cosy = match parse_2d(obs_obj, "cosy") {
+                    let cosy = match parse_2d(obs_obj, "cosy", &mut warnings) {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
-                    let noesy = match parse_2d(obs_obj, "noesy") {
+                    let noesy = match parse_2d(obs_obj, "noesy", &mut warnings) {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
-                    let roesy = match parse_2d(obs_obj, "roesy") {
+                    let roesy = match parse_2d(obs_obj, "roesy", &mut warnings) {
                         Ok(v) => v,
                         Err(e) => return e,
                     };
@@ -9817,6 +9837,7 @@ impl McpServer {
         let mut out_payload = json!({
             "source": source,
             "synthetic_demo": synthetic_demo,
+            "warnings": warnings,
             "verdict": session.verdict.as_str(),
             "none_of_these_fit": session.none_of_these_fit,
             "none_of_these_fit_prob": session.none_of_these_fit_prob,

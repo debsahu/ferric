@@ -654,7 +654,7 @@ fn render_loop_tab(
 
         cols[1].label(
             egui::RichText::new(
-                "Observed 1H shifts (comma/space ppm, or one per line: ppm [integral] [mult] [J1,J2])",
+                "Observed 1H shifts (comma/space ppm, or one per line: ppm integral [mult] [J1,J2]; space required for integral)",
             )
             .strong()
             .size(TYPE_CAPTION_PX),
@@ -941,7 +941,8 @@ fn render_loop_tab(
         .strong()
         .size(TYPE_BODY_PX),
     );
-    ui.horizontal_wrapped(|ui| {
+    let n_sugg = res.suggestions.len();
+    if n_sugg > 0 {
         let best_unacquired_idx = res
             .suggestions
             .iter()
@@ -949,45 +950,98 @@ fn render_loop_tab(
             .filter(|(_, s)| !s.already_acquired && s.information_gain_bits > 5e-4)
             .max_by(|(_, a), (_, b)| a.information_gain_bits.total_cmp(&b.information_gain_bits))
             .map(|(idx, _)| idx);
-        for (idx, sugg) in res.suggestions.iter().enumerate() {
+        let dark = ui.visuals().dark_mode;
+        let card_bg = ui.visuals().faint_bg_color;
+        let text_primary = ui.visuals().text_color();
+        let text_muted = ui.visuals().weak_text_color();
+        let rec_accent = if dark {
+            egui::Color32::from_rgb(45, 212, 191)
+        } else {
+            egui::Color32::from_rgb(15, 118, 110)
+        };
+        let unacq_accent = if dark {
+            egui::Color32::from_rgb(148, 163, 184)
+        } else {
+            egui::Color32::from_rgb(51, 65, 85)
+        };
+        let idle_accent = if dark {
+            egui::Color32::from_gray(115)
+        } else {
+            egui::Color32::from_gray(135)
+        };
+        let render_card = |ui: &mut egui::Ui,
+                           idx: usize,
+                           sugg: &nmr_core::chem_analyt::elucidation::ExperimentSuggestion,
+                           min_h: f32| {
             let (status, accent) = if sugg.already_acquired {
-                ("acquired", egui::Color32::from_gray(130))
+                ("acquired", idle_accent)
             } else if Some(idx) == best_unacquired_idx {
-                ("recommended", egui::Color32::from_rgb(15, 118, 110))
+                ("recommended", rec_accent)
             } else if sugg.information_gain_bits > 5e-4 {
-                ("unacquired", egui::Color32::from_rgb(51, 65, 85))
+                ("unacquired", unacq_accent)
             } else {
-                ("no gain", egui::Color32::from_gray(130))
+                ("no gain", idle_accent)
             };
+            let w = ui.available_width().max(120.0);
             egui::Frame::NONE
-                .fill(egui::Color32::from_rgb(248, 250, 252))
+                .fill(card_bg)
                 .stroke(egui::Stroke::new(1.0, accent))
                 .corner_radius(egui::CornerRadius::same(4))
                 .inner_margin(egui::Margin::same(8))
                 .show(ui, |ui| {
-                    ui.set_max_width(240.0);
-                    ui.label(
-                        egui::RichText::new(format!("{} ({status})", sugg.experiment.as_str()))
-                            .strong()
-                            .size(TYPE_BODY_PX)
-                            .color(accent),
-                    );
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "MI gain: {:.3} bits | dissim: {:.2}",
-                            sugg.information_gain_bits, sugg.pairwise_dissimilarity
-                        ))
-                        .size(TYPE_CAPTION_PX)
-                        .color(egui::Color32::from_rgb(30, 41, 59)),
-                    );
-                    ui.label(
-                        egui::RichText::new(&sugg.rationale)
+                    ui.set_min_size(egui::vec2((w - 18.0).max(96.0), min_h));
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{} ({status})", sugg.experiment.as_str()))
+                                .strong()
+                                .size(TYPE_BODY_PX)
+                                .color(accent),
+                        );
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "MI: {:.3} bits | dissim: {:.2}",
+                                sugg.information_gain_bits, sugg.pairwise_dissimilarity
+                            ))
                             .size(TYPE_CAPTION_PX)
-                            .color(egui::Color32::from_gray(85)),
-                    );
+                            .color(text_primary),
+                        );
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&sugg.rationale)
+                                    .size(TYPE_CAPTION_PX)
+                                    .color(text_muted),
+                            )
+                            .wrap(),
+                        );
+                    });
                 });
+        };
+        let min_card_h = 92.0_f32;
+        if ui.available_width() >= 760.0 {
+            ui.columns(n_sugg, |cols| {
+                for (idx, sugg) in res.suggestions.iter().enumerate() {
+                    cols[idx].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        render_card(ui, idx, sugg, min_card_h);
+                    });
+                }
+            });
+        } else {
+            let mut idx = 0usize;
+            while idx < n_sugg {
+                let row_n = (n_sugg - idx).min(2);
+                ui.columns(row_n, |cols| {
+                    for k in 0..row_n {
+                        let s_idx = idx + k;
+                        cols[k].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                            render_card(ui, s_idx, &res.suggestions[s_idx], min_card_h);
+                        });
+                    }
+                });
+                ui.add_space(4.0);
+                idx += row_n;
+            }
         }
-    });
+    }
 
     ui.add_space(8.0);
     egui::CollapsingHeader::new(

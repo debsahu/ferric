@@ -1530,12 +1530,30 @@ fn phase38_r2_a3_a4_a5_b4_canonical_dedup_verdict_2d_outlier_and_strict_fields()
         "8-sigma 2D outlier NLL must stay bounded near miss+spur, got {nll_2d}"
     );
 
-    // B4: unknown field 'integration' rejected by serde(deny_unknown_fields).
+    // B4 / R3 C2: new peak structs (h1_peaks, c13_peaks) strictly reject unknown fields,
+    // while legacy ObservedSpectra and ObservedCrossPeak2D remain backward-compatible.
     let bad_h1 = serde_json::from_str::<ObservedH1Peak>(r#"{"shift_ppm": 4.12, "integration": 2}"#);
     assert!(
         bad_h1.is_err(),
-        "expected unknown field 'integration' error"
+        "expected unknown field 'integration' error on ObservedH1Peak"
     );
-    let bad_obs = serde_json::from_str::<ObservedSpectra>(r#"{"unknown_spectrum": []}"#);
-    assert!(bad_obs.is_err(), "expected unknown spectrum key error");
+    let bad_c13 = serde_json::from_str::<nmr_core::chem_analyt::elucidation::ObservedC13Peak>(
+        r#"{"shift_ppm": 60.4, "dept": "CH2"}"#,
+    );
+    assert!(
+        bad_c13.is_err(),
+        "expected unknown field 'dept' error on ObservedC13Peak"
+    );
+    let legacy_obs = serde_json::from_str::<ObservedSpectra>(r#"{"unknown_spectrum": []}"#);
+    assert!(
+        legacy_obs.is_ok(),
+        "legacy unknown fields on ObservedSpectra must deserialize (warned at API boundary)"
+    );
+    let legacy_2d = serde_json::from_str::<ObservedCrossPeak2D>(
+        r#"{"f2_ppm": 4.12, "f1_ppm": 60.4, "intensity": 100.0}"#,
+    );
+    assert!(
+        legacy_2d.is_ok(),
+        "legacy unknown fields on ObservedCrossPeak2D must deserialize (warned at API boundary)"
+    );
 }

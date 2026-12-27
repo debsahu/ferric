@@ -266,4 +266,78 @@ fn test_t38_3_elucidate_expand_isomers_flags_critique_and_errors() {
         !b4_out.status.success(),
         "expected unknown field 'integration' to fail"
     );
+
+    // 9. Phase 38 R3 C2: legacy unknown top-level, observed, and 2D fields succeed with warnings.
+    let c2_path = tmp.path.join("c2_legacy.json");
+    fs::write(
+        &c2_path,
+        serde_json::to_string(&json!({
+            "name": "sample 1",
+            "comment": "legacy note",
+            "$schema": "https://example.com/elucidate.json",
+            "candidates": ["CCOC(=O)C", "CCC(=O)OC"],
+            "observed": {
+                "solvent": "CDCl3",
+                "h1_ppm": [4.12, 2.04, 1.26],
+                "c13_ppm": [171.1, 60.4, 21.0, 14.2],
+                "hsqc": [{"f2_ppm": 4.12, "f1_ppm": 60.4, "intensity": 100.0}]
+            }
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let c2_out = Command::new(ferric_bin())
+        .args(["elucidate", "--input", c2_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run c2 legacy json");
+    assert!(
+        c2_out.status.success(),
+        "legacy unknown fields must warn, not fail: {}",
+        String::from_utf8_lossy(&c2_out.stderr)
+    );
+    let c2j: Value = serde_json::from_slice(&c2_out.stdout).expect("parse c2 json");
+    let warns = c2j["warnings"].as_array().expect("warnings array");
+    let warn_joined = warns
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    for name in ["name", "comment", "$schema", "solvent", "intensity"] {
+        assert!(
+            warn_joined.contains(name),
+            "missing warning for '{name}' in: {warn_joined}"
+        );
+    }
+
+    // 10. Phase 38 R3 D1: JSON example in docs/manual/14-structure-elucidation-and-heteronuclei.md runs cleanly with zero warnings.
+    let man_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/manual/14-structure-elucidation-and-heteronuclei.md");
+    let man_md = fs::read_to_string(&man_path).expect("read manual ch 14");
+    let json_start = man_md
+        .find("```json\n")
+        .expect("json code fence in manual ch 14")
+        + "```json\n".len();
+    let json_end = json_start
+        + man_md[json_start..]
+            .find("\n```")
+            .expect("closing fence in manual ch 14");
+    let manual_json = &man_md[json_start..json_end];
+    let d1_path = tmp.path.join("d1_manual.json");
+    fs::write(&d1_path, manual_json).unwrap();
+    let d1_out = Command::new(ferric_bin())
+        .args(["elucidate", "--input", d1_path.to_str().unwrap(), "--json"])
+        .output()
+        .expect("run manual ch 14 json example");
+    assert!(
+        d1_out.status.success(),
+        "manual ch 14 JSON example failed: {}",
+        String::from_utf8_lossy(&d1_out.stderr)
+    );
+    let d1j: Value = serde_json::from_slice(&d1_out.stdout).expect("parse d1 json");
+    assert_eq!(
+        d1j["warnings"].as_array().map(Vec::len),
+        Some(0),
+        "manual ch 14 JSON example emitted warnings: {:?}",
+        d1j["warnings"]
+    );
 }

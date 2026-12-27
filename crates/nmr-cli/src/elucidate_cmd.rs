@@ -45,7 +45,6 @@ const MAX_ELUCIDATE_PEAKS_PER_SPECTRUM: usize = 1_024;
 const DEFAULT_SPECTROMETER_MHZ: f64 = 400.0;
 
 #[derive(Clone, Debug, Default, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ObservedJson {
     #[serde(default)]
     h1_ppm: Option<Vec<f64>>,
@@ -123,7 +122,6 @@ impl ObservedJson {
 }
 
 #[derive(Clone, Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct ElucidateJsonInput {
     candidates: Vec<String>,
     #[serde(default)]
@@ -172,6 +170,8 @@ struct ElucidateCliOutput {
     solvent: Option<String>,
     mhz: f64,
     field_note: &'static str,
+    #[serde(default)]
+    warnings: Vec<String>,
     critique: ResidualCritique,
     #[serde(skip_serializing_if = "Option::is_none")]
     expansion: Option<ElucidateExpansionSummary>,
@@ -387,6 +387,9 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
             exp.generated_count, exp.rejected_seed_count
         );
     }
+    for w in &out_obj.warnings {
+        let _ = writeln!(out, "  Warning:          {w}");
+    }
     let _ = writeln!(out, "  Summary:          {}", s.summary_note);
 
     let _ = writeln!(out, "\nRanked candidates ({}):", s.ranked_candidates.len());
@@ -468,6 +471,64 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
     }
 
     out
+}
+
+fn collect_unknown_elucidate_fields(raw: &serde_json::Value) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let Some(root) = raw.as_object() else {
+        return warnings;
+    };
+    for k in root.keys() {
+        if !matches!(
+            k.as_str(),
+            "candidates"
+                | "observed"
+                | "formula"
+                | "solvent"
+                | "mhz"
+                | "exact_mass_da"
+                | "exact_mass_tol_da"
+                | "require_neutral"
+                | "beta"
+                | "through_space_contacts"
+        ) {
+            warnings.push(format!("unknown top-level field '{k}' ignored"));
+        }
+    }
+    if let Some(obs) = root.get("observed").and_then(serde_json::Value::as_object) {
+        for k in obs.keys() {
+            if !matches!(
+                k.as_str(),
+                "h1_ppm"
+                    | "c13_ppm"
+                    | "h1_peaks"
+                    | "c13_peaks"
+                    | "hsqc"
+                    | "hmbc"
+                    | "cosy"
+                    | "noesy"
+                    | "roesy"
+            ) {
+                warnings.push(format!("unknown field 'observed.{k}' ignored"));
+            }
+        }
+        for spec in ["hsqc", "hmbc", "cosy", "noesy", "roesy"] {
+            if let Some(arr) = obs.get(spec).and_then(serde_json::Value::as_array) {
+                for (idx, item) in arr.iter().enumerate() {
+                    if let Some(pk) = item.as_object() {
+                        for k in pk.keys() {
+                            if !matches!(k.as_str(), "f2_ppm" | "f1_ppm" | "carbon_type") {
+                                warnings.push(format!(
+                                    "unknown field 'observed.{spec}[{idx}].{k}' ignored"
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    warnings
 }
 
 pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
@@ -558,19 +619,22 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         return Err("pass only one of --demo or --input, not both".to_string());
     }
 
-    let (payload, source, synthetic_demo) = if demo {
+    let (payload, source, synthetic_demo, warnings) = if demo {
         let (p, src) = demo_synthetic_input(solvent_override.as_deref())?;
-        (p, src, true)
+        (p, src, true, Vec::new())
     } else if let Some(ref ip) = input_path {
         let raw = read_bounded_utf8(ip, MAX_ELUCIDATE_INPUT_BYTES, "elucidate JSON input")?;
-        let parsed: ElucidateJsonInput = serde_json::from_str(&raw)
+        let val: serde_json::Value = serde_json::from_str(&raw)
+            .map_err(|e| format!("invalid elucidate JSON input '{}': {e}", ip.display()))?;
+        let warnings = collect_unknown_elucidate_fields(&val);
+        let parsed: ElucidateJsonInput = serde_json::from_value(val)
             .map_err(|e| format!("invalid elucidate JSON input '{}': {e}", ip.display()))?;
         let label = ip
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("input.json")
             .to_string();
-        (parsed, label, false)
+        (parsed, label, false, warnings)
     } else {
         return Err(format!(
             "missing input: supply --input <case.json> or --demo\n\n{}",
@@ -691,6 +755,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         solvent,
         mhz,
         field_note: "forward shift simulation in ppm is field-independent",
+        warnings,
         critique,
         expansion,
         session,

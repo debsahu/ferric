@@ -4555,7 +4555,7 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         "CCOC(C)=O"
     );
 
-    // Phase 38 R2 B4: unknown field 'integration' rejected as invalid_arguments.
+    // Phase 38 R2 B4: unknown field 'integration' on new h1_peaks rejected as invalid_arguments.
     let b4_mcp = call(
         &mut server,
         "elucidate_structure_loop",
@@ -4567,15 +4567,30 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         }),
     );
     assert_eq!(b4_mcp["result"]["isError"], true);
-    let b4_obs_mcp = call(
+    // Phase 38 R3 C2: legacy unknown top-level, observed, and 2D keys succeed with warnings.
+    let c2_mcp = call(
         &mut server,
         "elucidate_structure_loop",
         json!({
-            "candidates": ["CCOC(=O)C"],
-            "observed": { "bogus_key": [] }
+            "name": "sample 1",
+            "candidates": ["CCOC(=O)C", "CCC(=O)OC"],
+            "observed": {
+                "bogus_key": [],
+                "hsqc": [{"f2_ppm": 4.12, "f1_ppm": 60.4, "intensity": 100.0}]
+            }
         }),
     );
-    assert_eq!(b4_obs_mcp["result"]["isError"], true);
+    assert_eq!(c2_mcp["result"]["isError"], false, "{c2_mcp}");
+    let wtxt = c2_mcp["result"]["structuredContent"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    for k in ["name", "bogus_key", "intensity"] {
+        assert!(wtxt.contains(k), "missing MCP warning for '{k}': {wtxt}");
+    }
 
     // 3. predict_heteronucleus_shifts: valid multi-nucleus + calibrated NMRexp GNN metadata
     let het_all = call(

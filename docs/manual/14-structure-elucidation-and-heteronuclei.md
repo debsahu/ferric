@@ -90,11 +90,11 @@ Supported CLI flags for `ferric elucidate`: `--demo`, `--input`, `--formula`, `-
   - Follow-up fixes (`66af300` for 1D, R2 for 2D) aligned Hungarian matching cost with Gaussian `0.5 * z^2` NLL (preventing single-outlier `z > 4.0` NLL explosions), added standard ACS multiplicity aliases (`brs`/`br.s`/`br. s`, `brd`/`brt`/`brq`/`brm`, `app`/`ap`, `hex`/`hext`, `hept`), switched canonical deduplication to `chem_mol::smiles_inchi::write_canonical_smiles`, prevented `converged` without usable peaks or competing candidates, and enabled strict `deny_unknown_fields` on observed peak inputs.
   - **Scope exclusions (not run in this slice):** Google-20 was intentionally excluded from tuning/calibration per `REQUEST_03` anti-bench-maxing rules, and a multi-round `T38.3` autonomous agentic benchmark is deferred to a dedicated follow-up with the Phase 39 structure generator.
 
-The input JSON schema mirrors the `nmr-core::chem_analyt::elucidation` data structures (`ObservedSpectra`, `ObservedCrossPeak2D`, `CandidateValidationSpec`, `ForwardSimulationConfig`, `ScoringConfig`, `SuggestionConfig`, `ThroughSpaceContact`):
+The input JSON schema accepted by `ferric elucidate --input` matches `ferric elucidate --help`:
 
 ```json
 {
-  "candidate_smiles": [
+  "candidates": [
     "CCCC(=O)OCC",
     "CCC(=O)OCCC",
     "CC(C)C(=O)OCC"
@@ -115,54 +115,24 @@ The input JSON schema mirrors the `nmr-core::chem_analyt::elucidation` data stru
     "noesy": null,
     "roesy": null
   },
-  "validation_spec": {
-    "expected_formula": "C6H12O2",
-    "expected_exact_mass_da": null,
-    "exact_mass_tol_da": null,
-    "require_neutral": true
-  },
-  "sim_config": {
-    "solvent": "CDCl3",
-    "predictor_mode": "Ensemble",
-    "include_hmbc_2bond": true,
-    "include_hmbc_3bond": true,
-    "include_cosy_geminal": false,
-    "noesy_cutoff_angstrom": 5.0,
-    "noesy_topological_max_bonds": 4
-  },
-  "score_config": {
-    "min_sigma_h1_ppm": 0.25,
-    "min_sigma_c13_ppm": 2.5,
-    "missing_penalty_1d": 4.0,
-    "spurious_penalty_1d": 4.0,
-    "missing_penalty_2d": 4.5,
-    "spurious_penalty_2d": 4.5,
-    "weight_h1": 1.0,
-    "weight_c13": 1.0,
-    "weight_hsqc": 1.0,
-    "weight_hmbc": 1.25,
-    "weight_cosy": 1.25,
-    "weight_noesy": 1.0,
-    "weight_roesy": 1.0,
-    "beta": 1.0
-  },
-  "suggestion_config": {
-    "tol_h1_ppm": 0.15,
-    "tol_c13_ppm": 2.0,
-    "channel_gamma": 6.0,
-    "top_k": 6,
-    "max_distinguishing_pairs": 8
-  },
-  "through_space_by_smiles": null
+  "formula": "C6H12O2",
+  "solvent": "CDCl3",
+  "mhz": 400.0,
+  "exact_mass_da": null,
+  "exact_mass_tol_da": null,
+  "require_neutral": true,
+  "beta": 0.47,
+  "through_space_contacts": null
 }
 ```
 
-- `observed.h1_ppm`, `observed.c13_ppm`, and each 2D list (`hsqc`, `hmbc`, `cosy`, `noesy`, `roesy`) are optional (`null` = not acquired); 2D cross-peaks use `{ "f2_ppm": <f64>, "f1_ppm": <f64> }` (with optional `"carbon_type": "CH" | "CH2" | "CH3"` on `hsqc`; quaternary `"C"` is rejected on HSQC). Unknown JSON fields (such as `"integration"` instead of `"integral"`) are rejected strictly (`deny_unknown_fields`).
+- `observed.h1_ppm`, `observed.c13_ppm`, and each 2D list (`hsqc`, `hmbc`, `cosy`, `noesy`, `roesy`) are optional (`null` = not acquired); 2D cross-peaks use `{ "f2_ppm": <f64>, "f1_ppm": <f64> }` (with optional `"carbon_type": "CH" | "CH2" | "CH3"` on `hsqc`; quaternary `"C"` is rejected on HSQC).
+- **Backward-compatible unknown fields:** unknown fields inside the new `h1_peaks` and `c13_peaks` entries (such as `"integration"` instead of `"integral"`) are rejected strictly (`deny_unknown_fields`). Legacy top-level, `observed`, and 2D peak unknown fields (e.g., `"name"`, `"comment"`, `"$schema"`, `"intensity"`) are accepted and reported in `warnings` (both text output and JSON) so existing v0.25.0 input files continue to run while misspelt keys remain visible.
 - Optional rich 1D peak lists (`observed.h1_peaks` and `observed.c13_peaks`) are mutually exclusive with `h1_ppm` and `c13_ppm` respectively:
   - `h1_peaks`: `{ "shift_ppm": <f64>, "integral": <f64 > 0>, "multiplicity": "s|d|t|q|quin|sext|sept|oct|non|dd|dt|ddt|br s|m", "j_hz": [<f64 >= 0>] }` (all fields except `shift_ppm` optional). Scored with soft, bounded penalties so overlap, `"m"`, exchangeable broad `OH`/`NH`, unnormalized integral ratios (robust median scaling), and single noisy peaks cannot eliminate the true structure.
   - `c13_peaks`: `{ "shift_ppm": <f64>, "carbon_type": "C|CH|CH2|CH3" }`. Uses DEPT-135 phase-aware penalties (`0.0` exact, `0.8` `CH`↔`CH3`, `1.6` `CH2` vs `CH`/`CH3`, `1.8` `C` vs protonated).
   - **Anti-double-counting:** if any `c13_peaks` entry supplies `carbon_type`, carbon multiplicity is scored from `c13_peaks` **only** and `hsqc[*].carbon_type` is skipped (recorded explicitly in `evidence_breakdown[*].note`).
-- `validation_spec`, `sim_config`, `score_config` (dev-calibrated defaults fitted strictly on 60% scaffold-split `dev_unseen_v2.jsonl`: `beta = 0.47`, `weight_h1_integration = 0.5`, `weight_h1_multiplicity = 0.6`, `weight_h1_j_coupling = 0.6`, `weight_carbon_type = 0.7`; explicit overrides remain honored), `suggestion_config`, and `through_space_by_smiles` are optional and fall back to defaults when omitted. CLI `--formula`, `--solvent`, and `--mhz` apply directly to the validation and simulation context.
+- `formula`, `solvent`, `mhz`, `exact_mass_da`, `exact_mass_tol_da`, `require_neutral`, `beta` (dev-calibrated default `0.47`; weights `0.5/0.6/0.6/0.7` fitted strictly on 60% scaffold-split `dev_unseen_v2.jsonl`), and `through_space_contacts` are optional and fall back to defaults when omitted. CLI `--formula`, `--solvent`, and `--mhz` apply directly to the validation and simulation context.
 - **Relative probability caveat & `"none of these fit"` gate:** Candidate posteriors are normalized strictly over the supplied pool (`sum == 1.0` across supplied candidates). To detect missing true structures independently of decoy pool size, `ElucidationSessionResult` evaluates a monotone logistic `"none of these fit"` detector on the rank-1 candidate's per-peak 1D residual cost, unexplained peak fraction, and worst-peak z-score (`none_of_these_fit`, `none_of_these_fit_prob`, `none_of_these_fit_reason`). When triggered, `verdict` is set to `scaffold_restart_required` (`ScaffoldRestartRequired`). Empty observed peak lists or single uncompared candidates never emit `converged` (they report `refine_connectivity`).
   - *Dev-Val circularity & current `0.5 * z^2` numbers:* In `scripts/calibrate_elucidation_dev.py` (`dev_unseen_v2.jsonl`, `n = 112` pools, `37` omitted), only `1H` and `13C` chemical shifts were experimental; multiplicities, `J`, integrals, and carbon types used for the `+2`/`+3` steps were FERRIC's own forward predictions for the true structure plus synthetic noise (partly circular, not purely experimental). With the current `0.5 * z^2` matching fix and retained constants (`beta = 0.47`, weights `0.5/0.6/0.6/0.7`, **not** refit), Dev-Val `"none of these fit"` reports **90.0% precision (`18/20`) / 48.6% recall (`18/37`) / 81.2% accuracy (`91/112`)** (`2/75` false alarms; compare pre-`66af300` `86.2% / 67.6% / 85.7%`, and pre-`66af300` non-omitted ablation `n = 75` Top-1 / NLL / Brier of **94.7% / 0.269 / 0.038** `baseline` -> **97.3% / 0.128 / 0.019** `+1` -> **96.0% / 0.100 / 0.017** `+2` -> **96.0% / 0.100 / 0.014** `+3`). Because the effective threshold shifts conservatively, false alarms drop on valid pools while **close-isomer omitted pools are often missed** (best interpreted as a low-false-alarm check for gross scaffold mismatch rather than a sensitive detector of close positional isomers).
 - Output JSON emits `ElucidationSessionResult`: `ranked_candidates` (each with `evidence_breakdown` showing `evidence_type`, `raw_cost`, `weight`, `weighted_cost`, `log_likelihood_delta`, `evaluated_count`, and optional `note`), `rejected_candidates`, `acquired_experiments`, `suggestions`, `top_candidate_posterior`, `posterior_entropy_bits`, `is_degenerate`, `none_of_these_fit`, `none_of_these_fit_prob`, `none_of_these_fit_reason`, `probability_scope_note`, `verdict`, and `summary_note`.

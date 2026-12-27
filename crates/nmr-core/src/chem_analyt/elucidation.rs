@@ -1057,7 +1057,6 @@ pub struct ObservedC13Peak {
 
 /// Experimental 2D cross-peak `(f2_ppm, f1_ppm)` observed in a spectrum.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ObservedCrossPeak2D {
     pub f2_ppm: f64,
     pub f1_ppm: f64,
@@ -1067,7 +1066,6 @@ pub struct ObservedCrossPeak2D {
 
 /// Collection of acquired experimental 1D/2D peak lists (`None` = not acquired).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 pub struct ObservedSpectra {
     pub h1_ppm: Option<Vec<f64>>,
     pub c13_ppm: Option<Vec<f64>>,
