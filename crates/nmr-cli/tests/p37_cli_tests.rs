@@ -302,21 +302,30 @@ fn test_request02_unfamiliar_warnings_in_chem_and_hetero_cli() {
         }
     }
 
-    // 4. Ordinary toluene stays familiar / calibrated in `ferric chem info --json`
-    let tol_out = Command::new(ferric_bin())
-        .args([
-            "chem",
-            "info",
-            "--smiles",
-            "Cc1ccccc1",
-            "--solvent",
-            "CDCl3",
-            "--json",
-        ])
-        .output()
-        .expect("run toluene chem info json");
-    assert!(tol_out.status.success());
-    let tv: Value = serde_json::from_slice(&tol_out.stdout).unwrap();
-    assert_eq!(tv["has_unfamiliar_atoms"], false);
-    assert_eq!(tv["uncertainty_calibrated"], true);
+    // 4. Ordinary toluene and ethanol are never falsely flagged on 1H/13C, and since
+    //    the 1H/13C familiarity check is disabled (did not beat chance on dev_unseen_v2),
+    //    `uncertainty_calibrated` honestly stays false rather than claiming calibration.
+    for (name, smi) in [("toluene", "Cc1ccccc1"), ("ethanol", "CCO")] {
+        let out = Command::new(ferric_bin())
+            .args([
+                "chem",
+                "info",
+                "--smiles",
+                smi,
+                "--solvent",
+                "CDCl3",
+                "--json",
+            ])
+            .output()
+            .expect("run ordinary chem info json");
+        assert!(out.status.success(), "{name}");
+        let tv: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(tv["has_unfamiliar_atoms"], false, "{name}");
+        assert_eq!(tv["uncertainty_calibrated"], false, "{name}");
+        let lbl = tv["uncertainty_label"].as_str().unwrap_or("");
+        assert!(
+            lbl.contains("unavailable"),
+            "{name}: unexpected uncertainty_label='{lbl}'"
+        );
+    }
 }
