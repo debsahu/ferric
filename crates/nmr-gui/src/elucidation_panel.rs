@@ -41,6 +41,10 @@ use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     predict_all_heteronucleus_shifts_in_solvent, HeteroNucleus, HeteroShiftPrediction,
     NMREXP_CANONICAL_LICENSE, NMREXP_GNN_SOURCE_TAG, NMREXP_RULE_SOURCE_TAG, NMREXP_SOURCE_DOI,
 };
+use nmr_core::chem_analyt::isomer_search::{
+    diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
+    IsomerExpansionResult, IsomerMoveKind, ResidualCritique,
+};
 use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::evidence_graph::EvidenceGraph;
 use nmr_core::lazy_model_loader::LazyModelState;
@@ -136,6 +140,10 @@ pub struct ElucidationPanelState {
     pub candidates_text: String,
     pub h1_shifts_text: String,
     pub c13_shifts_text: String,
+    pub expand_isomers: bool,
+    pub expand_max_candidates: usize,
+    pub expansion_result: Option<IsomerExpansionResult>,
+    pub residual_critique: Option<ResidualCritique>,
     pub active_preset_label: String,
     preset_snapshot: Option<(String, String, String)>,
     pub session_result: Option<ElucidationSessionResult>,
@@ -171,6 +179,10 @@ impl ElucidationPanelState {
             candidates_text: String::new(),
             h1_shifts_text: String::new(),
             c13_shifts_text: String::new(),
+            expand_isomers: false,
+            expand_max_candidates: 32,
+            expansion_result: None,
+            residual_critique: None,
             active_preset_label: String::new(),
             preset_snapshot: None,
             session_result: None,
@@ -274,16 +286,37 @@ impl ElucidationPanelState {
         let score_cfg = ScoringConfig::default();
         let sugg_cfg = SuggestionConfig::default();
 
-        match run_elucidation_loop(
-            &candidates,
-            &observed,
-            None,
-            &sim_cfg,
-            &score_cfg,
-            &sugg_cfg,
-            None,
-        ) {
-            Ok(res) => {
+        let loop_out = if self.expand_isomers {
+            let exp_cfg = IsomerExpansionConfig {
+                max_candidates: self.expand_max_candidates.clamp(4, 128),
+                max_depth: 1,
+                ..Default::default()
+            };
+            expand_and_rank_regioisomers(
+                &candidates,
+                &observed,
+                &exp_cfg,
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+            )
+            .map(|(exp, res)| (Some(exp), res))
+        } else {
+            run_elucidation_loop(
+                &candidates,
+                &observed,
+                None,
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+                None,
+            )
+            .map(|res| (None, res))
+        };
+
+        match loop_out {
+            Ok((exp_opt, res)) => {
+                let critique = diagnose_elucidation_residuals(&res);
                 let top_smi = res
                     .ranked_candidates
                     .first()
@@ -304,11 +337,15 @@ impl ElucidationPanelState {
                     res.rejected_candidates.len(),
                     res.suggestions.len()
                 );
+                self.expansion_result = exp_opt;
+                self.residual_critique = Some(critique);
                 self.session_result = Some(res);
                 self.evidence_json = json;
             }
             Err(e) => {
                 self.session_result = None;
+                self.expansion_result = None;
+                self.residual_critique = None;
                 self.evidence_json.clear();
                 self.loop_error = Some(format!("{} ({}): {e}", e.code(), "elucidation aborted"));
                 self.status_message = "Elucidation failed; stale results cleared.".to_string();
@@ -640,7 +677,22 @@ fn render_loop_tab(
                 .desired_width(f32::INFINITY)
                 .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
         );
-        cols[1].add_space(6.0);
+        cols[1].add_space(4.0);
+        cols[1].horizontal(|ui| {
+            ui.checkbox(
+                &mut state.expand_isomers,
+                egui::RichText::new("Expand Regioisomers").size(TYPE_CAPTION_PX),
+            );
+            if state.expand_isomers {
+                ui.label(egui::RichText::new("max:").size(TYPE_CAPTION_PX));
+                ui.add(
+                    egui::DragValue::new(&mut state.expand_max_candidates)
+                        .range(4..=128)
+                        .speed(1),
+                );
+            }
+        });
+        cols[1].add_space(4.0);
         if cols[1]
             .button(
                 egui::RichText::new("Run Elucidation Loop")
@@ -688,16 +740,28 @@ fn render_loop_tab(
     }
 
     if res.none_of_these_fit {
-        let reason = res.none_of_these_fit_reason.as_deref().unwrap_or(
-            "Best candidate does not adequately explain the observed spectra; consider restarting with a broader scaffold set.",
-        );
+        let mut body = res.none_of_these_fit_reason.clone().unwrap_or_else(|| {
+            "Best candidate does not adequately explain the observed spectra; consider restarting with a broader scaffold set.".to_string()
+        });
+        if let Some(ref crit) = state.residual_critique {
+            if let Some(ref scaf) = crit.banned_scaffold_signature {
+                body.push_str(&format!("\nBanned Murcko scaffold: {scaf}"));
+            }
+            if !crit.unexplained_shift_regions.is_empty() {
+                body.push_str(&format!(
+                    "\nUnexplained regions: {}",
+                    crit.unexplained_shift_regions.join("; ")
+                ));
+            }
+            body.push_str(&format!("\n{}", crit.summary));
+        }
         render_amber_banner(
             ui,
             &format!(
                 "None of these fit — Scaffold restart recommended (p_none={:.2})",
                 res.none_of_these_fit_prob
             ),
-            reason,
+            &body,
         );
         ui.add_space(6.0);
     }
@@ -721,6 +785,7 @@ fn render_loop_tab(
             .size(TYPE_CAPTION_PX)
             .color(egui::Color32::from_gray(95)),
     );
+    let show_moves = state.expansion_result.is_some();
     egui::Grid::new("elucidation_ranked_grid")
         .striped(true)
         .min_col_width(58.0)
@@ -736,6 +801,9 @@ fn render_loop_tab(
                 "M / Miss / Spur",
             ] {
                 ui.label(egui::RichText::new(hdr).strong().size(TYPE_CAPTION_PX));
+            }
+            if show_moves {
+                ui.label(egui::RichText::new("Move").strong().size(TYPE_CAPTION_PX));
             }
             ui.end_row();
             for cand in &res.ranked_candidates {
@@ -769,6 +837,25 @@ fn render_loop_tab(
                     ))
                     .size(TYPE_CAPTION_PX),
                 );
+                if show_moves {
+                    let badge = state
+                        .expansion_result
+                        .as_ref()
+                        .and_then(|e| {
+                            e.candidates
+                                .iter()
+                                .find(|gc| gc.canonical_smiles == cand.canonical_smiles)
+                        })
+                        .map(|gc| match gc.move_kind {
+                            IsomerMoveKind::Seed => "Seed",
+                            IsomerMoveKind::RingPositionShift => "Ring Shift",
+                            IsomerMoveKind::CrossRingSwap => "Cross-Ring",
+                            IsomerMoveKind::LinkerReversal => "Linker Rev",
+                            IsomerMoveKind::FunctionalGroupSwap => "FG Swap",
+                        })
+                        .unwrap_or("-");
+                    ui.label(egui::RichText::new(badge).size(TYPE_CAPTION_PX));
+                }
                 ui.end_row();
             }
         });

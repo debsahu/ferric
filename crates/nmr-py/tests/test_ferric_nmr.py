@@ -1509,6 +1509,24 @@ def test_elucidate_structure_rich_evidence():
     )
     assert nof["none_of_these_fit"] is True
     assert nof["verdict"] == "scaffold_restart_required"
+    assert nof["critique"]["banned_scaffold_signature"] == "ACYCLIC"
+
+    # T38.3: expand_isomers, enumerate_regioisomers, extract_murcko_scaffold
+    exp = ferric_nmr.elucidate_structure(
+        ["Cc1ccc(O)cc1"],
+        {"h1_ppm": [7.01, 6.72, 2.26], "c13_ppm": [153.4, 130.1, 130.0, 115.2, 20.5]},
+        expand_isomers=True,
+        max_expanded=16,
+        max_steps=1,
+    )
+    assert exp["expansion"]["generated_count"] >= 3
+    assert "provenance" in exp["expansion"]
+    assert "verdict" in exp["critique"]
+
+    enum_res = ferric_nmr.enumerate_regioisomers(["Cc1ccc(O)cc1"], max_candidates=16, max_steps=1)
+    assert len(enum_res["candidates"]) >= 3
+    assert ferric_nmr.extract_murcko_scaffold("CCC(=O)OCC") == "ACYCLIC"
+    assert ferric_nmr.extract_murcko_scaffold("Cc1ccccc1") == "c1ccccc1"
 
     with pytest.raises(ValueError):
         ferric_nmr.elucidate_structure(

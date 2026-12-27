@@ -81,10 +81,10 @@ Honest uncalibrated pre-training `literature-estimate ±σ` evaluation against e
 ## 7. Wave 2 CLI, MCP, GUI & Documentation Contract
 
 1. **CLI Subcommands (`nmr-cli`):**
-   - `ferric elucidate`: `--demo` (explicitly synthetic), `--input` (JSON matching `ObservedSpectra` + optional `validation_spec`/`sim_config`/`score_config`/`suggestion_config`/`through_space_by_smiles`), `--formula`, `--solvent`, `--mhz`, `--json`, `-o`, `--out`, `-h`, `--help`.
+   - `ferric elucidate`: `--demo` (explicitly synthetic), `--input` (JSON matching `ObservedSpectra` + optional `validation_spec`/`sim_config`/`score_config`/`suggestion_config`/`through_space_by_smiles`), `--formula`, `--solvent`, `--mhz`, `--expand-isomers`, `--max-expanded`, `--max-steps`, `--no-ring-shifts`, `--no-linker-reversals`, `--no-fg-swaps`, `--json`, `-o`, `--out`, `-h`, `--help`.
    - `ferric heteronuclei`: `--smiles`, `--nucleus` (`19F`, `31P`, `11B`, `29Si`, `all`), `--nmrexp-weights`, `--nmrexp-sha256`, `--json`, `-o`, `--out`, `-h`, `--help`.
 2. **Read-Only Sandboxed MCP Tools (`nmr-core::mcp` — total tools: 34, read-only: 28):**
-   - `elucidate_structure_loop`: closed-loop CASE validation, forward simulation, scoring, rejected-candidate surfacing, and Shannon MI 2D recommendations.
+   - `elucidate_structure_loop`: closed-loop CASE validation, forward simulation, scoring, rejected-candidate surfacing, optional `expand_isomers`/`max_expanded`/`max_steps`/`allow_*`, `critique` (`ResidualCritique` + banned Murcko scaffold), and Shannon MI 2D recommendations.
    - `predict_heteronucleus_shifts`: `19F`/`31P`/`11B`/`29Si` shifts, uncalibrated `literature-estimate ±σ`, and *J*-couplings with optional fail-closed SHA-256-verified `NMREXP-V1` weights.
    - `conformer_dp4_score`: Boltzmann-averaged 3D conformer shifts and `DP4`/`DP4+` stereoisomer posterior probabilities.
 3. **2D Sketcher GUI (`crates/nmr-gui/src/chem_canvas.rs`):**

@@ -637,6 +637,8 @@ ferric elucidate --demo --json
 ferric elucidate \
   --input ./data/elucidation_input.json \
   [--formula C6H12O2] [--solvent CDCl3] [--mhz 600] \
+  [--expand-isomers] [--max-expanded 64] [--max-steps 1] \
+  [--no-ring-shifts] [--no-linker-reversals] [--no-fg-swaps] \
   [--json] [-o ./out/elucidation.json] [--out ./out/elucidation.json] [-h|--help]
 
 # Heteronucleus chemical-shift & J-coupling prediction (19F | 31P | 11B | 29Si | all)

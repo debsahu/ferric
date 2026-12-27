@@ -4468,6 +4468,46 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         .unwrap()
         .contains("relative to the supplied candidate pool"));
     assert!(nsc["none_of_these_fit_reason"].as_str().is_some());
+    assert_eq!(nsc["critique"]["banned_scaffold_signature"], "ACYCLIC");
+
+    // T38.3: expand_isomers in MCP returns expansion provenance + critique
+    let exp_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["Cc1ccc(O)cc1"],
+            "observed": {
+                "h1_ppm": [7.01, 6.72, 2.26],
+                "c13_ppm": [153.4, 130.1, 130.0, 115.2, 20.5]
+            },
+            "expand_isomers": true,
+            "max_expanded": 16,
+            "max_steps": 1
+        }),
+    );
+    assert_eq!(exp_mcp["result"]["isError"], false, "{exp_mcp}");
+    let esc = &exp_mcp["result"]["structuredContent"];
+    assert!(esc["expansion"]["generated_count"].as_u64().unwrap() >= 3);
+    assert!(esc["expansion"]["provenance"].is_object());
+    assert!(esc["critique"]["verdict"].is_string());
+
+    // Invalid max_expanded / max_steps rejected
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "candidates": ["CCO"], "expand_isomers": true, "max_steps": 3 }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "candidates": ["CCO"], "expand_isomers": true, "max_expanded": 0 }),
+        )["result"]["isError"],
+        true
+    );
 
     // 3. predict_heteronucleus_shifts: valid multi-nucleus + calibrated NMRexp GNN metadata
     let het_all = call(

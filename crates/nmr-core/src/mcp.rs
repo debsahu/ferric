@@ -76,6 +76,9 @@ use crate::chem_analyt::heteronuclei_nmrexp::{
     predict_all_heteronucleus_shifts_with_mode, predict_heteronucleus_shifts_with_mode,
     resolve_hetero_solvent, HeteroNucleus, HeteroPredictorMode,
 };
+use crate::chem_analyt::isomer_search::{
+    diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
+};
 use crate::chem_analyt::AnalytMol;
 use crate::classify::classify_nmr_workspace;
 use crate::cofold_bridge::{
@@ -9232,6 +9235,46 @@ impl McpServer {
             .get("require_neutral")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let expand_isomers = args
+            .get("expand_isomers")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let max_expanded = match args.get("max_expanded") {
+            None | Some(Value::Null) => 64usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=256).contains(&n) => n as usize,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'max_expanded' must be an integer in 1..=256",
+                    );
+                }
+            },
+        };
+        let max_steps = match args.get("max_steps") {
+            None | Some(Value::Null) => 1usize,
+            Some(v) => match v.as_u64() {
+                Some(n) if (1..=2).contains(&n) => n as usize,
+                _ => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'max_steps' must be an integer in 1..=2",
+                    );
+                }
+            },
+        };
+        let allow_ring_shifts = args
+            .get("allow_ring_shifts")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let allow_linker_reversals = args
+            .get("allow_linker_reversals")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let allow_fg_swaps = args
+            .get("allow_fg_swaps")
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
 
         let parse_1d = |obj: &Map<String, Value>,
                         key: &str|
@@ -9623,29 +9666,83 @@ impl McpServer {
         };
         let sugg_cfg = SuggestionConfig::default();
 
-        let session = match run_elucidation_loop(
-            &candidates,
-            &observed,
-            validation_spec.as_ref(),
-            &sim_cfg,
-            &score_cfg,
-            &sugg_cfg,
-            None,
-        ) {
-            Ok(s) => s,
-            Err(e) => {
-                let code = match e {
-                    crate::chem_analyt::elucidation::ElucidationError::InvalidInput { .. } => {
-                        "invalid_arguments"
+        let (session, expansion_json) = if expand_isomers {
+            let exp_cfg = IsomerExpansionConfig {
+                max_candidates: max_expanded,
+                max_depth: max_steps,
+                enable_ring_position_shift: allow_ring_shifts,
+                enable_cross_ring_swap: true,
+                enable_linker_reversal: allow_linker_reversals,
+                enable_functional_group_swap: allow_fg_swaps,
+                require_neutral,
+            };
+            match expand_and_rank_regioisomers(
+                &candidates,
+                &observed,
+                &exp_cfg,
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+            ) {
+                Ok((exp_res, sess)) => {
+                    let mut prov = Map::new();
+                    for c in &exp_res.candidates {
+                        prov.insert(
+                            c.canonical_smiles.clone(),
+                            json!({
+                                "move_kind": c.move_kind.as_str(),
+                                "parent_smiles": c.parent_smiles,
+                                "step": c.depth,
+                            }),
+                        );
                     }
-                    _ => "elucidation_error",
-                };
-                return McpCallToolResult::domain_error(
-                    code,
-                    structured_parse_error(code, &e.to_string()),
-                );
+                    (
+                        sess,
+                        Some(json!({
+                            "generated_count": exp_res.candidates.len(),
+                            "provenance": prov,
+                        })),
+                    )
+                }
+                Err(e) => {
+                    let code = match e {
+                        crate::chem_analyt::elucidation::ElucidationError::InvalidInput {
+                            ..
+                        } => "invalid_arguments",
+                        _ => "elucidation_error",
+                    };
+                    return McpCallToolResult::domain_error(
+                        code,
+                        structured_parse_error(code, &e.to_string()),
+                    );
+                }
+            }
+        } else {
+            match run_elucidation_loop(
+                &candidates,
+                &observed,
+                validation_spec.as_ref(),
+                &sim_cfg,
+                &score_cfg,
+                &sugg_cfg,
+                None,
+            ) {
+                Ok(s) => (s, None),
+                Err(e) => {
+                    let code = match e {
+                        crate::chem_analyt::elucidation::ElucidationError::InvalidInput {
+                            ..
+                        } => "invalid_arguments",
+                        _ => "elucidation_error",
+                    };
+                    return McpCallToolResult::domain_error(
+                        code,
+                        structured_parse_error(code, &e.to_string()),
+                    );
+                }
             }
         };
+        let critique = diagnose_elucidation_residuals(&session);
 
         let ranked_json: Vec<Value> = session
             .ranked_candidates
@@ -9680,7 +9777,7 @@ impl McpServer {
             .map(ElucidationExperimentKind::as_str)
             .collect();
 
-        McpCallToolResult::ok_json(&json!({
+        let mut out_payload = json!({
             "source": source,
             "synthetic_demo": synthetic_demo,
             "verdict": session.verdict.as_str(),
@@ -9688,6 +9785,7 @@ impl McpServer {
             "none_of_these_fit_prob": session.none_of_these_fit_prob,
             "none_of_these_fit_reason": session.none_of_these_fit_reason,
             "probability_scope_note": session.probability_scope_note,
+            "critique": critique,
             "formula_constraint": effective_formula,
             "solvent": solvent,
             "mhz": mhz,
@@ -9700,7 +9798,11 @@ impl McpServer {
             "posterior_entropy_bits": session.posterior_entropy_bits,
             "is_degenerate": session.is_degenerate,
             "summary_note": session.summary_note,
-        }))
+        });
+        if let Some(exp_val) = expansion_json {
+            out_payload["expansion"] = exp_val;
+        }
+        McpCallToolResult::ok_json(&out_payload)
     }
 
     fn tool_predict_heteronucleus_shifts(&self, args: &Map<String, Value>) -> McpCallToolResult {
@@ -13930,6 +14032,34 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
                     "beta": {
                         "type": "number",
                         "description": "Optional softmax inverse temperature > 0 (default: 0.47, dev-calibrated)."
+                    },
+                    "expand_isomers": {
+                        "type": "boolean",
+                        "description": "Expand seeds into exact-formula regioisomers before ranking (default: false)."
+                    },
+                    "max_expanded": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 256,
+                        "description": "Maximum unique canonical candidates returned when expand_isomers=true (default: 64)."
+                    },
+                    "max_steps": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 2,
+                        "description": "Maximum BFS move depth when expand_isomers=true (default: 1)."
+                    },
+                    "allow_ring_shifts": {
+                        "type": "boolean",
+                        "description": "Allow ring-position substituent shifts during expansion (default: true)."
+                    },
+                    "allow_linker_reversals": {
+                        "type": "boolean",
+                        "description": "Allow directed linker reversals during expansion (default: true)."
+                    },
+                    "allow_fg_swaps": {
+                        "type": "boolean",
+                        "description": "Allow isomeric functional-group swaps during expansion (default: true)."
                     }
                 },
                 "additionalProperties": false

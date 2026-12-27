@@ -76,7 +76,17 @@ ferric elucidate --input ./elucidation_input.json \
   --json --out ./out/elucidation_result.json
 ```
 
-Supported CLI flags for `ferric elucidate`: `--demo`, `--input`, `--formula`, `--solvent`, `--mhz`, `--json`, `-o`, `--out`, `-h`, `--help`.
+Supported CLI flags for `ferric elucidate`: `--demo`, `--input`, `--formula`, `--solvent`, `--mhz`, `--expand-isomers`, `--max-expanded`, `--max-steps`, `--no-ring-shifts`, `--no-linker-reversals`, `--no-fg-swaps`, `--json`, `-o`, `--out`, `-h`, `--help`.
+
+### Regioisomer Expansion (`T38.1`), Murcko Scaffold Critique (`T38.2`) & Single-Shot `Set B` Benchmark (`REQUEST_03`)
+
+- **Clean-room regioisomer expansion (`nmr-core::chem_analyt::isomer_search`, Faulon 1996; Bemis & Murcko 1996; Elyashberg et al. 2012):** Opt-in via `--expand-isomers` (CLI), `expand_isomers: true` (MCP/Python), or the **Expand Regioisomers** toggle (GUI). Supports ring-position substituent shifts (`--no-ring-shifts`), cross-ring swaps, acyclic linker reversals (`-CONH-`, `-COO-`, `-CH2O-`, `-CH2NH-`, `-SO2NH-`; `--no-linker-reversals`), and functional-group swaps (`CONH2+OR <-> NH2+CO2R`, `OH+CO2R <-> CO2H+OR`; `--no-fg-swaps`), bounded by `--max-expanded` (`1..=256`, default `64`) and `--max-steps` (`1..=2`, default `1`).
+- **Residual critique & scaffold restart:** Every `ferric elucidate`, MCP `elucidate_structure_loop`, Python `elucidate_structure`, and GUI run emits `critique` (`ResidualCritique`), reporting `banned_scaffold_signature` (Bemis–Murcko canonical SMILES, `"ACYCLIC"` when ringless), `unexplained_shift_regions`, `outlier_atoms`, `max_1d_z_score`, and `summary`.
+- **Single-shot firewall evaluation of frozen `47eb35f` on `Set B` (`n = 108` evaluable / `150` total, `0/150` train/HOSE overlap):**
+  - Top-1 accuracy: **95/108 (88.0%) -> 97/108 (89.8%)**; terminal-alkene subset (`n = 11`): **9/11 (81.8%) -> 11/11 (100.0%)**.
+  - Calibration: Mean NLL **0.611 -> 0.374** (`-39%`), Brier **0.079 -> 0.066**, ECE **0.071 -> 0.033** (`-54%`).
+  - Live `"none of these fit"` gate (`31` omitted / `77` present): **83.9% recall (`26/31`)**, **54.2% precision (`26/48`)**, **75.0% accuracy (`81/108`)**, with **`22/77` (28.6%) false restarts** on complex experimental spectra (`C15`–`C30`).
+  - Follow-up fix (`680c95c`) aligned 1D Hungarian match cost with Gaussian `0.5 * z^2` NLL (preventing exchangeable-peak `z > 4.0` NLL explosions) and added standard ACS multiplicity aliases (`brs`/`br.s`/`br. s`, `brd`/`brt`/`brq`/`brm`, `app`/`ap`, `hex`/`hext`, `hept`).
 
 The input JSON schema mirrors the `nmr-core::chem_analyt::elucidation` data structures (`ObservedSpectra`, `ObservedCrossPeak2D`, `CandidateValidationSpec`, `ForwardSimulationConfig`, `ScoringConfig`, `SuggestionConfig`, `ThroughSpaceContact`):
 
