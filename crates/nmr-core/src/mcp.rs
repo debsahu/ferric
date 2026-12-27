@@ -4355,6 +4355,7 @@ impl McpServer {
                     | "predict_heteronucleus_shifts"
                     | "conformer_dp4_score"
                     | "generate_3d_conformers"
+                    | "generate_structures"
             )
         {
             return Err(JsonRpcError {
@@ -4407,6 +4408,7 @@ impl McpServer {
             "predict_heteronucleus_shifts" => self.tool_predict_heteronucleus_shifts(&args_map),
             "conformer_dp4_score" => self.tool_conformer_dp4_score(&args_map),
             "generate_3d_conformers" => self.tool_generate_3d_conformers(&args_map),
+            "generate_structures" => self.tool_generate_structures(&args_map),
             "__test_panic_probe" => {
                 panic!("simulated internal tool panic for MCP catch_unwind guard verification");
             }
@@ -10037,6 +10039,122 @@ impl McpServer {
         }))
     }
 
+    fn tool_generate_structures(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
+            return net_err;
+        }
+        use crate::chem_analyt::structure_gen::{
+            generate_structures, parse_molecular_formula, StructureGenConfig,
+            StructureGenConstraints,
+        };
+        use crate::chem_analyt::structure_gen_guided::{
+            generate_structures_auto, generate_structures_guided, GuidedSearchConfig,
+        };
+        let Some(formula_raw) = args.get("formula").and_then(Value::as_str) else {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "missing required string argument 'formula'",
+            );
+        };
+        let formula = match parse_molecular_formula(formula_raw) {
+            Ok(f) => f,
+            Err(e) => return McpCallToolResult::domain_error("invalid_formula", e.to_string()),
+        };
+        let constraints = match args.get("constraints") {
+            None | Some(Value::Null) => StructureGenConstraints::default(),
+            Some(val) => match serde_json::from_value::<StructureGenConstraints>(val.clone()) {
+                Ok(c) => c,
+                Err(e) => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("invalid 'constraints': {e}"),
+                    );
+                }
+            },
+        };
+        let mode = args
+            .get("mode")
+            .and_then(Value::as_str)
+            .unwrap_or("auto")
+            .trim()
+            .to_ascii_lowercase();
+        let max_candidates = args
+            .get("max_candidates")
+            .and_then(Value::as_u64)
+            .unwrap_or(500)
+            .clamp(1, 5_000) as usize;
+        let max_nodes = args.get("max_nodes").and_then(Value::as_u64);
+        let max_time_ms = args.get("max_time_ms").and_then(Value::as_u64);
+        let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
+        let max_hmbc_violations = args
+            .get("max_hmbc_violations")
+            .and_then(Value::as_u64)
+            .unwrap_or(1) as usize;
+        let max_cosy_violations = args
+            .get("max_cosy_violations")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        let exclude_strained_cages = args
+            .get("exclude_strained_cages")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+
+        let cfg = StructureGenConfig {
+            seed,
+            max_candidates,
+            max_nodes,
+            max_time_ms,
+            max_hmbc_violations,
+            max_cosy_violations,
+            exclude_strained_cages,
+            ..Default::default()
+        };
+        let gcfg = GuidedSearchConfig::default();
+        let outcome = match mode.as_str() {
+            "auto" => generate_structures_auto(&formula, &constraints, &cfg, &gcfg),
+            "exhaustive" => generate_structures(&formula, &constraints, &cfg).map(|r| (r, false)),
+            "guided" => {
+                generate_structures_guided(&formula, &constraints, &cfg, &gcfg).map(|r| (r, true))
+            }
+            other => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("invalid mode '{other}' (expected auto|exhaustive|guided)"),
+                );
+            }
+        };
+        let (result, used_guided_search) = match outcome {
+            Ok(pair) => pair,
+            Err(e) => return McpCallToolResult::domain_error("generation_failed", e.to_string()),
+        };
+        let structures: Vec<Value> = result
+            .structures
+            .iter()
+            .map(|s| {
+                json!({
+                    "smiles": s.smiles,
+                    "canonical_key": s.canonical_key,
+                    "hmbc_violations": s.hmbc_violations,
+                    "cosy_violations": s.cosy_violations,
+                    "warnings": s.warnings,
+                })
+            })
+            .collect();
+        McpCallToolResult::ok_json(&json!({
+            "formula": result.formula,
+            "mode": mode,
+            "used_guided_search": used_guided_search,
+            "status": result.status,
+            "violations_are_upper_bounds": result.violations_are_upper_bounds,
+            "nodes_explored": result.nodes_explored,
+            "nodes_pruned": result.nodes_pruned,
+            "duplicates_rejected": result.duplicates_rejected,
+            "elapsed_ms": result.elapsed_ms,
+            "warnings": result.warnings,
+            "structures": structures,
+        }))
+    }
+
     fn tool_generate_3d_conformers(&self, args: &Map<String, Value>) -> McpCallToolResult {
         if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
             return net_err;
@@ -14222,6 +14340,34 @@ pub fn project_tool_descriptors() -> Vec<McpToolDescriptor> {
             }),
             annotations: McpToolAnnotations {
                 title: "Score Stereoisomers with DP4 / DP4+".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "generate_structures".to_string(),
+            description: "Generate constitutional isomers directly from a molecular formula and optional DEPT/HSQC/COSY/HMBC/fragment constraints (clean-room Stage 1 exhaustive, Stage 2 constraint-propagating, Stage 3 Faulon 1996 guided SA; read-only, zero host paths).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "formula": { "type": "string", "description": "Molecular formula (e.g. C4H8O, C8H8O3)." },
+                    "constraints": { "type": "object", "description": "Optional StructureGenConstraints JSON." },
+                    "mode": { "type": "string", "enum": ["auto", "exhaustive", "guided"] },
+                    "seed": { "type": "integer", "description": "Deterministic PRNG seed (default: 42)." },
+                    "max_candidates": { "type": "integer", "minimum": 1, "maximum": 5000 },
+                    "max_nodes": { "type": "integer", "minimum": 1 },
+                    "max_time_ms": { "type": "integer", "minimum": 1 },
+                    "max_hmbc_violations": { "type": "integer", "minimum": 0 },
+                    "max_cosy_violations": { "type": "integer", "minimum": 0 },
+                    "exclude_strained_cages": { "type": "boolean" }
+                },
+                "required": ["formula"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Generate De Novo Constitutional Isomers".to_string(),
                 read_only_hint: true,
                 destructive_hint: false,
                 idempotent_hint: true,

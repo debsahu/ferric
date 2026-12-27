@@ -241,6 +241,7 @@ Phase 35 adds **3 new read-only sandboxed MCP tools** to `nmr-core::mcp`, bringi
 | `elucidate_structure_loop` | `stdio` | `ReadOnly` | Run closed-loop `validate -> simulate -> score -> suggest-2D-experiment` CASE elucidation with pentavalent nitro normalization, rejected-candidate reporting, and Shannon mutual-information 2D recommendations |
 | `predict_heteronucleus_shifts` | `stdio` | `ReadOnly` | Predict `19F`, `31P`, `11B`, or `29Si` chemical shifts, characteristic *J*-couplings, and Student-t5 calibrated `±σ` uncertainties via embedded `NMRexp` GNN v1 ensembles (with optional `solvent` and honest `literature-rule-v1` fallback; external bundle loading is CLI-only via `ferric heteronuclei`) |
 | `conformer_dp4_score` | `stdio` | `ReadOnly` | Compute Boltzmann-averaged 3D conformer shifts (ring currents with self-bonded H exclusion, McConnell anisotropy, smooth $C^1$ Grant–Cheney taper) and `DP4` / `DP4+` stereoisomer posterior probabilities |
+| `generate_structures` | `stdio` | `ReadOnly` | Generate constitutional isomers from a molecular formula and optional DEPT/HSQC/COSY/HMBC/fragment constraints (Stage 1 exhaustive, Stage 2 constraint propagation, Stage 3 Faulon 1996 guided SA; honest `status` and `violations_are_upper_bounds`) |
 
 ## 7. Pure-Rust 3D Conformer Generator (`nmr-core::chem_analyt::conformer_gen`)
 
@@ -274,3 +275,19 @@ Heteronuclear (`19F`, `31P`, `11B`, and `29Si`) chemical-shift predictions run a
   - **Elucidation → Heteronuclei table**: Adds a **`Status`** column distinguishing `Familiar` sites, `Unfamiliar (×N.N σ)` sites with reasons, `Low dev data (uncal.)` (`insufficient_data`) nuclei, and **`Check unavailable`** (amber) when the familiarity table is not loaded (`19F`/`31P`/`29Si`).
 
 See [Chapter 6: MCP Integration, CLI & Keyboard Reference](06-mcp-and-cli-reference.md) for full `stdio` and loopback HTTP bridge configuration.
+
+---
+
+## 9. De Novo Constitutional Structure Generator (`nmr-core::chem_analyt::structure_gen`, Phase 39)
+
+FERRIC provides a clean-room three-stage constitutional structure generator derived from peer-reviewed literature (Faulon 1996; McKay 1981 / McKay & Piperno 2014; Nuzillard & Massiot 1991; Elyashberg et al. 2012; zero RDKit/GPL/proprietary source):
+
+- **Stage 1 (exhaustive orderly canonical multigraph generator):** exact neutral standard-valence (`C=4, N=3, O=2, S=2, P=3, F/Cl/Br/I=1, Si=4, B=3, H=1`) enumeration with exact McKay canonical labeling over aromatic-normalized bond orders (merging Kekulé resonance forms while preserving strained bicyclic 3/4-ring isomers).
+- **Stage 2 (during-generation constraint propagation):** applies DEPT/edited-HSQC carbon types, H-count ranges, HSQC (1-bond), COSY (heavy-atom distance `0..=1`, `0..=2` with `allow_long_range`), HMBC (heavy-atom distance `1..=2`, `1..=3` with `allow_long_range`), ambiguous candidate sets, exchangeable `OH`/`NH`/`SH` bypass, and required/forbidden fragments incrementally during search. Default violation budgets: `max_hmbc_violations = 1`, `max_cosy_violations = 0`.
+- **Stage 3 (guided simulated annealing, `structure_gen_guided.rs`):** auto-selected above the exhaustive cap (`> 8` heavy atoms) or when Stage 2 truncates. Uses deterministic SplitMix64-seeded degree-preserving 2-opt edge displacements, NMR violation-repair moves, open-heteroatom degree shifts, and a bounded quality-evicting pool ordered by `(total_violations, hmbc_violations, cosy_violations, strain)`.
+- **Honest completeness reporting:** every run returns `status` (`Exhaustive`, `StoppedAtCandidateLimit`, `StoppedAtTimeLimit`, `StoppedAtNodeLimit`, or `Cancelled`), `violations_are_upper_bounds` (`true` whenever non-exhaustive with active correlations), and explicit `warnings` (including when `exclude_strained_cages` is enabled or when `max_time_ms` is a no-op on `wasm32-unknown-unknown`).
+- **Entry points across surfaces:**
+  - **CLI**: `ferric generate --formula <FORMULA> [--constraints <file.json>] [--mode auto|exhaustive|guided] [--seed <u64>] [--max-candidates <N>] [--max-nodes <N>] [--max-time-ms <N>] [--max-hmbc-violations <N>] [--max-cosy-violations <N>] [--restarts <N>] [--steps <N>] [--exclude-strained-cages] [--json] [-o <out>]`, plus `ferric elucidate --generate` (`--gen-max-candidates`, `--gen-max-nodes`, `--gen-max-time-ms`, `--gen-seed`, `--exclude-strained-cages`).
+  - **Python (`ferric-nmr`)**: `generate_structures` (see [Chapter 15](15-python-bindings.md)).
+  - **MCP (`nmr-core::mcp`)**: `generate_structures` (read-only, zero host paths).
+  - **GUI (`ferric-gui`)**: **Elucidation → 4. De Novo Generator** tab with formula/mode/limits/cancel controls, honest completeness banners, and one-click handoff to Tab 1.

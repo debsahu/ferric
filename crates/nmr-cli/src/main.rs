@@ -20,6 +20,7 @@ pub mod exchange_cmd;
 pub mod export_fig_cmd;
 pub mod export_tour_chem;
 pub mod export_tour_cmd;
+pub mod generate_cmd;
 pub mod heteronuclei_cmd;
 pub mod mcp_cmd;
 pub mod metabolomics_cmd;
@@ -274,7 +275,8 @@ fn usage() -> String {
        ferric chem --build-hose|build-hose --in <nmrshiftdb2.sd> --out <table.onmr> [--min-sphere 0..6] [--min-count <u16>] [--limit <n>]\n\
        ferric chem --eval|eval --in <exp.sd> [--predictor ensemble|gnn|hose|additivity] [--hose-table <path.onmr>] [--gnn-weights <path.bin>] [--scaffolds-table <path.bin>] [--per-atom-out <path.tsv|path.jsonl>] [--limit <n>]\n\
        ferric conformers      (--smiles <SMILES> | --input <file.{{mol,sdf,sd,smi,smiles}}>) [--n-conformers <N>] [--seed <u64>] [--temp-k <K>] [--max-attempts <N>] [--rmsd-threshold <A>] [--energy-window <kcal/mol>] [--format sdf|xyz|json] [--out <path>]\n\
-       ferric elucidate       (--input <case.json> | --demo) [--formula <FORMULA>] [--solvent <SOLVENT>] [--mhz <f64>] [--json] [-o <out>]\n\
+       ferric elucidate       (--input <case.json> | --demo) [--formula <FORMULA>] [--solvent <SOLVENT>] [--mhz <f64>] [--generate] [--json] [-o <out>]\n\
+       ferric generate        --formula <FORMULA> [--constraints <file.json>] [--mode auto|exhaustive|guided] [--seed <u64>] [--max-candidates <N>] [--max-nodes <N>] [--max-time-ms <N>] [--max-hmbc-violations <N>] [--max-cosy-violations <N>] [--restarts <N>] [--steps <N>] [--exclude-strained-cages] [--json] [-o <out>]\n\
        ferric heteronuclei    --smiles <SMILES> [--nucleus 19F|31P|11B|29Si|all] [--nmrexp-weights <bundle.json> --nmrexp-sha256 <hex64>] [--json] [-o <out>]\n",
         version_string()
     )
@@ -10014,6 +10016,7 @@ fn main() {
         "chem" => chem_cmd::run_chem_cli(&args[1..]),
         "conformers" => conformers_cmd::run_conformers_cli(&args[1..]),
         "elucidate" => elucidate_cmd::run_elucidate_cli(&args[1..]),
+        "generate" => generate_cmd::run_generate_cli(&args[1..]),
         "heteronuclei" => heteronuclei_cmd::run_heteronuclei_cli(&args[1..]),
         other => Err(format!("unknown subcommand {other:?}\n\n{}", usage())),
     };

@@ -38,7 +38,11 @@
 //! - **Stage 2 duplicate tie-break:** when multiple atom assignments map to the same
 //!   canonical molecule, Stage 2 keeps the single best assignment minimizing
 //!   `(hmbc_violations + cosy_violations, hmbc_violations, cosy_violations, sorted_warnings)`.
-//!   This guarantees constraint-order-invariant minimum violation counts.
+//!   This guarantees constraint-order-invariant minimum violation counts for
+//!   [`SearchStatus::Exhaustive`] runs; when search stops at a limit
+//!   (`status != SearchStatus::Exhaustive`), [`StructureGenResult::violations_are_upper_bounds`]
+//!   is set to `true` and a warning is emitted because a better-fitting assignment may
+//!   not have been explored.
 //! - **Opt-in strained-cage filter:** `StructureGenConfig::exclude_strained_cages`
 //!   (default `false`) incrementally prunes unsaturated 3-membered rings and
 //!   edge-sharing fused 3-membered rings (e.g., bicyclo[1.1.0]butane, tetrahedrane,
@@ -554,6 +558,10 @@ pub struct StructureGenResult {
     pub nodes_pruned: u64,
     pub duplicates_rejected: u64,
     pub elapsed_ms: f64,
+    /// `true` when search stopped before completion (`status != SearchStatus::Exhaustive`)
+    /// with active correlations, indicating that reported `hmbc_violations`/`cosy_violations`
+    /// are upper bounds rather than proven global minima across all atom assignments.
+    pub violations_are_upper_bounds: bool,
     pub warnings: Vec<String>,
 }
 
@@ -2591,6 +2599,138 @@ impl Stage2State {
     }
 }
 
+pub(crate) fn element_info_pub(symbol: &str) -> Option<(usize, u8)> {
+    element_info(symbol)
+}
+
+pub(crate) fn element_symbol_pub(rank: u8) -> &'static str {
+    element_symbol(rank)
+}
+
+pub(crate) fn validate_formula_feasibility(formula: &Formula) -> Result<usize, StructureGenError> {
+    formula.validate_feasibility()
+}
+
+pub(crate) fn build_mol_and_arom_key_pub(colors: &[u8], adj: &[u8]) -> (AnalytMol, Vec<u8>) {
+    build_mol_and_arom_key(colors, adj)
+}
+
+pub(crate) fn build_generated_structure_pub(
+    mol: AnalytMol,
+    canonical_code: &[u8],
+    hmbc_violations: usize,
+    cosy_violations: usize,
+    warnings: Vec<String>,
+) -> GeneratedStructure {
+    build_generated_structure(
+        mol,
+        canonical_code,
+        hmbc_violations,
+        cosy_violations,
+        warnings,
+    )
+}
+
+pub(crate) fn is_connected_pub(n: usize, adj: &[u8]) -> bool {
+    is_connected(n, adj)
+}
+
+pub(crate) fn all_pairs_dist_pub(k: usize, adj: &[u8], stride: usize) -> Vec<u8> {
+    all_pairs_dist(k, adj, stride)
+}
+
+pub(crate) fn has_strained_small_ring_cage_at_pub(
+    v: usize,
+    k: usize,
+    adj: &[u8],
+    stride: usize,
+) -> bool {
+    has_strained_small_ring_cage_at(v, k, adj, stride)
+}
+
+pub(crate) fn effective_arom_bond_flags_pub(mol: &AnalytMol) -> (Vec<bool>, bool) {
+    effective_arom_bond_flags(mol)
+}
+
+/// Validates and compiles Stage 2 slots/links/fragments for reuse by Stage 3 guided search.
+pub(crate) struct CompiledStage2 {
+    pub slots: Vec<CompiledSlot>,
+    pub links: Vec<CompiledLink>,
+    pub required_frags: Vec<CompiledFrag>,
+    pub forbidden_frags: Vec<CompiledFrag>,
+}
+
+pub(crate) struct CompiledSlot {
+    pub element: u8,
+    pub val: u8,
+    pub min_bos: u8,
+    pub max_bos: u8,
+    pub exchangeable: bool,
+}
+
+pub(crate) struct CompiledLink {
+    pub kind: CorrelationKind,
+    pub from_slots: Vec<usize>,
+    pub to_slots: Vec<usize>,
+    pub allow_long_range: bool,
+    pub bypass_strict: bool,
+    pub overlapping: bool,
+    pub label: Option<String>,
+}
+
+pub(crate) struct CompiledFrag {
+    inner: CompiledFragment,
+}
+
+impl CompiledFrag {
+    pub fn matches_full(&self, n: usize, colors: &[u8], adj: &[u8]) -> bool {
+        self.inner.matches_partial(n, colors, adj, n)
+    }
+}
+
+pub(crate) fn compile_constraints_pub(
+    formula: &Formula,
+    constraints: &StructureGenConstraints,
+) -> Result<CompiledStage2, StructureGenError> {
+    let v = validate_and_build_slots(formula, constraints)?;
+    Ok(CompiledStage2 {
+        slots: v
+            .slots
+            .into_iter()
+            .map(|s| CompiledSlot {
+                element: s.element,
+                val: s.val,
+                min_bos: s.min_bos,
+                max_bos: s.max_bos,
+                exchangeable: s.exchangeable,
+            })
+            .collect(),
+        links: v
+            .links
+            .into_iter()
+            .map(|l| CompiledLink {
+                kind: l.kind,
+                from_slots: l.from_slots,
+                to_slots: l.to_slots,
+                allow_long_range: l.allow_long_range,
+                bypass_strict: l.bypass_strict,
+                overlapping: l.overlapping,
+                label: l.label,
+            })
+            .collect(),
+        required_frags: v
+            .required_frags
+            .into_iter()
+            .map(|inner| CompiledFrag { inner })
+            .collect(),
+        forbidden_frags: v
+            .forbidden_frags
+            .into_iter()
+            .map(|inner| CompiledFrag { inner })
+            .collect(),
+    })
+}
+
 /// Generates constitutional isomers for `formula` under optional Stage 2 NMR constraints.
 ///
 /// - When `constraints` is empty, runs the **Stage 1** exhaustive orderly canonical
@@ -2646,6 +2786,7 @@ pub fn generate_structures(
             nodes_pruned: 0,
             duplicates_rejected: 0,
             elapsed_ms: timer.elapsed_ms(),
+            violations_are_upper_bounds: false,
             warnings: base_warnings,
         });
     }
@@ -2661,6 +2802,7 @@ pub fn generate_structures(
                 nodes_pruned: 0,
                 duplicates_rejected: 0,
                 elapsed_ms: timer.elapsed_ms(),
+                violations_are_upper_bounds: false,
                 warnings: base_warnings,
             });
         }
@@ -2714,6 +2856,7 @@ pub fn generate_structures(
             nodes_pruned: state.nodes_pruned,
             duplicates_rejected: state.duplicates_rejected,
             elapsed_ms,
+            violations_are_upper_bounds: false,
             warnings: base_warnings,
         });
     }
@@ -2744,6 +2887,7 @@ pub fn generate_structures(
             nodes_pruned: 1,
             duplicates_rejected: 0,
             elapsed_ms: timer.elapsed_ms(),
+            violations_are_upper_bounds: false,
             warnings,
         });
     }
@@ -2785,6 +2929,15 @@ pub fn generate_structures(
         .structures
         .sort_by(|a, b| a.canonical_key.cmp(&b.canonical_key));
 
+    let violations_are_upper_bounds =
+        state.status != SearchStatus::Exhaustive && !constraints.correlations.is_empty();
+    if violations_are_upper_bounds {
+        warnings.push(
+            "search stopped before completion; reported hmbc_violations and cosy_violations are upper bounds (a better-fitting assignment may not have been explored)"
+                .to_string(),
+        );
+    }
+
     let elapsed_ms = state.timer.elapsed_ms();
     Ok(StructureGenResult {
         formula: formula.to_hill_string(),
@@ -2794,6 +2947,7 @@ pub fn generate_structures(
         nodes_pruned: state.nodes_pruned,
         duplicates_rejected: state.duplicates_rejected,
         elapsed_ms,
+        violations_are_upper_bounds,
         warnings,
     })
 }

@@ -45,6 +45,13 @@ use nmr_core::chem_analyt::isomer_search::{
     diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
     IsomerExpansionResult, IsomerMoveKind, ResidualCritique,
 };
+use nmr_core::chem_analyt::structure_gen::{
+    generate_structures, parse_molecular_formula, SearchStatus, StructureGenConfig,
+    StructureGenConstraints, StructureGenResult,
+};
+use nmr_core::chem_analyt::structure_gen_guided::{
+    generate_structures_auto, generate_structures_guided, GuidedSearchConfig,
+};
 use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::evidence_graph::EvidenceGraph;
 use nmr_core::lazy_model_loader::LazyModelState;
@@ -59,16 +66,23 @@ pub enum ElucidationTab {
     Loop,
     Heteronuclei,
     ConformerDp4,
+    DeNovoGenerator,
 }
 
 impl ElucidationTab {
-    pub const ALL: [Self; 3] = [Self::Loop, Self::Heteronuclei, Self::ConformerDp4];
+    pub const ALL: [Self; 4] = [
+        Self::Loop,
+        Self::Heteronuclei,
+        Self::ConformerDp4,
+        Self::DeNovoGenerator,
+    ];
 
     pub const fn label(self) -> &'static str {
         match self {
             Self::Loop => "1. Structure Elucidation Loop",
             Self::Heteronuclei => "2. Heteronuclei (19F/31P/11B/29Si)",
             Self::ConformerDp4 => "3. 3D Conformer DP4 / DP4+",
+            Self::DeNovoGenerator => "4. De Novo Generator",
         }
     }
 }
@@ -163,6 +177,20 @@ pub struct ElucidationPanelState {
     pub dp4_inspect_cis: bool,
     pub dp4_snapshot: Option<ConformerDp4Snapshot>,
     pub dp4_error: Option<String>,
+    // --- Tab 4: De Novo Structure Generator (Phase 39) ---
+    pub gen_formula: String,
+    pub gen_mode: String,
+    pub gen_seed: u64,
+    pub gen_max_candidates: usize,
+    pub gen_max_nodes: u64,
+    pub gen_max_hmbc_violations: usize,
+    pub gen_max_cosy_violations: usize,
+    pub gen_exclude_strained_cages: bool,
+    pub gen_constraints_json: String,
+    pub gen_used_guided: bool,
+    pub gen_result: Option<StructureGenResult>,
+    pub gen_error: Option<String>,
+    pub gen_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub status_message: String,
 }
 
@@ -200,6 +228,19 @@ impl ElucidationPanelState {
             dp4_inspect_cis: false,
             dp4_snapshot: None,
             dp4_error: None,
+            gen_formula: "C4H8O".to_string(),
+            gen_mode: "auto".to_string(),
+            gen_seed: 42,
+            gen_max_candidates: 200,
+            gen_max_nodes: 50_000,
+            gen_max_hmbc_violations: 1,
+            gen_max_cosy_violations: 0,
+            gen_exclude_strained_cages: false,
+            gen_constraints_json: String::new(),
+            gen_used_guided: false,
+            gen_result: None,
+            gen_error: None,
+            gen_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             status_message: "Elucidation Studio ready (synthetic demos loaded).".to_string(),
         };
         st.load_elucidation_preset(ElucidationPreset::ConstitutionalIsomers);
@@ -582,10 +623,213 @@ pub fn render_elucidation_panel(
                 ElucidationTab::Loop => render_loop_tab(ui, state, &mut actions),
                 ElucidationTab::Heteronuclei => render_hetero_tab(ui, state, &mut actions),
                 ElucidationTab::ConformerDp4 => render_dp4_tab(ui, state, &mut actions),
+                ElucidationTab::DeNovoGenerator => render_de_novo_tab(ui, state),
             });
     });
 
     actions
+}
+
+fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
+    ui.heading(
+        egui::RichText::new("De Novo Constitutional Structure Generator").size(TYPE_HEADER_PX),
+    );
+    ui.label(
+        egui::RichText::new(
+            "Clean-room Stage 1 exhaustive, Stage 2 constraint-propagating, and Stage 3 Faulon (1996) guided search. Always enforces honest completeness reporting and node caps for responsive desktop & WASM execution.",
+        )
+        .size(TYPE_CAPTION_PX)
+        .color(egui::Color32::from_gray(95)),
+    );
+    ui.add_space(6.0);
+
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Formula:");
+        ui.add(egui::TextEdit::singleline(&mut state.gen_formula).desired_width(110.0));
+        ui.label("Mode:");
+        egui::ComboBox::from_id_salt("p39_gen_mode")
+            .selected_text(&state.gen_mode)
+            .show_ui(ui, |ui| {
+                for m in ["auto", "exhaustive", "guided"] {
+                    ui.selectable_value(&mut state.gen_mode, m.to_string(), m);
+                }
+            });
+        ui.label("Seed:");
+        ui.add(egui::DragValue::new(&mut state.gen_seed).range(0..=u64::MAX));
+    });
+    ui.horizontal_wrapped(|ui| {
+        ui.label("Max candidates:");
+        ui.add(egui::DragValue::new(&mut state.gen_max_candidates).range(1..=5_000));
+        ui.label("Max nodes:");
+        ui.add(egui::DragValue::new(&mut state.gen_max_nodes).range(100..=1_000_000));
+        ui.label("HMBC viol <=:");
+        ui.add(egui::DragValue::new(&mut state.gen_max_hmbc_violations).range(0..=10));
+        ui.label("COSY viol <=:");
+        ui.add(egui::DragValue::new(&mut state.gen_max_cosy_violations).range(0..=10));
+        ui.checkbox(
+            &mut state.gen_exclude_strained_cages,
+            "Exclude strained 3-ring cages",
+        );
+    });
+
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new("Optional Constraints JSON (DEPT/HSQC/COSY/HMBC/fragments):")
+            .size(TYPE_CAPTION_PX),
+    );
+    ui.add(
+        egui::TextEdit::multiline(&mut state.gen_constraints_json)
+            .desired_rows(3)
+            .desired_width(f32::INFINITY)
+            .font(egui::TextStyle::Monospace),
+    );
+
+    ui.add_space(6.0);
+    ui.horizontal(|ui| {
+        if ui.button("Generate Structures").clicked() {
+            state
+                .gen_cancel
+                .store(false, std::sync::atomic::Ordering::Relaxed);
+            state.gen_error = None;
+            let parsed_formula = parse_molecular_formula(&state.gen_formula);
+            match parsed_formula {
+                Err(e) => state.gen_error = Some(e.to_string()),
+                Ok(formula) => {
+                    let parsed_constraints = if state.gen_constraints_json.trim().is_empty() {
+                        Ok(StructureGenConstraints::default())
+                    } else {
+                        serde_json::from_str::<StructureGenConstraints>(&state.gen_constraints_json)
+                            .map_err(|e| format!("Invalid constraints JSON: {e}"))
+                    };
+                    match parsed_constraints {
+                        Err(e) => state.gen_error = Some(e),
+                        Ok(constraints) => {
+                            let cfg = StructureGenConfig {
+                                seed: state.gen_seed,
+                                max_candidates: state.gen_max_candidates,
+                                max_nodes: Some(state.gen_max_nodes),
+                                max_time_ms: None,
+                                max_hmbc_violations: state.gen_max_hmbc_violations,
+                                max_cosy_violations: state.gen_max_cosy_violations,
+                                exclude_strained_cages: state.gen_exclude_strained_cages,
+                                cancel: Some(std::sync::Arc::clone(&state.gen_cancel)),
+                                ..Default::default()
+                            };
+                            let gcfg = GuidedSearchConfig::default();
+                            let outcome = match state.gen_mode.as_str() {
+                                "exhaustive" => generate_structures(&formula, &constraints, &cfg)
+                                    .map(|r| (r, false)),
+                                "guided" => {
+                                    generate_structures_guided(&formula, &constraints, &cfg, &gcfg)
+                                        .map(|r| (r, true))
+                                }
+                                _ => generate_structures_auto(&formula, &constraints, &cfg, &gcfg),
+                            };
+                            match outcome {
+                                Ok((res, used_guided)) => {
+                                    state.gen_used_guided = used_guided;
+                                    state.status_message = format!(
+                                        "Generated {} structure(s) for {} ({:?}).",
+                                        res.structures.len(),
+                                        res.formula,
+                                        res.status
+                                    );
+                                    state.gen_result = Some(res);
+                                }
+                                Err(e) => state.gen_error = Some(e.to_string()),
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if ui.button("Cancel").clicked() {
+            state
+                .gen_cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            state.status_message = "Cancellation requested.".to_string();
+        }
+        if let Some(ref res) = state.gen_result {
+            if !res.structures.is_empty()
+                && ui
+                    .button("Send Top Candidates to Elucidation Loop")
+                    .clicked()
+            {
+                let top_smiles: Vec<String> = res
+                    .structures
+                    .iter()
+                    .take(32)
+                    .map(|s| s.smiles.clone())
+                    .collect();
+                state.candidates_text = top_smiles.join("\n");
+                state.active_tab = ElucidationTab::Loop;
+                state.status_message = format!(
+                    "Loaded {} generated candidate(s) into Tab 1.",
+                    top_smiles.len()
+                );
+            }
+        }
+    });
+
+    if let Some(ref err) = state.gen_error {
+        ui.add_space(4.0);
+        render_amber_banner(ui, "Generation Error", err);
+    }
+
+    if let Some(ref res) = state.gen_result {
+        ui.add_space(6.0);
+        let status_color = if res.status == SearchStatus::Exhaustive {
+            egui::Color32::from_rgb(22, 101, 52)
+        } else {
+            egui::Color32::from_rgb(180, 83, 9)
+        };
+        ui.horizontal_wrapped(|ui| {
+            ui.label(
+                egui::RichText::new(format!("Status: {:?}", res.status))
+                    .strong()
+                    .color(status_color),
+            );
+            ui.label(format!(
+                "| {} unique | {} nodes | guided={} | dups={}",
+                res.structures.len(),
+                res.nodes_explored,
+                state.gen_used_guided,
+                res.duplicates_rejected
+            ));
+        });
+        if res.violations_are_upper_bounds {
+            render_amber_banner(
+                ui,
+                "Non-Exhaustive Upper Bounds",
+                "Search stopped before completion; reported HMBC/COSY violation counts are upper bounds.",
+            );
+        }
+        for w in &res.warnings {
+            ui.label(
+                egui::RichText::new(format!("Warning: {w}"))
+                    .size(TYPE_CAPTION_PX)
+                    .color(egui::Color32::from_rgb(146, 64, 14)),
+            );
+        }
+        ui.add_space(4.0);
+        egui::Grid::new("p39_gen_results_grid")
+            .striped(true)
+            .num_columns(4)
+            .show(ui, |ui| {
+                ui.strong("#");
+                ui.strong("SMILES");
+                ui.strong("HMBC v");
+                ui.strong("COSY v");
+                ui.end_row();
+                for (idx, s) in res.structures.iter().take(100).enumerate() {
+                    ui.label(format!("{}", idx + 1));
+                    ui.label(egui::RichText::new(&s.smiles).monospace());
+                    ui.label(format!("{}", s.hmbc_violations));
+                    ui.label(format!("{}", s.cosy_violations));
+                    ui.end_row();
+                }
+            });
+    }
 }
 
 fn render_amber_banner(ui: &mut egui::Ui, title: &str, body: &str) {

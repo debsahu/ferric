@@ -31,6 +31,10 @@ use nmr_core::chem_analyt::isomer_search::{
     diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
     ResidualCritique,
 };
+use nmr_core::chem_analyt::structure_gen::{
+    parse_molecular_formula, SearchStatus, StructureGenConfig, StructureGenConstraints,
+};
+use nmr_core::chem_analyt::structure_gen_guided::{generate_structures_auto, GuidedSearchConfig};
 
 /// Maximum JSON input size accepted by `ferric elucidate --input` (`16 MiB`).
 const MAX_ELUCIDATE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -123,7 +127,10 @@ impl ObservedJson {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ElucidateJsonInput {
+    #[serde(default)]
     candidates: Vec<String>,
+    #[serde(default)]
+    constraints: Option<StructureGenConstraints>,
     #[serde(default)]
     observed: ObservedJson,
     #[serde(default)]
@@ -161,6 +168,19 @@ struct ElucidateExpansionSummary {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct ElucidateGenerationSummary {
+    formula: String,
+    status: SearchStatus,
+    used_guided_search: bool,
+    generated_count: usize,
+    passed_to_ranking: usize,
+    violations_are_upper_bounds: bool,
+    nodes_explored: u64,
+    elapsed_ms: f64,
+    warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct ElucidateCliOutput {
     source: String,
     synthetic_demo: bool,
@@ -173,6 +193,8 @@ struct ElucidateCliOutput {
     #[serde(default)]
     warnings: Vec<String>,
     critique: ResidualCritique,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<ElucidateGenerationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expansion: Option<ElucidateExpansionSummary>,
     session: ElucidationSessionResult,
@@ -193,6 +215,12 @@ pub fn elucidate_usage() -> &'static str {
        --mhz <f64>            Spectrometer 1H frequency in MHz > 0 [default: 400.0]\n\
                               (recorded in metadata; forward ppm shift prediction is field-independent)\n\
        --expand-isomers       Expand seeds via clean-room regioisomer moves (off by default)\n\
+       --generate             Generate candidate structures from --formula (and optional JSON constraints) before ranking\n\
+       --gen-max-candidates <N> Max generated isomers (default 5000)\n\
+       --gen-max-nodes <N>    Optional search node cap during generation\n\
+       --gen-max-time-ms <N>  Optional wall-clock limit (ms) during generation\n\
+       --gen-seed <u64>       Deterministic seed for generation [default: 42]\n\
+       --exclude-strained-cages Exclude unsaturated / edge-sharing fused 3-rings during generation\n\
        --max-expanded <N>     Maximum expanded canonical candidates (1..=256) [default: 64]\n\
        --max-steps <N>        Maximum BFS expansion depth (1..=2) [default: 1]\n\
        --no-ring-shifts       Disable ring-position substituent shifts during expansion\n\
@@ -304,6 +332,7 @@ fn demo_synthetic_input(solvent: Option<&str>) -> Result<(ElucidateJsonInput, St
     };
     let input = ElucidateJsonInput {
         candidates,
+        constraints: None,
         observed,
         formula: Some("C4H8O2".to_string()),
         solvent: sim_cfg.solvent,
@@ -482,6 +511,7 @@ fn collect_unknown_elucidate_fields(raw: &serde_json::Value) -> Vec<String> {
         if !matches!(
             k.as_str(),
             "candidates"
+                | "constraints"
                 | "observed"
                 | "formula"
                 | "solvent"
@@ -550,6 +580,8 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     let mut no_ring_shifts = false;
     let mut no_linker_reversals = false;
     let mut no_fg_swaps = false;
+    let mut do_generate = false;
+    let mut gen_cfg = StructureGenConfig::default();
 
     let mut i = 0usize;
     while i < args.len() {
@@ -603,6 +635,34 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             "--no-ring-shifts" => no_ring_shifts = true,
             "--no-linker-reversals" => no_linker_reversals = true,
             "--no-fg-swaps" => no_fg_swaps = true,
+            "--generate" => do_generate = true,
+            "--gen-max-candidates" => {
+                let raw = next_val(&mut i, flag)?;
+                gen_cfg.max_candidates = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --gen-max-candidates {raw:?}: {e}"))?;
+            }
+            "--gen-max-nodes" => {
+                let raw = next_val(&mut i, flag)?;
+                gen_cfg.max_nodes = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --gen-max-nodes {raw:?}: {e}"))?,
+                );
+            }
+            "--gen-max-time-ms" => {
+                let raw = next_val(&mut i, flag)?;
+                gen_cfg.max_time_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --gen-max-time-ms {raw:?}: {e}"))?,
+                );
+            }
+            "--gen-seed" => {
+                let raw = next_val(&mut i, flag)?;
+                gen_cfg.seed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --gen-seed {raw:?}: {e}"))?;
+            }
+            "--exclude-strained-cages" => gen_cfg.exclude_strained_cages = true,
             "--json" => json_mode = true,
             "-o" | "--out" => out_path = Some(PathBuf::from(next_val(&mut i, flag)?)),
             other => {
@@ -619,7 +679,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         return Err("pass only one of --demo or --input, not both".to_string());
     }
 
-    let (payload, source, synthetic_demo, warnings) = if demo {
+    let (mut payload, source, synthetic_demo, warnings) = if demo {
         let (p, src) = demo_synthetic_input(solvent_override.as_deref())?;
         (p, src, true, Vec::new())
     } else if let Some(ref ip) = input_path {
@@ -635,12 +695,91 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             .unwrap_or("input.json")
             .to_string();
         (parsed, label, false, warnings)
+    } else if do_generate && formula_override.is_some() {
+        (
+            ElucidateJsonInput {
+                candidates: Vec::new(),
+                constraints: None,
+                observed: ObservedJson::default(),
+                formula: formula_override.clone(),
+                solvent: solvent_override.clone(),
+                mhz: mhz_override,
+                exact_mass_da: None,
+                exact_mass_tol_da: None,
+                require_neutral: true,
+                beta: None,
+                through_space_contacts: None,
+            },
+            "de-novo-generate".to_string(),
+            false,
+            Vec::new(),
+        )
     } else {
         return Err(format!(
             "missing input: supply --input <case.json> or --demo\n\n{}",
             elucidate_usage()
         ));
     };
+
+    let formula_constraint = formula_override.or(payload.formula);
+    let mut generation: Option<ElucidateGenerationSummary> = None;
+    if do_generate {
+        let f_str = formula_constraint.as_deref().ok_or_else(|| {
+            "--generate requires --formula <FORMULA> or JSON \"formula\"".to_string()
+        })?;
+        let formula = parse_molecular_formula(f_str).map_err(|e| e.to_string())?;
+        let constraints = payload.constraints.clone().unwrap_or_default();
+        let (gen_res, used_guided) = generate_structures_auto(
+            &formula,
+            &constraints,
+            &gen_cfg,
+            &GuidedSearchConfig::default(),
+        )
+        .map_err(|e| format!("de novo generation failed: {e}"))?;
+        let mut sorted = gen_res.structures;
+        sorted.sort_by(|a, b| {
+            (
+                a.hmbc_violations + a.cosy_violations,
+                a.hmbc_violations,
+                a.cosy_violations,
+                &a.canonical_key,
+            )
+                .cmp(&(
+                    b.hmbc_violations + b.cosy_violations,
+                    b.hmbc_violations,
+                    b.cosy_violations,
+                    &b.canonical_key,
+                ))
+        });
+        let generated_count = sorted.len();
+        let rank_cap = MAX_ELUCIDATE_CANDIDATES.min(64);
+        let mut merged = sorted
+            .into_iter()
+            .take(rank_cap)
+            .map(|s| s.smiles)
+            .collect::<Vec<_>>();
+        for c in payload.candidates {
+            if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
+                break;
+            }
+            if !merged.contains(&c) {
+                merged.push(c);
+            }
+        }
+        let passed_to_ranking = merged.len();
+        payload.candidates = merged;
+        generation = Some(ElucidateGenerationSummary {
+            formula: gen_res.formula,
+            status: gen_res.status,
+            used_guided_search: used_guided,
+            generated_count,
+            passed_to_ranking,
+            violations_are_upper_bounds: gen_res.violations_are_upper_bounds,
+            nodes_explored: gen_res.nodes_explored,
+            elapsed_ms: gen_res.elapsed_ms,
+            warnings: gen_res.warnings,
+        });
+    }
 
     if payload.candidates.is_empty() || payload.candidates.len() > MAX_ELUCIDATE_CANDIDATES {
         return Err(format!(
@@ -658,7 +797,6 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let formula_constraint = formula_override.or(payload.formula);
     let solvent = solvent_override
         .or(payload.solvent)
         .or_else(|| Some("CDCl3".to_string()));
@@ -757,6 +895,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         field_note: "forward shift simulation in ppm is field-independent",
         warnings,
         critique,
+        generation,
         expansion,
         session,
     };
