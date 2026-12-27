@@ -1345,9 +1345,26 @@ impl AnalytMol {
                         if other == cur {
                             return Err(format!("self-loop ring closure {ring_num}"));
                         }
+                        // Closing-digit directional stereo tags run `cur -> other`, which is the
+                        // reverse of the stored bond orientation `(a: other, b: cur)`. Flip the
+                        // closing side's Slash/Backslash tag before merging with `other_bond`.
+                        let closing_bond = pending_bond
+                            .take()
+                            .map(|(ord, ar, st)| (ord, ar, flip_bond_stereo(st)));
+                        if let (Some((_, _, os)), Some((_, _, cs))) = (other_bond, closing_bond) {
+                            let os_dir =
+                                matches!(os, BondStereoTag::Slash | BondStereoTag::Backslash);
+                            let cs_dir =
+                                matches!(cs, BondStereoTag::Slash | BondStereoTag::Backslash);
+                            if os_dir && cs_dir && os != cs {
+                                return Err(format!(
+                                    "conflicting directional stereo tags on ring closure {ring_num}"
+                                ));
+                            }
+                        }
                         let (order, arom, stereo) = resolve_smiles_bond(
-                            pending_bond.take(),
                             other_bond,
+                            closing_bond,
                             atom_is_aromatic_input[other],
                             atom_is_aromatic_input[cur],
                         );
@@ -2254,16 +2271,33 @@ fn parse_bracket_atom(bytes: &[u8], pos: &mut usize) -> Result<(AnalytAtom, bool
     Ok((atom, is_arom, has_bracket_h))
 }
 
+fn flip_bond_stereo(s: BondStereoTag) -> BondStereoTag {
+    match s {
+        BondStereoTag::Slash => BondStereoTag::Backslash,
+        BondStereoTag::Backslash => BondStereoTag::Slash,
+        other => other,
+    }
+}
+
 fn resolve_smiles_bond(
     a: Option<(Option<u8>, bool, BondStereoTag)>,
     b: Option<(Option<u8>, bool, BondStereoTag)>,
     arom_u: bool,
     arom_v: bool,
 ) -> (u8, bool, BondStereoTag) {
-    let spec = a.or(b);
-    match spec {
-        Some((order, arom, stereo)) => (order.unwrap_or(1), arom, stereo),
-        None => {
+    match (a, b) {
+        (Some((ord_a, ar_a, st_a)), Some((ord_b, ar_b, st_b))) => {
+            let st = if matches!(st_a, BondStereoTag::Slash | BondStereoTag::Backslash) {
+                st_a
+            } else {
+                st_b
+            };
+            (ord_a.or(ord_b).unwrap_or(1), ar_a || ar_b, st)
+        }
+        (Some((order, arom, stereo)), None) | (None, Some((order, arom, stereo))) => {
+            (order.unwrap_or(1), arom, stereo)
+        }
+        (None, None) => {
             if arom_u && arom_v {
                 (1, true, BondStereoTag::None)
             } else {

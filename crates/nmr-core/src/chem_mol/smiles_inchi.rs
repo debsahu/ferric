@@ -1641,17 +1641,72 @@ fn assign_ez_bond_directions(
                     (ea == ra) != (ec == rc)
                 }
                 DoubleBondGeometry::Auto => {
-                    // Derive side directly from 2D coords for (ra, rc) relative to a->c.
-                    let vx = mol.atoms[c].x - mol.atoms[a].x;
-                    let vy = mol.atoms[c].y - mol.atoms[a].y;
-                    let sa = vx * (mol.atoms[ra].y - mol.atoms[a].y)
-                        - vy * (mol.atoms[ra].x - mol.atoms[a].x);
-                    let sc = vx * (mol.atoms[rc].y - mol.atoms[c].y)
-                        - vy * (mol.atoms[rc].x - mol.atoms[c].x);
-                    if (sa * sc).abs() > 1e-8 {
-                        sa * sc > 0.0
+                    let has_3d = mol.atoms.iter().any(|at| at.z_coord.is_some());
+                    if has_3d {
+                        let pa_pos = [
+                            mol.atoms[a].x,
+                            mol.atoms[a].y,
+                            mol.atoms[a].z_coord.unwrap_or(0.0),
+                        ];
+                        let pc_pos = [
+                            mol.atoms[c].x,
+                            mol.atoms[c].y,
+                            mol.atoms[c].z_coord.unwrap_or(0.0),
+                        ];
+                        let pr_a = [
+                            mol.atoms[ra].x,
+                            mol.atoms[ra].y,
+                            mol.atoms[ra].z_coord.unwrap_or(0.0),
+                        ];
+                        let pr_c = [
+                            mol.atoms[rc].x,
+                            mol.atoms[rc].y,
+                            mol.atoms[rc].z_coord.unwrap_or(0.0),
+                        ];
+                        let v2 = [
+                            pc_pos[0] - pa_pos[0],
+                            pc_pos[1] - pa_pos[1],
+                            pc_pos[2] - pa_pos[2],
+                        ];
+                        let v2_len = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]).sqrt();
+                        if v2_len > 1e-6 {
+                            let bh = [v2[0] / v2_len, v2[1] / v2_len, v2[2] / v2_len];
+                            let v1 = [
+                                pr_a[0] - pa_pos[0],
+                                pr_a[1] - pa_pos[1],
+                                pr_a[2] - pa_pos[2],
+                            ];
+                            let v3 = [
+                                pr_c[0] - pc_pos[0],
+                                pr_c[1] - pc_pos[1],
+                                pr_c[2] - pc_pos[2],
+                            ];
+                            let p1 = v1[0] * bh[0] + v1[1] * bh[1] + v1[2] * bh[2];
+                            let p3 = v3[0] * bh[0] + v3[1] * bh[1] + v3[2] * bh[2];
+                            let u1 = [v1[0] - p1 * bh[0], v1[1] - p1 * bh[1], v1[2] - p1 * bh[2]];
+                            let u3 = [v3[0] - p3 * bh[0], v3[1] - p3 * bh[1], v3[2] - p3 * bh[2]];
+                            let dot = u1[0] * u3[0] + u1[1] * u3[1] + u1[2] * u3[2];
+                            if dot.abs() > 1e-8 {
+                                dot > 0.0
+                            } else {
+                                matches!(ez, CipBondDescriptor::Z)
+                            }
+                        } else {
+                            matches!(ez, CipBondDescriptor::Z)
+                        }
                     } else {
-                        matches!(ez, CipBondDescriptor::Z)
+                        // Derive side directly from 2D coords for (ra, rc) relative to a->c.
+                        let vx = mol.atoms[c].x - mol.atoms[a].x;
+                        let vy = mol.atoms[c].y - mol.atoms[a].y;
+                        let sa = vx * (mol.atoms[ra].y - mol.atoms[a].y)
+                            - vy * (mol.atoms[ra].x - mol.atoms[a].x);
+                        let sc = vx * (mol.atoms[rc].y - mol.atoms[c].y)
+                            - vy * (mol.atoms[rc].x - mol.atoms[c].x);
+                        if (sa * sc).abs() > 1e-8 {
+                            sa * sc > 0.0
+                        } else {
+                            matches!(ez, CipBondDescriptor::Z)
+                        }
                     }
                 }
                 DoubleBondGeometry::Either => return 1,
@@ -1663,7 +1718,13 @@ fn assign_ez_bond_directions(
             }
         };
 
-        // Prefer already-assigned single bond on side `a` or `c` so conjugated chains stay consistent!
+        // Prefer heavy-atom flanking single bonds over explicit `[H]` bonds so emitted '/' and '\'
+        // stay intact under downstream `RemoveHs` (e.g. RDKit on ring alkenes exported with H).
+        let pick_pref = |nbs: &[usize]| -> usize {
+            *nbs.iter()
+                .min_by_key(|&&x| (usize::from(mol.atoms[x].z == 1), ranks[x]))
+                .unwrap()
+        };
         let existing_a = nbs_a
             .iter()
             .copied()
@@ -1695,17 +1756,17 @@ fn assign_ez_bond_directions(
             }
             (Some(ra), None) => {
                 let sa = get_edge(&edge_sign, ra, a).unwrap();
-                let rc = *nbs_c.iter().min_by_key(|&&x| ranks[x]).unwrap();
+                let rc = pick_pref(&nbs_c);
                 set_edge(&mut edge_sign, c, rc, sa * desired_rel(ra, rc));
             }
             (None, Some(rc)) => {
                 let sc = get_edge(&edge_sign, c, rc).unwrap();
-                let ra = *nbs_a.iter().min_by_key(|&&x| ranks[x]).unwrap();
+                let ra = pick_pref(&nbs_a);
                 set_edge(&mut edge_sign, ra, a, sc * desired_rel(ra, rc));
             }
             (None, None) => {
-                let ra = *nbs_a.iter().min_by_key(|&&x| ranks[x]).unwrap();
-                let rc = *nbs_c.iter().min_by_key(|&&x| ranks[x]).unwrap();
+                let ra = pick_pref(&nbs_a);
+                let rc = pick_pref(&nbs_c);
                 let sa = 1i8; // '/'
                 set_edge(&mut edge_sign, ra, a, sa);
                 set_edge(&mut edge_sign, c, rc, sa * desired_rel(ra, rc));

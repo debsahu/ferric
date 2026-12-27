@@ -2889,19 +2889,81 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
                 }
             }
             DoubleBondGeometry::Auto if has_coords => {
-                let ax = mol.atoms[b.a].x;
-                let ay = mol.atoms[b.a].y;
-                let bx = mol.atoms[b.b].x;
-                let by = mol.atoms[b.b].y;
-                let vx = bx - ax;
-                let vy = by - ay;
-                let vlen = vx.hypot(vy);
-                if vlen < 1e-6 {
-                    None
+                let has_3d = mol.atoms.iter().any(|a| a.z_coord.is_some());
+                let is_sentinel = |x: usize| x == usize::MAX || x == usize::MAX - 1;
+                if has_3d {
+                    let pt = |i: usize| -> [f64; 3] {
+                        [
+                            mol.atoms[i].x,
+                            mol.atoms[i].y,
+                            mol.atoms[i].z_coord.unwrap_or(0.0),
+                        ]
+                    };
+                    let pa_pos = pt(b.a);
+                    let pb_pos = pt(b.b);
+                    let v2 = [
+                        pb_pos[0] - pa_pos[0],
+                        pb_pos[1] - pa_pos[1],
+                        pb_pos[2] - pa_pos[2],
+                    ];
+                    let v2_len = (v2[0] * v2[0] + v2[1] * v2[1] + v2[2] * v2[2]).sqrt();
+                    if v2_len < 1e-6 {
+                        None
+                    } else {
+                        let bh = [v2[0] / v2_len, v2[1] / v2_len, v2[2] / v2_len];
+                        let perp_vec = |end_p: [f64; 3],
+                                        nb: usize,
+                                        other_list: &[usize]|
+                         -> Option<([f64; 3], bool)> {
+                            let (idx, flipped) = if !is_sentinel(nb) {
+                                (nb, false)
+                            } else {
+                                (other_list.iter().copied().find(|&x| !is_sentinel(x))?, true)
+                            };
+                            let p = pt(idx);
+                            let v = [p[0] - end_p[0], p[1] - end_p[1], p[2] - end_p[2]];
+                            let proj = v[0] * bh[0] + v[1] * bh[1] + v[2] * bh[2];
+                            let u = [
+                                v[0] - proj * bh[0],
+                                v[1] - proj * bh[1],
+                                v[2] - proj * bh[2],
+                            ];
+                            let ulen = (u[0] * u[0] + u[1] * u[1] + u[2] * u[2]).sqrt();
+                            if ulen > 1e-6 {
+                                Some(([u[0] / ulen, u[1] / ulen, u[2] / ulen], flipped))
+                            } else {
+                                None
+                            }
+                        };
+                        match (perp_vec(pa_pos, pa, &la), perp_vec(pb_pos, pb, &lb)) {
+                            (Some((u1, fa)), Some((u3, fb))) => {
+                                let dot = u1[0] * u3[0] + u1[1] * u3[1] + u1[2] * u3[2];
+                                let same_side = if fa ^ fb { dot < 0.0 } else { dot > 0.0 };
+                                if same_side {
+                                    Some(CipBondDescriptor::Z)
+                                } else {
+                                    Some(CipBondDescriptor::E)
+                                }
+                            }
+                            _ => None,
+                        }
+                    }
                 } else {
-                    let is_sentinel = |x: usize| x == usize::MAX || x == usize::MAX - 1;
-                    let side_of =
-                        |end_x: f64, end_y: f64, nb: usize, other_list: &[usize]| -> Option<f64> {
+                    let ax = mol.atoms[b.a].x;
+                    let ay = mol.atoms[b.a].y;
+                    let bx = mol.atoms[b.b].x;
+                    let by = mol.atoms[b.b].y;
+                    let vx = bx - ax;
+                    let vy = by - ay;
+                    let vlen = vx.hypot(vy);
+                    if vlen < 1e-6 {
+                        None
+                    } else {
+                        let side_of = |end_x: f64,
+                                       end_y: f64,
+                                       nb: usize,
+                                       other_list: &[usize]|
+                         -> Option<f64> {
                             if !is_sentinel(nb) {
                                 let sx = mol.atoms[nb].x - end_x;
                                 let sy = mol.atoms[nb].y - end_y;
@@ -2925,15 +2987,16 @@ pub fn perceive_cip(mol: &Molecule) -> CipResult {
                                 }
                             }
                         };
-                    match (side_of(ax, ay, pa, &la), side_of(bx, by, pb, &lb)) {
-                        (Some(sa), Some(sb)) => {
-                            if sa * sb > 0.0 {
-                                Some(CipBondDescriptor::Z)
-                            } else {
-                                Some(CipBondDescriptor::E)
+                        match (side_of(ax, ay, pa, &la), side_of(bx, by, pb, &lb)) {
+                            (Some(sa), Some(sb)) => {
+                                if sa * sb > 0.0 {
+                                    Some(CipBondDescriptor::Z)
+                                } else {
+                                    Some(CipBondDescriptor::E)
+                                }
                             }
+                            _ => None,
                         }
-                        _ => None,
                     }
                 }
             }

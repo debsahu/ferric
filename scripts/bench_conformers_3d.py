@@ -742,6 +742,102 @@ def bench_p1_conjugation_limits(ferric_bin: str) -> dict:
     return {"all_ok": all_ok, "rows": rows}
 
 
+def bench_q1_q2_q3(ferric_bin: str) -> dict:
+    """Verify R5 Q1 (ring E/Z closure tags & respellings), Q2 (SDF explicit-H E/Z roundtrip), Q3 (strained N)."""
+    # Q1: Ring E/Z dihedrals from raw SMILES.
+    q1_cases = [
+        ("1,5-cyclooctadiene_ZZ", "C1C/C=C\\CC/C=C\\1", [True, True]),
+        ("E-cyclooctene_close_slash", "C1=C/CCCCCC/1", [False]),
+        ("Z-cyclooctene_close_slash", "C1=C\\CCCCCC/1", [True]),
+        ("E-cyclododecene_close_slash", "C1=C/CCCCCCCCCC/1", [False]),
+        ("E-cyclooct-2-en-1-one", "C1=C/C(=O)CCCCC/1", [False]),
+        ("E-cyclooctene_alt", "C1CCC/C=C/CC1", [False]),
+        ("Z-cyclooctene_open_slash", "C/1=C/CCCCCC1", [True]),
+        ("E-cyclooctene_open_bslash", "C\\1=C/CCCCCC1", [False]),
+    ]
+    q1_rows = []
+    q1_ok = True
+    for name, smi, expect_cis in q1_cases:
+        sdf = run_ferric(ferric_bin, smiles=smi, n_conformers=2, max_attempts=16, seed=42)
+        mols = load_sdf_mols(sdf)
+        if not mols:
+            q1_ok = False
+            q1_rows.append({"name": name, "ok": False, "error": "no conformers"})
+            continue
+        m0 = Chem.RemoveHs(Chem.Mol(mols[0]))
+        conf = m0.GetConformer()
+        got_cis = []
+        phis = []
+        for b in m0.GetBonds():
+            if b.GetBondType() == Chem.BondType.DOUBLE and b.GetBeginAtom().GetSymbol() == "C" and b.GetEndAtom().GetSymbol() == "C":
+                u, v = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+                nb_u = [x.GetIdx() for x in b.GetBeginAtom().GetNeighbors() if x.GetIdx() != v and x.GetSymbol() == "C"][0]
+                nb_v = [x.GetIdx() for x in b.GetEndAtom().GetNeighbors() if x.GetIdx() != u and x.GetSymbol() == "C"][0]
+                phi = float(rdMolTransforms.GetDihedralDeg(conf, nb_u, u, v, nb_v))
+                phis.append(round(phi, 1))
+                got_cis.append(abs(phi) < 45.0)
+        ok = got_cis == expect_cis
+        q1_ok = q1_ok and ok
+        q1_rows.append({"name": name, "smiles": smi, "phis_deg": phis, "got_cis": got_cis, "expect_cis": expect_cis, "ok": ok})
+
+    # Q2: SMILES -> conformer SDF -> ferric chem info --json keeps E/Z.
+    q2_cases = [
+        ("E-cyclooctene", "C1CCC/C=C/CC1", "STEREOE"),
+        ("Z-cyclooctene", "C1CCC/C=C\\CC1", "STEREOZ"),
+        ("E-cyclododecene", "C1=C/CCCCCCCCCC/1", "STEREOE"),
+        ("Z-cyclododecene", "C1=C\\CCCCCCCCCC/1", "STEREOZ"),
+        ("E-2-butene", "C/C=C/C", "STEREOE"),
+        ("Z-2-butene", "C/C=C\\C", "STEREOZ"),
+    ]
+    q2_rows = []
+    q2_ok = True
+    p_keep = Chem.SmilesParserParams()
+    p_keep.removeHs = False
+    with tempfile.TemporaryDirectory() as td:
+        for name, smi, expect_st in q2_cases:
+            sdf = run_ferric(ferric_bin, smiles=smi, n_conformers=1, max_attempts=16, seed=42)
+            sdf_path = Path(td) / f"{name}.sdf"
+            sdf_path.write_text(sdf)
+            res = subprocess.run(
+                [ferric_bin, "chem", "info", "--input", str(sdf_path), "--json"],
+                capture_output=True, text=True, check=True,
+            )
+            canon = json.loads(res.stdout).get("canonical_smiles", "")
+            rm = Chem.MolFromSmiles(canon, p_keep)
+            sts = [str(b.GetStereo()) for b in rm.GetBonds() if b.GetBondType() == Chem.BondType.DOUBLE] if rm else []
+            ok = sts == [expect_st]
+            q2_ok = q2_ok and ok
+            q2_rows.append({"name": name, "canon": canon, "rdkit_stereo": sts, "expect": expect_st, "ok": ok})
+
+    # Q3: Strained 3/4-ring and bridgehead N angle sums & MMFF strain.
+    q3_cases = [
+        ("N-vinylaziridine", "C=CN1CC1", 315.0, True),
+        ("N-phenylaziridine", "c1ccc(N2CC2)cc1", 315.0, True),
+        ("2-azetine", "C1=CNC1", 345.0, True),
+        ("dehydroquinuclidine", "C1=CN2CCC1CC2", 340.0, True),
+        ("N-vinylpyrrolidine", "C=CN1CCCC1", 350.0, False),
+    ]
+    q3_rows = []
+    q3_ok = True
+    for name, smi, thresh, is_max in q3_cases:
+        sdf = run_ferric(ferric_bin, smiles=smi, n_conformers=2, max_attempts=16, seed=42)
+        mols = load_sdf_mols(sdf)
+        m0 = mols[0]
+        conf = m0.GetConformer()
+        n_atom = next(a for a in m0.GetAtoms() if a.GetSymbol() == "N")
+        nbs = [x.GetIdx() for x in n_atom.GetNeighbors()]
+        ang_sum = (
+            float(rdMolTransforms.GetAngleDeg(conf, nbs[0], n_atom.GetIdx(), nbs[1]))
+            + float(rdMolTransforms.GetAngleDeg(conf, nbs[1], n_atom.GetIdx(), nbs[2]))
+            + float(rdMolTransforms.GetAngleDeg(conf, nbs[0], n_atom.GetIdx(), nbs[2]))
+        )
+        ok = (ang_sum <= thresh) if is_max else (ang_sum >= thresh)
+        q3_ok = q3_ok and ok
+        q3_rows.append({"name": name, "angle_sum_deg": round(ang_sum, 1), "thresh": thresh, "is_max": is_max, "mmff": mmff_energy(m0), "ok": ok})
+
+    return {"all_ok": q1_ok and q2_ok and q3_ok, "q1": q1_rows, "q2": q2_rows, "q3": q3_rows}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ferric", default="target/release/ferric", help="Path to ferric binary")
@@ -756,6 +852,7 @@ def main() -> int:
     n1 = bench_n1_conjugated_torsions(args.ferric)
     n2 = bench_n2_symmetry_dedup(args.ferric)
     p1 = bench_p1_conjugation_limits(args.ferric)
+    q123 = bench_q1_q2_q3(args.ferric)
 
     report = {
         "geometry_is3d": geom,
@@ -766,6 +863,7 @@ def main() -> int:
         "n1_conjugated_torsions": n1,
         "n2_symmetry_dedup": n2,
         "p1_conjugation_limits": p1,
+        "q1_q2_q3": q123,
     }
     print(json.dumps(report, indent=2))
     if args.json_out is not None:
@@ -779,6 +877,7 @@ def main() -> int:
         or not n1["all_ok"]
         or not n2["all_ok"]
         or not p1["all_ok"]
+        or not q123["all_ok"]
     )
     return 1 if failed else 0
 
