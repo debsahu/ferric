@@ -31,7 +31,9 @@ All algorithms in `crates/nmr-core/src/chem_analyt/structure_gen.rs` are clean-r
   - `max_hmbc_violations = 1` (tolerates one unexpected `⁴J`/`⁵J` long-range HMBC peak or artefact without discarding the true structure).
   - `max_cosy_violations = 0` (strict `1–3` bond `¹H–¹H` coupling by default; configurable for `⁴J` allylic/W-couplings).
 - **Determinism:** `seed = 42` default; identical inputs and seed yield identical candidate ordering.
-- **Cancellation & Limits:** Optional `Arc<AtomicBool>` cancel flag plus `max_candidates`, `max_time_ms` (wall-clock gated off on `wasm32-unknown-unknown` where `std::time::Instant` is unavailable), and `max_nodes`.
+- **Default limits & WASM behavior:** `max_candidates` defaults to `5_000` (reached honestly with `StoppedAtCandidateLimit` on larger unsaturated formulas such as `C8H8` [`7,437` structures] and `C7H6O2`). `max_time_ms` relies on `std::time::Instant` and is a no-op on `wasm32-unknown-unknown` (a warning is emitted in `result.warnings` if `max_nodes` is unset); WASM/GUI callers should use `max_nodes` or `max_candidates` to bound execution.
+- **Molecule counting (not Kekulé graphs):** emitted counts deduplicate Kekulé resonance forms of the same Hückel-aromatic ring via exact McKay canonical labeling over aromatic-normalized bond orders (`4` for aromatic bonds, `1`/`2`/`3` otherwise). For example, both Kekulé forms of `o-xylene`, `o-cresol`, and `1,2,3`-trisubstituted benzenes merge into a single molecule (`C8H10` yields `4,678` unique molecules rather than `4,679` raw Kekulé graphs).
+- **SMILES fidelity:** strained bridged/chorded aromatic systems (non-aromatic bond joining two aromatic atoms within the same cycle, e.g. `Cc1cc2[nH]c1-2` and `Cn1c2ccc1=2` in `C5H5N`) emit explicit Kekulé SMILES via `AnalytMol::to_kekule_smiles()` so round-trips remain lossless.
 
 ### 2.2 Honest Completeness Reporting (`SearchStatus`)
 
@@ -75,9 +77,10 @@ Constraints are enforced **incrementally during search** (not solely as post-fil
    - Enforced directly as upper/lower degree & bond-order-sum bounds (`remaining_val`, `min_implicit_h`, `max_implicit_h`) on every partial graph.
    - Exchangeable atoms (`OH`, `NH`, `SH`, or `AtomConstraint::exchangeable = true`) bypass strict HSQC/COSY pruning.
 2. **Correlation links (`CorrelationLink`):**
-   - `Hsqc` — 1-bond heteronuclear attachment (or explicit heavy-atom–H ownership when matching atom constraints).
-   - `Cosy` — topological shortest-path distance `1..=3` (for non-exchangeable atoms; `0` violations allowed by default). If `allow_long_range` is true, distances up to `4` are permitted.
-   - `Hmbc` — topological shortest-path distance `2..=3` (or `2..=4` if `allow_long_range` is true). Up to `max_hmbc_violations` (default `1`) violations are tolerated before pruning.
+   Distances are measured in **heavy-atom graph bonds** (implicit hydrogens sit 1 bond from their parent heavy atom, so the `C–H` bond contributes 1 bond to `J(C, H)` and 2 bonds total to `J(H, H)`):
+   - `Hsqc` — 1-bond heteronuclear attachment (`¹H–X` self-attachment when sets overlap, or direct heavy-atom `d == 1` when disjoint).
+   - `Cosy` — heavy-atom distance `0..=1` (`2J` geminal / `3J` vicinal `¹H–¹H`; `0` violations allowed by default). If `allow_long_range` is true, heavy-atom distance up to `2` (`4J` allylic/W-coupling) is permitted. `5J` (`d == 3`, e.g. butane `H1–H4`) is always rejected.
+   - `Hmbc` — heavy-atom distance `1..=2` (`2J`/`3J` `¹H–¹³C`; `1` violation allowed by default). If `allow_long_range` is true, heavy-atom distance up to `3` (`4J` `¹H–¹³C`) is permitted. `d == 0` (`1J` HSQC) is always rejected.
    - **Ambiguous / overlapping peaks:** each endpoint of a `CorrelationLink` is a candidate set of constraint-node indices (`from_nodes`, `to_nodes`); a link is satisfied if *any* pair `(u, v)` in `from_nodes × to_nodes` meets the distance constraint.
    - **Incremental distance bounds:**
      - Lower bound on shortest path `d_min(u, v)` in any completion of the current partial graph: if `u` and `v` are already at distance `<= D` in the current graph, adding future edges can only *decrease* (never increase) distance. Therefore, if a link requires `d >= d_lo` (e.g. `HMBC` requires `d >= 2`, meaning no direct bond between `u` and `v`), adding a bond `(u, v)` **immediately** triggers a violation count increment!

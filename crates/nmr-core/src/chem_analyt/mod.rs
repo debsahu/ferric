@@ -1739,12 +1739,27 @@ impl AnalytMol {
     }
 
     pub fn to_smiles(&self) -> String {
+        self.to_smiles_impl(true)
+    }
+
+    /// Emits a Kekulé SMILES string with explicit uppercase element symbols and
+    /// single/double/triple bond orders (avoids ambiguity on strained bridged/chorded
+    /// aromatic systems such as `Cc1cc2[nH]c1-2`).
+    pub fn to_kekule_smiles(&self) -> String {
+        self.to_smiles_impl(false)
+    }
+
+    fn to_smiles_impl(&self, emit_aromatic: bool) -> String {
         let n = self.atoms.len();
         if n == 0 {
             return String::new();
         }
         let adj = self.adjacency();
-        let (arom_atoms, arom_bonds) = self.perceive_aromaticity_flags();
+        let (arom_atoms, arom_bonds) = if emit_aromatic {
+            self.perceive_aromaticity_flags()
+        } else {
+            (vec![false; n], vec![false; self.bonds.len()])
+        };
         let perceived_stereo = self.perceive_cip_stereo();
         let ranks = canonical_atom_ranks(self, &adj, &arom_atoms);
 

@@ -20,11 +20,21 @@
 //!   of Chemistry (CASE fault tolerance for long-range `4J` HMBC correlations, ambiguous
 //!   peak candidate sets, and exchangeable-proton handling).
 //!
-//! # Valence Convention
-//! Stage 1 neutral standard valences:
-//! `C=4, N=3, O=2, S=2, P=3, F=1, Cl=1, Br=1, I=1, Si=4, B=3, H=1`.
-//! Hypervalent states (`S(IV)`, `S(VI)`, `P(V)`) and zwitterions / formal charges are
-//! intentionally excluded from standard-valence neutral enumeration.
+//! # Valence & Counting Convention
+//! - Stage 1 neutral standard valences:
+//!   `C=4, N=3, O=2, S=2, P=3, F=1, Cl=1, Br=1, I=1, Si=4, B=3, H=1`.
+//!   Hypervalent states (`S(IV)`, `S(VI)`, `P(V)`) and zwitterions / formal charges are
+//!   intentionally excluded from standard-valence neutral enumeration.
+//! - **Molecule counting (not Kekulé graphs):** emitted counts deduplicate Kekulé
+//!   resonance structures of the same Hückel-aromatic ring via exact McKay canonical
+//!   labeling on aromatic-normalized bond orders (e.g., both Kekulé forms of `o-xylene`,
+//!   `o-cresol`, and `1,2,3`-trisubstituted benzenes merge into a single molecule;
+//!   `C8H10` yields `4,678` unique molecules rather than `4,679` raw Kekulé graphs).
+//! - **Default limits & WASM behavior:** `max_candidates` defaults to `5_000` (reached
+//!   honestly with [`SearchStatus::StoppedAtCandidateLimit`] on larger unsaturated
+//!   formulas such as `C8H8` [`7,437` structures] and `C7H6O2`). `max_time_ms` relies
+//!   on `std::time::Instant` and is a no-op on `wasm32-unknown-unknown`; callers in
+//!   WASM/GUI contexts should set `max_nodes` or `max_candidates` to bound execution.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -376,14 +386,22 @@ impl AtomConstraint {
 }
 
 /// 2D NMR correlation kind.
+///
+/// Distances are measured in **heavy-atom graph bonds** (implicit hydrogens sit 1 bond
+/// from their parent heavy atom, so the `C–H` bond contributes 1 bond to every `J(C, H)`
+/// coupling and 2 bonds total to every `J(H, H)` coupling):
+/// - `2J(C, H)` = heavy distance `1`, `3J(C, H)` = heavy distance `2`, `4J(C, H)` = `3`.
+/// - `2J(H, H)` (geminal) = heavy distance `0`, `3J(H, H)` (vicinal) = `1`, `4J(H, H)` = `2`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CorrelationKind {
     /// 1-bond attachment (`¹H–X` self-attachment when sets overlap, or direct heavy-atom
     /// 1-bond `d == 1` when `from_nodes` and `to_nodes` are disjoint).
     Hsqc,
-    /// `¹H–¹H` COSY correlation: topological distance `1..=3` (or `1..=4` if `allow_long_range`).
+    /// `¹H–¹H` COSY correlation: heavy-atom distance `0..=1` (`2J` geminal / `3J` vicinal),
+    /// or `0..=2` (`4J` allylic/W-coupling) when `allow_long_range` is true.
     Cosy,
-    /// Heteronuclear HMBC correlation: topological distance `2..=3` (or `2..=4` if `allow_long_range`).
+    /// Heteronuclear HMBC correlation: heavy-atom distance `1..=2` (`2J`/`3J` `C–H`),
+    /// or `1..=3` (`4J` `C–H`) when `allow_long_range` is true.
     Hmbc,
 }
 
@@ -465,9 +483,14 @@ impl StructureGenConstraints {
 pub struct StructureGenConfig {
     /// Deterministic seed (default `42`).
     pub seed: u64,
-    /// Maximum number of unique canonical isomers to collect (default `5_000`).
+    /// Maximum number of unique canonical molecules to collect (default `5_000`; reached
+    /// honestly on larger unsaturated formulas such as `C8H8` and `C7H6O2`).
     pub max_candidates: usize,
-    /// Optional wall-clock limit in milliseconds (ignored on `wasm32-unknown-unknown`).
+    /// Optional wall-clock limit in milliseconds.
+    ///
+    /// **Note (WASM):** `std::time::Instant` is unavailable on `wasm32-unknown-unknown`, so
+    /// this limit is a no-op on WASM (a warning is emitted in `result.warnings` if
+    /// `max_nodes` is unset). Use `max_nodes` or `max_candidates` as the execution guard on WASM.
     pub max_time_ms: Option<u64>,
     /// Optional limit on explored search nodes.
     pub max_nodes: Option<u64>,
@@ -891,14 +914,78 @@ fn format_canonical_key(code: &[u8]) -> String {
     s
 }
 
-fn build_generated_structure(
-    colors: &[u8],
-    adj: &[u8],
-    canonical_code: &[u8],
-    hmbc_violations: usize,
-    cosy_violations: usize,
-    warnings: Vec<String>,
-) -> GeneratedStructure {
+/// Returns per-bond aromaticity flags suitable for Kekulé-form deduplication and
+/// lossless SMILES emission. Clears flags on any connected aromatic component that
+/// contains a 3- or 4-membered cycle of aromatic bonds (strained bridged/bicyclic
+/// systems such as `CC1=CC2NC1=2` and `CN2C1C=CC=12` in `C5H5N`, whose localized
+/// double-bond isomers are distinct molecules rather than Kekulé resonance forms).
+fn effective_arom_bond_flags(mol: &AnalytMol) -> (Vec<bool>, bool) {
+    let n = mol.atoms.len();
+    let (_arom_atoms, arom_bonds) = mol.perceive_aromaticity_flags();
+    let mut bad_atom = vec![false; n];
+    let mut arom_adj: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if arom_bonds[bi] {
+            arom_adj[b.a].push(b.b);
+            arom_adj[b.b].push(b.a);
+        }
+    }
+    for u in 0..n {
+        for &v in &arom_adj[u] {
+            for &w in &arom_adj[v] {
+                if w == u {
+                    continue;
+                }
+                if arom_adj[w].contains(&u) {
+                    bad_atom[u] = true;
+                    bad_atom[v] = true;
+                    bad_atom[w] = true;
+                }
+                for &z in &arom_adj[w] {
+                    if z == v || z == u {
+                        continue;
+                    }
+                    if arom_adj[z].contains(&u) {
+                        bad_atom[u] = true;
+                        bad_atom[v] = true;
+                        bad_atom[w] = true;
+                        bad_atom[z] = true;
+                    }
+                }
+            }
+        }
+    }
+    let mut queue = VecDeque::new();
+    let mut had_strained = false;
+    for (u, &is_bad) in bad_atom.iter().enumerate() {
+        if is_bad {
+            had_strained = true;
+            queue.push_back(u);
+        }
+    }
+    while let Some(u) = queue.pop_front() {
+        for &v in &arom_adj[u] {
+            if !bad_atom[v] {
+                bad_atom[v] = true;
+                queue.push_back(v);
+            }
+        }
+    }
+    let eff = mol
+        .bonds
+        .iter()
+        .enumerate()
+        .map(|(bi, b)| arom_bonds[bi] && !bad_atom[b.a] && !bad_atom[b.b])
+        .collect();
+    (eff, had_strained)
+}
+
+/// Builds an `AnalytMol` from `(colors, adj)`, perceives Hückel aromaticity, and
+/// returns the exact McKay canonical code over aromatic-normalized bond orders
+/// (`4` for true aromatic ring bonds, `1/2/3` otherwise) so Kekulé resonance forms
+/// of the same aromatic molecule share one canonical identity without merging
+/// strained bicyclic 3/4-ring systems.
+fn build_mol_and_arom_key(colors: &[u8], adj: &[u8]) -> (AnalytMol, Vec<u8>) {
     let n = colors.len();
     let mut mol = AnalytMol::new();
     for &c in colors {
@@ -914,7 +1001,69 @@ fn build_generated_structure(
         }
     }
     mol.perceive_aromaticity();
-    let smiles = mol.to_smiles();
+    let (eff_arom, _had_strained) = effective_arom_bond_flags(&mol);
+    let mut dedup_adj = vec![0u8; n * n];
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        let code_ord = if eff_arom[bi] { 4u8 } else { b.order };
+        dedup_adj[b.a * n + b.b] = code_ord;
+        dedup_adj[b.b * n + b.a] = code_ord;
+    }
+    let canon = canonical_label(n, colors, &dedup_adj);
+    (mol, canon.code)
+}
+
+/// Returns true if `mol` has a non-aromatic chord bond joining two aromatic atoms
+/// within the same cycle (e.g. strained bridged pyrroles like `Cc1cc2[nH]c1-2` or
+/// `Cn1c2ccc1=2`). Emitting Kekulé SMILES avoids round-trip loss in aromatic parsers.
+fn has_aromatic_chord(mol: &AnalytMol) -> bool {
+    let n = mol.atoms.len();
+    let (arom_atoms, arom_bonds) = mol.perceive_aromaticity_flags();
+    for (bi, b) in mol.bonds.iter().enumerate() {
+        if arom_bonds[bi] || !arom_atoms[b.a] || !arom_atoms[b.b] {
+            continue;
+        }
+        let mut seen = vec![false; n];
+        let mut queue = VecDeque::new();
+        seen[b.a] = true;
+        queue.push_back(b.a);
+        while let Some(u) = queue.pop_front() {
+            if u == b.b {
+                return true;
+            }
+            for (oi, ob) in mol.bonds.iter().enumerate() {
+                if oi == bi {
+                    continue;
+                }
+                let next = if ob.a == u {
+                    ob.b
+                } else if ob.b == u {
+                    ob.a
+                } else {
+                    continue;
+                };
+                if !seen[next] {
+                    seen[next] = true;
+                    queue.push_back(next);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn build_generated_structure(
+    mol: AnalytMol,
+    canonical_code: &[u8],
+    hmbc_violations: usize,
+    cosy_violations: usize,
+    warnings: Vec<String>,
+) -> GeneratedStructure {
+    let (_eff_arom, had_strained) = effective_arom_bond_flags(&mol);
+    let smiles = if had_strained || has_aromatic_chord(&mol) {
+        mol.to_kekule_smiles()
+    } else {
+        mol.to_smiles()
+    };
     GeneratedStructure {
         mol,
         smiles,
@@ -1053,6 +1202,7 @@ fn enum_bond_vectors(
 struct Stage1State {
     n: usize,
     h_target: usize,
+    seen_molecules: BTreeSet<Vec<u8>>,
     structures: Vec<GeneratedStructure>,
     nodes_explored: u64,
     nodes_pruned: u64,
@@ -1106,8 +1256,12 @@ impl Stage1State {
         if r == 0 {
             let f_val: usize = rem_val.iter().map(|&v| v as usize).sum();
             if f_val == self.h_target {
-                let canon = canonical_label(k, colors, adj);
-                let gs = build_generated_structure(colors, adj, &canon.code, 0, 0, Vec::new());
+                let (mol, arom_code) = build_mol_and_arom_key(colors, adj);
+                if !self.seen_molecules.insert(arom_code.clone()) {
+                    self.duplicates_rejected += 1;
+                    return;
+                }
+                let gs = build_generated_structure(mol, &arom_code, 0, 0, Vec::new());
                 self.structures.push(gs);
                 if self.structures.len() >= self.max_candidates {
                     self.status = SearchStatus::StoppedAtCandidateLimit;
@@ -1645,7 +1799,8 @@ fn evaluate_links(input: LinkEvalInput<'_>) -> (usize, usize, bool, Vec<String>)
                 if link.bypass_strict {
                     continue;
                 }
-                let d_hi: u8 = if link.allow_long_range { 4 } else { 3 };
+                // Heavy-atom distance: 0 (geminal 2J), 1 (vicinal 3J); 2 (4J) if long-range.
+                let d_hi: u8 = if link.allow_long_range { 2 } else { 1 };
                 let mut possible = false;
                 'outer_cosy: for &u in &link.from_slots {
                     for &v in &link.to_slots {
@@ -1685,27 +1840,27 @@ fn evaluate_links(input: LinkEvalInput<'_>) -> (usize, usize, bool, Vec<String>)
                     cosy_viol += 1;
                     if collect_warnings {
                         let lbl = link.label.as_deref().unwrap_or("COSY");
-                        warnings.push(format!("COSY violation on {lbl} (exceeded 1–{d_hi} bonds)"));
+                        let j_hi = d_hi + 2;
+                        warnings.push(format!(
+                            "COSY violation on {lbl} (exceeded heavy-atom distance 0–{d_hi}, i.e. <= {j_hi}J)"
+                        ));
                     }
                 }
             }
             CorrelationKind::Hmbc => {
-                let d_lo: u8 = 2;
-                let d_hi: u8 = if link.allow_long_range { 4 } else { 3 };
+                // Heavy-atom distance: 1 (2J C-H), 2 (3J C-H); 3 (4J C-H) if long-range.
+                let d_lo: u8 = 1;
+                let d_hi: u8 = if link.allow_long_range { 3 } else { 2 };
                 let mut possible = false;
                 'outer_hmbc: for &u in &link.from_slots {
                     for &v in &link.to_slots {
                         if u == v {
-                            // Distance 0 permanently violates HMBC [2, d_hi].
+                            // Distance 0 (1J HSQC) permanently violates HMBC [1, d_hi].
                             continue;
                         }
                         if u < k && v < k {
                             let d_cur = dist[u * k + v];
-                            if d_cur < d_lo {
-                                // Direct bond is permanent in vertex-by-vertex construction.
-                                continue;
-                            }
-                            if d_cur <= d_hi {
+                            if d_cur >= d_lo && d_cur <= d_hi {
                                 possible = true;
                                 break 'outer_hmbc;
                             }
@@ -1721,7 +1876,7 @@ fn evaluate_links(input: LinkEvalInput<'_>) -> (usize, usize, bool, Vec<String>)
                                 }
                             }
                         } else {
-                            // At least one endpoint not yet placed; check capacity for d >= 2.
+                            // At least one endpoint not yet placed; check capacity for d >= 1.
                             if slots[u].max_bos >= 1 && slots[v].max_bos >= 1 {
                                 possible = true;
                                 break 'outer_hmbc;
@@ -1733,8 +1888,9 @@ fn evaluate_links(input: LinkEvalInput<'_>) -> (usize, usize, bool, Vec<String>)
                     hmbc_viol += 1;
                     if collect_warnings {
                         let lbl = link.label.as_deref().unwrap_or("HMBC");
+                        let j_hi = d_hi + 1;
                         warnings.push(format!(
-                            "HMBC violation on {lbl} (outside {d_lo}–{d_hi} bonds)"
+                            "HMBC violation on {lbl} (outside heavy-atom distance {d_lo}–{d_hi}, i.e. 2J–{j_hi}J)"
                         ));
                     }
                 }
@@ -2048,10 +2204,10 @@ impl Stage2State {
         let mut unplaced_max_sum = 0usize;
         for i in k..n {
             let s = &self.slots[i];
-            if s.min_bos == 0 {
-                return false; // Cannot be connected to a >=2-atom graph with 0 bonds.
+            if s.max_bos == 0 {
+                return false; // Cannot be connected to a >=2-atom graph with 0 max valence.
             }
-            sum_min_rem += s.min_bos as usize;
+            sum_min_rem += s.min_bos.max(1) as usize;
             sum_max_rem += s.max_bos as usize;
             unplaced_max_sum += s.max_bos as usize;
         }
@@ -2169,19 +2325,12 @@ impl Stage2State {
                 self.nodes_pruned += 1;
                 return;
             }
-            let canon = canonical_label(n, &self.slot_colors, adj);
-            if !self.seen_canonical.insert(canon.code.clone()) {
+            let (mol, arom_code) = build_mol_and_arom_key(&self.slot_colors, adj);
+            if !self.seen_canonical.insert(arom_code.clone()) {
                 self.duplicates_rejected += 1;
                 return;
             }
-            let gs = build_generated_structure(
-                &self.slot_colors,
-                adj,
-                &canon.code,
-                hmbc_v,
-                cosy_v,
-                warnings,
-            );
+            let gs = build_generated_structure(mol, &arom_code, hmbc_v, cosy_v, warnings);
             self.structures.push(gs);
             if self.structures.len() >= self.max_candidates {
                 self.status = SearchStatus::StoppedAtCandidateLimit;
@@ -2315,8 +2464,17 @@ pub fn generate_structures(
     }
 
     let timer = SearchTimer::start(cfg.max_time_ms);
+    let mut base_warnings = Vec::new();
+    #[cfg(target_arch = "wasm32")]
+    if cfg.max_time_ms.is_some() && cfg.max_nodes.is_none() {
+        base_warnings.push(
+            "max_time_ms is a no-op on wasm32-unknown-unknown; set max_nodes or max_candidates to bound execution"
+                .to_string(),
+        );
+    }
 
     if cfg.max_candidates == 0 {
+        base_warnings.push("max_candidates is 0; no structures collected".to_string());
         return Ok(StructureGenResult {
             formula: formula.to_hill_string(),
             status: SearchStatus::StoppedAtCandidateLimit,
@@ -2325,12 +2483,13 @@ pub fn generate_structures(
             nodes_pruned: 0,
             duplicates_rejected: 0,
             elapsed_ms: timer.elapsed_ms(),
-            warnings: vec!["max_candidates is 0; no structures collected".to_string()],
+            warnings: base_warnings,
         });
     }
 
     if let Some(flag) = &cfg.cancel {
         if flag.load(Ordering::Relaxed) {
+            base_warnings.push("search cancelled before start".to_string());
             return Ok(StructureGenResult {
                 formula: formula.to_hill_string(),
                 status: SearchStatus::Cancelled,
@@ -2339,7 +2498,7 @@ pub fn generate_structures(
                 nodes_pruned: 0,
                 duplicates_rejected: 0,
                 elapsed_ms: timer.elapsed_ms(),
-                warnings: vec!["search cancelled before start".to_string()],
+                warnings: base_warnings,
             });
         }
     }
@@ -2348,6 +2507,7 @@ pub fn generate_structures(
         let mut state = Stage1State {
             n,
             h_target: formula.h_count(),
+            seen_molecules: BTreeSet::new(),
             structures: Vec::new(),
             nodes_explored: 0,
             nodes_pruned: 0,
@@ -2390,7 +2550,7 @@ pub fn generate_structures(
             nodes_pruned: state.nodes_pruned,
             duplicates_rejected: state.duplicates_rejected,
             elapsed_ms,
-            warnings: Vec::new(),
+            warnings: base_warnings,
         });
     }
 
@@ -2403,7 +2563,7 @@ pub fn generate_structures(
         forbidden_frags,
     } = validate_and_build_slots(formula, constraints)?;
 
-    let mut warnings = Vec::new();
+    let mut warnings = base_warnings;
     let total_v = formula.total_heavy_valence();
     let sum_min_h: usize = slots.iter().map(|s| (s.val - s.max_bos) as usize).sum();
     let sum_max_h: usize = slots.iter().map(|s| (s.val - s.min_bos) as usize).sum();
@@ -2473,27 +2633,39 @@ pub fn generate_structures(
     })
 }
 
-/// Helper: checks whether any emitted structure in `res` is graph-isomorphic to `target_smiles`.
+/// Helper: checks whether any emitted structure in `res` is graph-isomorphic to `target_smiles`
+/// (aromatic-normalized so Kekulé forms match identically).
 #[cfg(test)]
 pub fn contains_smiles_isomer(res: &StructureGenResult, target_smiles: &str) -> bool {
     let Ok(mol) = AnalytMol::from_smiles(target_smiles) else {
         return false;
     };
+    let Some(target_key) = arom_canonical_key_of_mol(&mol) else {
+        return false;
+    };
+    res.structures.iter().any(|s| s.canonical_key == target_key)
+}
+
+#[cfg(test)]
+fn arom_canonical_key_of_mol(mol: &AnalytMol) -> Option<String> {
     let n = mol.atoms.len();
     let mut colors = Vec::with_capacity(n);
     for a in &mol.atoms {
-        let Some((idx, _)) = element_info(&a.element) else {
-            return false;
-        };
+        let (idx, _) = element_info(&a.element)?;
         colors.push(idx as u8);
     }
+    let mut m = mol.clone();
+    m.perceive_aromaticity();
+    let (eff_arom, _had_strained) = effective_arom_bond_flags(&m);
     let mut adj = vec![0u8; n * n];
-    for b in &mol.bonds {
-        adj[b.a * n + b.b] = b.order;
-        adj[b.b * n + b.a] = b.order;
+    for (bi, b) in m.bonds.iter().enumerate() {
+        let ord = if eff_arom[bi] { 4u8 } else { b.order };
+        adj[b.a * n + b.b] = ord;
+        adj[b.b * n + b.a] = ord;
     }
-    let target_key = format_canonical_key(&canonical_label(n, &colors, &adj).code);
-    res.structures.iter().any(|s| s.canonical_key == target_key)
+    Some(format_canonical_key(
+        &canonical_label(n, &colors, &adj).code,
+    ))
 }
 
 #[cfg(test)]
@@ -2664,7 +2836,9 @@ mod tests {
         ));
     }
 
-    /// Helper: builds exact noise-free Stage 2 constraints directly from a SMILES molecule.
+    /// Helper: builds exact noise-free Stage 2 constraints **independently** by adding
+    /// explicit hydrogen atoms to the molecule and counting real bond distances via BFS
+    /// on the explicit-H graph (`1J=1`, `2J=2`, `3J=3` bonds).
     fn constraints_from_smiles(smiles: &str) -> (Formula, StructureGenConstraints, Vec<u8>) {
         let mol = AnalytMol::from_smiles(smiles).unwrap();
         let n = mol.atoms.len();
@@ -2675,12 +2849,20 @@ mod tests {
             adj[b.a * n + b.b] = b.order;
             adj[b.b * n + b.a] = b.order;
         }
+
+        // Build explicit-H adjacency list independently of Stage 2 heavy-atom rules.
+        let mut h_owners: Vec<usize> = Vec::new();
+        let mut h_counts = vec![0u8; n];
         let mut atom_constraints = Vec::with_capacity(n);
         for (i, a) in mol.atoms.iter().enumerate() {
             let (el_idx, val) = element_info(&a.element).unwrap();
             heavy_counts[el_idx] += 1;
             let h = val - mol.bond_order_sum(i);
+            h_counts[i] = h;
             h_total += h as usize;
+            for _ in 0..h {
+                h_owners.push(i);
+            }
             let is_exch = matches!(a.element.as_str(), "O" | "N" | "S") && h >= 1;
             let mut ac = if a.element == "C" {
                 let mult = match h {
@@ -2697,51 +2879,90 @@ mod tests {
             atom_constraints.push(ac);
         }
 
-        let dist = all_pairs_dist(n, &adj, n);
-        let mut correlations = Vec::new();
-        for i in 0..n {
-            let (el_idx, val) = element_info(&mol.atoms[i].element).unwrap();
-            let hi = val - mol.bond_order_sum(i);
-            // Self-HSQC for protonated non-exchangeable carbons.
-            if el_idx == 0 && hi >= 1 {
-                correlations.push(CorrelationLink::new(
-                    CorrelationKind::Hsqc,
-                    vec![i],
-                    vec![i],
-                ));
+        let total_v = n + h_owners.len();
+        let mut exh_adj: Vec<Vec<usize>> = vec![Vec::new(); total_v];
+        for b in &mol.bonds {
+            exh_adj[b.a].push(b.b);
+            exh_adj[b.b].push(b.a);
+        }
+        for (hi, &parent) in h_owners.iter().enumerate() {
+            let h_node = n + hi;
+            exh_adj[parent].push(h_node);
+            exh_adj[h_node].push(parent);
+        }
+
+        let bfs_from = |src: usize| -> Vec<usize> {
+            let mut d = vec![usize::MAX; total_v];
+            let mut q = VecDeque::new();
+            d[src] = 0;
+            q.push_back(src);
+            while let Some(u) = q.pop_front() {
+                for &v in &exh_adj[u] {
+                    if d[v] == usize::MAX {
+                        d[v] = d[u] + 1;
+                        q.push_back(v);
+                    }
+                }
             }
-            for j in (i + 1)..n {
-                let (ej, vj) = element_info(&mol.atoms[j].element).unwrap();
-                let hj = vj - mol.bond_order_sum(j);
-                let d = dist[i * n + j];
-                let exch_i = matches!(mol.atoms[i].element.as_str(), "O" | "N" | "S") && hi >= 1;
-                let exch_j = matches!(mol.atoms[j].element.as_str(), "O" | "N" | "S") && hj >= 1;
-                // COSY between protonated heavy atoms at d == 1 (3J H-C-C-H).
-                if hi >= 1 && hj >= 1 && d == 1 && !exch_i && !exch_j {
+            d
+        };
+
+        let mut correlations = Vec::new();
+        let mut seen_hsqc = BTreeSet::new();
+        let mut seen_cosy = BTreeSet::new();
+        let mut seen_hmbc = BTreeSet::new();
+
+        for (hi, &owner) in h_owners.iter().enumerate() {
+            let h_node = n + hi;
+            let owner_el = &mol.atoms[owner].element;
+            let owner_exch = matches!(owner_el.as_str(), "O" | "N" | "S");
+            if owner_exch {
+                continue;
+            }
+            let d = bfs_from(h_node);
+            // 1J(C, H) HSQC: explicit-H distance == 1 to carbon.
+            for (c, dist_c) in d.iter().enumerate().take(n) {
+                if *dist_c == 1 && mol.atoms[c].element == "C" && seen_hsqc.insert(c) {
                     correlations.push(CorrelationLink::new(
-                        CorrelationKind::Cosy,
-                        vec![i],
-                        vec![j],
+                        CorrelationKind::Hsqc,
+                        vec![c],
+                        vec![c],
                     ));
                 }
-                // HMBC: proton on i -> carbon j at 2..=3 bonds.
-                if hi >= 1 && ej == 0 && (2..=3).contains(&d) && !exch_i {
+                // 2J and 3J(C, H) HMBC: explicit-H bond count in {2, 3}.
+                if (*dist_c == 2 || *dist_c == 3)
+                    && mol.atoms[c].element == "C"
+                    && seen_hmbc.insert((owner, c))
+                {
                     correlations.push(CorrelationLink::new(
                         CorrelationKind::Hmbc,
-                        vec![i],
-                        vec![j],
+                        vec![owner],
+                        vec![c],
                     ));
                 }
-                // Symmetric: proton on j -> carbon i at 2..=3 bonds.
-                if hj >= 1 && el_idx == 0 && (2..=3).contains(&d) && !exch_j {
-                    correlations.push(CorrelationLink::new(
-                        CorrelationKind::Hmbc,
-                        vec![j],
-                        vec![i],
-                    ));
+            }
+            // 3J(H, H) COSY: explicit-H bond count == 3 between distinct non-exchangeable H atoms.
+            for (hj, &other_owner) in h_owners.iter().enumerate() {
+                if hj == hi || owner == other_owner {
+                    continue;
+                }
+                let other_exch = matches!(mol.atoms[other_owner].element.as_str(), "O" | "N" | "S");
+                if other_exch {
+                    continue;
+                }
+                if d[n + hj] == 3 {
+                    let pair = (owner.min(other_owner), owner.max(other_owner));
+                    if seen_cosy.insert(pair) {
+                        correlations.push(CorrelationLink::new(
+                            CorrelationKind::Cosy,
+                            vec![pair.0],
+                            vec![pair.1],
+                        ));
+                    }
                 }
             }
         }
+        let _ = h_counts;
         (
             Formula {
                 heavy_counts,
@@ -2801,20 +3022,114 @@ mod tests {
     }
 
     #[test]
+    fn stage2_hmbc_and_cosy_distance_semantics_butane() {
+        // Explicit butane C0(CH3)-C1(CH2)-C2(CH2)-C3(CH3):
+        let f = parse_molecular_formula("C4H10").unwrap();
+        let base_atoms = vec![
+            AtomConstraint::carbon(0, CarbonMultiplicityConstraint::CH3),
+            AtomConstraint::carbon(1, CarbonMultiplicityConstraint::CH2),
+            AtomConstraint::carbon(2, CarbonMultiplicityConstraint::CH2),
+            AtomConstraint::carbon(3, CarbonMultiplicityConstraint::CH3),
+        ];
+        let strict_cfg = StructureGenConfig {
+            max_hmbc_violations: 0,
+            max_cosy_violations: 0,
+            ..Default::default()
+        };
+        let with_links = |links: Vec<CorrelationLink>| StructureGenConstraints {
+            atom_constraints: base_atoms.clone(),
+            correlations: links,
+            ..Default::default()
+        };
+        let is_butane = |c: StructureGenConstraints| {
+            let r = generate_structures(&f, &c, &strict_cfg).unwrap();
+            contains_smiles_isomer(&r, "CCCC")
+        };
+
+        // Chain fixed by C0-C1-C2-C3 vicinal COSY links.
+        let chain = vec![
+            CorrelationLink::new(CorrelationKind::Cosy, vec![0], vec![1]),
+            CorrelationLink::new(CorrelationKind::Cosy, vec![1], vec![2]),
+            CorrelationLink::new(CorrelationKind::Cosy, vec![2], vec![3]),
+        ];
+
+        // P1: HMBC distance rules.
+        let mut h2j = chain.clone();
+        h2j.push(CorrelationLink::new(
+            CorrelationKind::Hmbc,
+            vec![0],
+            vec![1],
+        )); // 2J (heavy d=1)
+        assert!(is_butane(with_links(h2j)));
+
+        let mut h3j = chain.clone();
+        h3j.push(CorrelationLink::new(
+            CorrelationKind::Hmbc,
+            vec![0],
+            vec![2],
+        )); // 3J (heavy d=2)
+        assert!(is_butane(with_links(h3j)));
+
+        let mut h4j_strict = chain.clone();
+        h4j_strict.push(CorrelationLink::new(
+            CorrelationKind::Hmbc,
+            vec![0],
+            vec![3],
+        )); // 4J (heavy d=3)
+        assert!(!is_butane(with_links(h4j_strict)));
+
+        let mut h4j_lr = chain.clone();
+        h4j_lr.push(
+            CorrelationLink::new(CorrelationKind::Hmbc, vec![0], vec![3]).with_long_range(true),
+        );
+        assert!(is_butane(with_links(h4j_lr)));
+
+        // P2: COSY distance rules.
+        let mut c4j_strict = chain.clone();
+        c4j_strict.push(CorrelationLink::new(
+            CorrelationKind::Cosy,
+            vec![0],
+            vec![2],
+        )); // 4J (heavy d=2)
+        assert!(!is_butane(with_links(c4j_strict)));
+
+        let mut c4j_lr = chain.clone();
+        c4j_lr.push(
+            CorrelationLink::new(CorrelationKind::Cosy, vec![0], vec![2]).with_long_range(true),
+        );
+        assert!(is_butane(with_links(c4j_lr)));
+
+        // 5J COSY (butane H1-H4, heavy d=3) MUST be rejected even with allow_long_range = true.
+        let mut c5j_strict = chain.clone();
+        c5j_strict.push(CorrelationLink::new(
+            CorrelationKind::Cosy,
+            vec![0],
+            vec![3],
+        ));
+        assert!(!is_butane(with_links(c5j_strict)));
+
+        let mut c5j_lr = chain;
+        c5j_lr.push(
+            CorrelationLink::new(CorrelationKind::Cosy, vec![0], vec![3]).with_long_range(true),
+        );
+        assert!(!is_butane(with_links(c5j_lr)));
+    }
+
+    #[test]
     fn stage2_noise_and_4j_hmbc_robustness() {
         let smi = "CC(=O)CC"; // 2-butanone: C0(CH3)-C1(=O2)-C3(CH2)-C4(CH3)
         let (formula, mut constraints, _adj) = constraints_from_smiles(smi);
-        // Drop half of the correlations (missing cross-peaks must NEVER prune).
+        // Drop all COSY cross-peaks (missing cross-peaks must NEVER prune).
         constraints
             .correlations
             .retain(|c| c.kind != CorrelationKind::Cosy);
-        // Inject a 4J/direct-bond conflicting HMBC link (between bonded atoms C0 and C1, d=1!).
+        // Inject a real 4J HMBC link (C0(H) -> C4, heavy distance 3, 4 bonds H-C0-C1-C3-C4).
         constraints.correlations.push(
-            CorrelationLink::new(CorrelationKind::Hmbc, vec![0], vec![1])
-                .with_label("noisy_1J_breakthrough"),
+            CorrelationLink::new(CorrelationKind::Hmbc, vec![0], vec![4])
+                .with_label("noisy_4J_HMBC"),
         );
 
-        // At max_hmbc_violations = 0, the conflicting link prunes the true structure.
+        // At max_hmbc_violations = 0, the 4J link prunes the true structure.
         let strict_cfg = StructureGenConfig {
             max_hmbc_violations: 0,
             max_cosy_violations: 0,
@@ -2833,8 +3148,311 @@ mod tests {
             .structures
             .iter()
             .find(|s| s.hmbc_violations == 1)
-            .expect("expected warning on noisy link");
+            .expect("expected warning on noisy 4J link");
         assert!(!hit.warnings.is_empty());
+    }
+
+    #[test]
+    fn stage2_unconstrained_matches_stage1_exact() {
+        // P3: unconstrained node(s) and irrelevant forbidden I-I fragment must return the
+        // EXACT same canonical molecule set as Stage 1.
+        let cases = [
+            ("C2H6O", 2usize),
+            ("C3H8O", 3),
+            ("C4H10O", 7),
+            ("C3H6O", 9),
+            ("C4H8O", 26),
+            ("C3H6O2", 34),
+            ("C4H6", 9),
+            ("C5H8", 26),
+            ("C3H7NO", 84),
+            ("C3H5Cl", 4),
+            ("C2H4Cl2", 2),
+            ("C3H6Cl2", 4),
+            ("C2H4O", 3),
+            ("C2H6S", 2),
+        ];
+        let irrelevant_ii = FragmentPattern {
+            name: "irrelevant_II".to_string(),
+            elements: vec!["I".to_string(), "I".to_string()],
+            bonds: vec![FragmentBond {
+                a: 0,
+                b: 1,
+                order: 1,
+            }],
+        };
+        let cfg = StructureGenConfig::default();
+
+        for (f_str, expected) in cases {
+            let f = parse_molecular_formula(f_str).unwrap();
+            let s1 = generate_structures(&f, &StructureGenConstraints::default(), &cfg).unwrap();
+            assert_eq!(s1.status, SearchStatus::Exhaustive, "{f_str}");
+            assert_eq!(s1.structures.len(), expected, "{f_str}");
+            let s1_keys: BTreeSet<&str> = s1
+                .structures
+                .iter()
+                .map(|s| s.canonical_key.as_str())
+                .collect();
+
+            // 1) One unconstrained carbon atom.
+            let c_one = StructureGenConstraints {
+                atom_constraints: vec![AtomConstraint::hetero(0, "C")],
+                ..Default::default()
+            };
+            let r_one = generate_structures(&f, &c_one, &cfg).unwrap();
+            assert_eq!(r_one.status, SearchStatus::Exhaustive, "{f_str} one-free");
+            let one_keys: BTreeSet<&str> = r_one
+                .structures
+                .iter()
+                .map(|s| s.canonical_key.as_str())
+                .collect();
+            assert_eq!(one_keys, s1_keys, "{f_str} one-free mismatch");
+
+            // 2) Irrelevant forbidden I-I fragment.
+            let c_ii = StructureGenConstraints {
+                forbidden_fragments: vec![irrelevant_ii.clone()],
+                ..Default::default()
+            };
+            let r_ii = generate_structures(&f, &c_ii, &cfg).unwrap();
+            assert_eq!(r_ii.status, SearchStatus::Exhaustive, "{f_str} I-I");
+            let ii_keys: BTreeSet<&str> = r_ii
+                .structures
+                .iter()
+                .map(|s| s.canonical_key.as_str())
+                .collect();
+            assert_eq!(ii_keys, s1_keys, "{f_str} irrelevant I-I mismatch");
+        }
+    }
+
+    #[test]
+    fn stage2_matches_brute_force_stage1_filter() {
+        // Verify Stage 2 output equals brute-force filtering of Stage 1 by explicit H-count
+        // multiset AND explicit correlation satisfaction.
+        let targets = ["CCCC", "CCCO", "CC(=O)CC", "CC(=O)OC"];
+        let cfg = StructureGenConfig {
+            max_hmbc_violations: 0,
+            max_cosy_violations: 0,
+            ..Default::default()
+        };
+        for smi in targets {
+            let (formula, constraints, _adj) = constraints_from_smiles(smi);
+            let s1 =
+                generate_structures(&formula, &StructureGenConstraints::default(), &cfg).unwrap();
+            let s2 = generate_structures(&formula, &constraints, &cfg).unwrap();
+            assert_eq!(s2.status, SearchStatus::Exhaustive, "{smi}");
+
+            let req_mults = |m: &AnalytMol| -> BTreeMap<(String, u8), usize> {
+                let mut map = BTreeMap::new();
+                for i in 0..m.atoms.len() {
+                    let el = m.atoms[i].element.clone();
+                    let (_, val) = element_info(&el).unwrap();
+                    let h = val - m.bond_order_sum(i);
+                    *map.entry((el, h)).or_insert(0) += 1;
+                }
+                map
+            };
+            let target_mults = {
+                let mut map = BTreeMap::new();
+                for ac in &constraints.atom_constraints {
+                    let (_, val) = element_info(&ac.element).unwrap();
+                    let h = ac
+                        .carbon_multiplicity
+                        .map(|m| m.h_count())
+                        .or(ac.exact_h_count)
+                        .unwrap_or(val);
+                    *map.entry((ac.element.clone(), h)).or_insert(0) += 1;
+                }
+                map
+            };
+
+            let bf_matches: BTreeSet<String> = s1
+                .structures
+                .iter()
+                .filter(|gs| {
+                    if req_mults(&gs.mol) != target_mults {
+                        return false;
+                    }
+                    let n = gs.mol.atoms.len();
+                    let mut adj = vec![0u8; n * n];
+                    for b in &gs.mol.bonds {
+                        adj[b.a * n + b.b] = b.order;
+                        adj[b.b * n + b.a] = b.order;
+                    }
+                    let dist = all_pairs_dist(n, &adj, n);
+                    let mut used = vec![false; n];
+                    let mut assign = vec![0usize; n];
+                    fn match_bt(
+                        idx: usize,
+                        gs: &GeneratedStructure,
+                        constraints: &StructureGenConstraints,
+                        dist: &[u8],
+                        used: &mut [bool],
+                        assign: &mut [usize],
+                    ) -> bool {
+                        let n = gs.mol.atoms.len();
+                        if idx == n {
+                            for link in &constraints.correlations {
+                                let ok = link.from_nodes.iter().any(|&fu| {
+                                    link.to_nodes.iter().any(|&tu| {
+                                        let u = assign[fu];
+                                        let v = assign[tu];
+                                        let d = dist[u * n + v];
+                                        match link.kind {
+                                            CorrelationKind::Hsqc => {
+                                                if fu == tu {
+                                                    true
+                                                } else {
+                                                    d == 1
+                                                }
+                                            }
+                                            CorrelationKind::Cosy => d <= 1,
+                                            CorrelationKind::Hmbc => (1..=2).contains(&d),
+                                        }
+                                    })
+                                });
+                                if !ok {
+                                    return false;
+                                }
+                            }
+                            return true;
+                        }
+                        let ac = &constraints.atom_constraints[idx];
+                        let (_, val) = element_info(&ac.element).unwrap();
+                        let need_h = ac
+                            .carbon_multiplicity
+                            .map(|m| m.h_count())
+                            .or(ac.exact_h_count)
+                            .unwrap();
+                        for v in 0..n {
+                            if used[v] || gs.mol.atoms[v].element != ac.element {
+                                continue;
+                            }
+                            let hv = val - gs.mol.bond_order_sum(v);
+                            if hv != need_h {
+                                continue;
+                            }
+                            used[v] = true;
+                            assign[idx] = v;
+                            if match_bt(idx + 1, gs, constraints, dist, used, assign) {
+                                return true;
+                            }
+                            used[v] = false;
+                        }
+                        false
+                    }
+                    match_bt(0, gs, &constraints, &dist, &mut used, &mut assign)
+                })
+                .map(|gs| gs.canonical_key.clone())
+                .collect();
+
+            let s2_keys: BTreeSet<String> = s2
+                .structures
+                .iter()
+                .map(|gs| gs.canonical_key.clone())
+                .collect();
+            assert_eq!(
+                s2_keys, bf_matches,
+                "Stage 2 != brute-force Stage 1 filter on {smi}"
+            );
+            assert!(contains_smiles_isomer(&s2, smi), "{smi}");
+        }
+    }
+
+    #[test]
+    fn kekule_deduplication_ortho_and_trisubstituted_benzenes() {
+        // P4: Both Kekulé forms of o-xylene, o-cresol, and 1,2,3-trimethylbenzene must merge
+        // into identical aromatic-normalized canonical keys.
+        let check_pair = |name: &str, colors: &[u8], sub_bonds: &[(usize, usize)]| {
+            let n = colors.len();
+            let make_adj = |shift: usize| {
+                let mut adj = vec![0u8; n * n];
+                for i in 0..6 {
+                    let j = (i + 1) % 6;
+                    let ord = if (i + shift).is_multiple_of(2) { 2 } else { 1 };
+                    adj[i * n + j] = ord;
+                    adj[j * n + i] = ord;
+                }
+                for &(a, b) in sub_bonds {
+                    adj[a * n + b] = 1;
+                    adj[b * n + a] = 1;
+                }
+                adj
+            };
+            let (_, k1) = build_mol_and_arom_key(colors, &make_adj(0));
+            let (_, k2) = build_mol_and_arom_key(colors, &make_adj(1));
+            assert_eq!(k1, k2, "Kekulé forms of {name} were not merged");
+        };
+        let c = 0u8;
+        let o = 5u8;
+        check_pair("o-xylene", &[c, c, c, c, c, c, c, c], &[(0, 6), (1, 7)]);
+        check_pair("o-cresol", &[c, c, c, c, c, c, c, o], &[(0, 6), (1, 7)]);
+        check_pair(
+            "1,2,3-trimethylbenzene",
+            &[c, c, c, c, c, c, c, c, c],
+            &[(0, 6), (1, 7), (2, 8)],
+        );
+
+        // Full C8H10 molecule count must merge o-xylene's two Kekulé forms (4678, not 4679).
+        let c8h10 = parse_molecular_formula("C8H10").unwrap();
+        let res = generate_structures(
+            &c8h10,
+            &StructureGenConstraints::default(),
+            &StructureGenConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(res.status, SearchStatus::Exhaustive);
+        assert_eq!(
+            res.structures.len(),
+            4678,
+            "C8H10 should yield 4678 unique molecules (o-xylene merged)"
+        );
+        assert!(res.duplicates_rejected >= 1);
+    }
+
+    #[test]
+    fn c5h5n_smiles_round_trip_no_loss() {
+        // P5: Every emitted C5H5N SMILES must be unique and round-trip losslessly
+        // (no loss on strained bridged pyrroles such as `Cc1cc2[nH]c1-2` / `Cn1c2ccc1=2`).
+        let f = parse_molecular_formula("C5H5N").unwrap();
+        let res = generate_structures(
+            &f,
+            &StructureGenConstraints::default(),
+            &StructureGenConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(res.status, SearchStatus::Exhaustive);
+        assert_eq!(res.structures.len(), 685);
+
+        let mut seen_smiles = BTreeSet::new();
+        for s in &res.structures {
+            assert!(
+                seen_smiles.insert(s.smiles.clone()),
+                "duplicate SMILES emitted for C5H5N: {}",
+                s.smiles
+            );
+            let parsed = AnalytMol::from_smiles(&s.smiles)
+                .unwrap_or_else(|e| panic!("failed to re-parse {}: {e}", s.smiles));
+            let rt_key = arom_canonical_key_of_mol(&parsed).unwrap();
+            assert_eq!(
+                rt_key, s.canonical_key,
+                "SMILES round-trip mismatch for {}",
+                s.smiles
+            );
+        }
+    }
+
+    #[test]
+    fn default_cap_documented_on_c8h8() {
+        // P6: Default max_candidates = 5_000 stops honestly on C8H8 (7,437 molecules).
+        let f = parse_molecular_formula("C8H8").unwrap();
+        let res = generate_structures(
+            &f,
+            &StructureGenConstraints::default(),
+            &StructureGenConfig::default(),
+        )
+        .unwrap();
+        assert_eq!(res.status, SearchStatus::StoppedAtCandidateLimit);
+        assert_eq!(res.structures.len(), 5_000);
     }
 
     #[test]
