@@ -64,7 +64,15 @@ During $t_1$ labeling the spin is in state $s_1 \in \{A, B\}$, and during $t_2$ 
 - $I_{AB}(T) = \eta_B M_{A0}\, E_{BA}(T)$ (originated at $A$, detected at $B$)
 - $I_{BA}(T) = \eta_A M_{B0}\, E_{AB}(T)$ (originated at $B$, detected at $A$)
 
-**Parameterization default:** Because $\eta_A$ is completely collinear with $(M_{A0}, M_{B0})$, the default mode (`EtaParameterization::Ratio`) fixes $\eta_A \equiv 1$ and fits the **relative detection ratio** $\eta_{\text{ratio}} = \eta_B / \eta_A > 0$, yielding the 7-parameter model $(k_{AB}, k_{BA}, R_{1A}, R_{1B}, M_{A0}, M_{B0}, \eta_{\text{ratio}})$. An optional mode (`EtaParameterization::Free`) allows explicitly constrained $(\eta_A, \eta_B)$ values when independent normalization is supplied (e.g., reference planes). Neither $R_{1A} = R_{1B}$ nor equal linewidths ($\eta_A = \eta_B$) is ever assumed.
+**Parameterization & exact algebraic gauge symmetry:** Because $\eta_A$ is collinear with $(M_{A0}, M_{B0})$, the default mode (`EtaParameterization::Ratio`) fixes $\eta_A \equiv 1$ and fits the relative detection ratio $\eta_{\text{ratio}} = \eta_B / \eta_A > 0$. Importantly, when **both** $R_{1A} \neq R_{1B}$ and $\eta_{\text{ratio}}$ are simultaneously unconstrained, the 4-curve model possesses an exact 1D continuous gauge symmetry:
+$$(k_{AB}, k_{BA}, R_{1A}, R_{1B}, M_{B0}, \eta_{\text{ratio}}) \mapsto (c\,k_{AB},\; k_{BA}/c,\; R_{1A}+(1-c)k_{AB},\; R_{1B}+(1-1/c)k_{BA},\; c\,M_{B0},\; \eta_{\text{ratio}}/c)$$
+leaving $k_{AB} k_{BA}$, $R_{1A} + k_{AB}$, and $R_{1B} + k_{BA}$ identically invariant. `fit_four_curve` explicitly warns on this collinearity in `Ratio` mode. Full-rank recovery of separate $(k_{AB}, k_{BA})$ is provided by:
+- `EtaParameterization::FixedRatio { eta_ratio }` (known linewidth/transfer ratio, allows $R_{1A} \neq R_{1B}$),
+- `EtaParameterization::Unit` (Farrow 1994 equal efficiency / integrated peak volumes, allows $R_{1A} \neq R_{1B}$),
+- `EtaParameterization::RatioSharedR1` (free unknown $\eta_{\text{ratio}}$ under $R_{1A} = R_{1B}$), or
+- `EtaParameterization::Free { eta_a_init, eta_b_init, m0_ref }` (free $(\eta_A, \eta_B)$ anchored by optional reference amplitudes).
+
+Neither $R_{1A} = R_{1B}$ nor equal linewidths ($\eta_A = \eta_B$) is assumed unless explicitly selected.
 
 ### 2.3 Opt-In Four-Operator TROSY Longitudinal Model (`Trosy15N`)
 
