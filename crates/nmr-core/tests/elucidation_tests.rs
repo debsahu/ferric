@@ -1930,4 +1930,52 @@ fn p38_1d_physics_overlap_aware_13c_and_1h_matching() {
         "missing isolated carbonyl must still pay full ~4.0 penalty, got {}",
         c13_no_co.total_cost
     );
+
+    // N2: 13C overlap/extra-peak scoring MUST be strictly independent of input list order.
+    let pxy = validate_candidate_smiles("Cc1ccc(C)cc1", None).unwrap();
+    let pxy_sim = simulate_candidate_spectra(&pxy, &sim_cfg, None).unwrap();
+    let mut base_list: Vec<f64> = pxy_sim.c13_peaks.iter().map(|p| p.shift_ppm).collect();
+    let aro_2c = pxy_sim
+        .c13_peaks
+        .iter()
+        .find(|p| p.nuclei_count >= 2 && p.shift_ppm > 100.0)
+        .expect("p-xylene has 2C/4C aromatic peaks");
+    // Append three competing extra peaks at asymmetric distances around the multi-carbon peak.
+    base_list.push(aro_2c.shift_ppm - 0.15);
+    base_list.push(aro_2c.shift_ppm + 0.85);
+    base_list.push(aro_2c.shift_ppm - 1.90);
+
+    let mut asc = base_list.clone();
+    asc.sort_by(f64::total_cmp);
+    let mut desc = asc.clone();
+    desc.reverse();
+    let mut shuf = vec![asc[asc.len() - 1], asc[1], asc[asc.len() - 2], asc[0]];
+    for &v in &asc[2..asc.len() - 2] {
+        shuf.push(v);
+    }
+
+    let score_order = |list: Vec<f64>| {
+        let sc = score_candidate_against_experiment(
+            &pxy,
+            &pxy_sim,
+            &ObservedSpectra {
+                c13_ppm: Some(list),
+                ..Default::default()
+            },
+            &score_cfg,
+        )
+        .unwrap();
+        (sc.total_cost, sc.log_likelihood)
+    };
+    let (c_asc, ll_asc) = score_order(asc);
+    let (c_desc, ll_desc) = score_order(desc);
+    let (c_shuf, ll_shuf) = score_order(shuf);
+    assert!(
+        (c_asc - c_desc).abs() < 1e-12 && (ll_asc - ll_desc).abs() < 1e-12,
+        "asc vs desc differed: ({c_asc}, {ll_asc}) vs ({c_desc}, {ll_desc})"
+    );
+    assert!(
+        (c_asc - c_shuf).abs() < 1e-12 && (ll_asc - ll_shuf).abs() < 1e-12,
+        "asc vs shuf differed: ({c_asc}, {ll_asc}) vs ({c_shuf}, {ll_shuf})"
+    );
 }

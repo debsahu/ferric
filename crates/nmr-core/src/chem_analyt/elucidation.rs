@@ -3426,26 +3426,47 @@ fn score_1d_experiment(
             adjusted_match_cost += pen;
             nll += pen;
         }
-        let mut used_extra = vec![0usize; pred.len()];
-        for &oi in &spurious_obs_indices {
+        // Tolerance for extra 13C peaks near multi-carbon (nuclei_count >= 2) signals:
+        // truly equivalent carbons cannot split into two 13C lines, so this bounded penalty
+        // absorbs minor prediction, conformational, or impurity/near-coincidence discrepancies
+        // rather than physical splitting. Assign (obs, pred) pairs globally sorted by
+        // (distance, obs_ppm, pred_ppm) so scores are strictly independent of input peak order.
+        let mut pairs: Vec<(f64, f64, f64, usize, usize)> = Vec::new();
+        for (pos, &oi) in spurious_obs_indices.iter().enumerate() {
             let o_ppm = obs[oi];
-            let best_pred = pred
-                .iter()
-                .enumerate()
-                .filter(|(pi, p)| {
-                    p.nuclei_count >= 2 && used_extra[*pi] < p.nuclei_count.saturating_sub(1)
-                })
-                .map(|(pi, p)| (pi, (p.shift_ppm - o_ppm).abs()))
-                .filter(|&(_, d)| d <= C13_OVERLAP_WINDOW)
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            let pen = if let Some((pi, best_d)) = best_pred {
-                used_extra[pi] += 1;
-                spurious_penalty.min(C13_OVERLAP_PRIOR + 0.5 * (best_d / C13_OVERLAP_SIGMA).powi(2))
-            } else {
-                spurious_penalty
-            };
+            for (pi, p) in pred.iter().enumerate() {
+                if p.nuclei_count < 2 {
+                    continue;
+                }
+                let d = (p.shift_ppm - o_ppm).abs();
+                if d <= C13_OVERLAP_WINDOW {
+                    pairs.push((d, o_ppm, p.shift_ppm, pos, pi));
+                }
+            }
+        }
+        pairs.sort_by(|a, b| {
+            a.0.total_cmp(&b.0)
+                .then_with(|| a.1.total_cmp(&b.1))
+                .then_with(|| a.2.total_cmp(&b.2))
+        });
+        let mut used_extra = vec![0usize; pred.len()];
+        let mut spur_assigned = vec![false; spurious_obs_indices.len()];
+        for (d, _, _, pos, pi) in pairs {
+            if spur_assigned[pos] || used_extra[pi] >= pred[pi].nuclei_count.saturating_sub(1) {
+                continue;
+            }
+            spur_assigned[pos] = true;
+            used_extra[pi] += 1;
+            let pen =
+                spurious_penalty.min(C13_OVERLAP_PRIOR + 0.5 * (d / C13_OVERLAP_SIGMA).powi(2));
             adjusted_match_cost += pen;
             nll += pen;
+        }
+        for &used in &spur_assigned {
+            if !used {
+                adjusted_match_cost += spurious_penalty;
+                nll += spurious_penalty;
+            }
         }
     } else if experiment == ElucidationExperimentKind::H1 {
         const H1_OVERLAP_PRIOR: f64 = 1.5;
