@@ -110,6 +110,9 @@ pub struct GeneratedConformerEnsemble {
     pub converged_count: usize,
     /// Number of valid conformers pruned due to RMSD deduplication or energy window.
     pub pruned_duplicates: usize,
+    /// Non-fatal geometry warnings (e.g. distorted non-cage sp3 bond angles > 150°).
+    #[serde(default)]
+    pub warnings: Vec<String>,
 }
 
 // ============================================================================
@@ -230,6 +233,9 @@ struct ChiralConstraint {
     min_volume: f64,
     /// `true` for 3-coordinate pyramidal centers (sulfoxides, phosphines) whose 4th point is the lone pair.
     is_pyramidal: bool,
+    /// `true` when the central atom belongs to two or more distinct 3-membered rings
+    /// (e.g. bicyclo[1.1.0]butane, benzvalene, tetrahedrane, [1.1.1]propellane).
+    is_fused_3ring: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -288,6 +294,10 @@ struct ExpandedMol {
     chirals: Vec<ChiralConstraint>,
     /// All 4-coordinate sp3 centers `(center_3d, [nb0, nb1, nb2, nb3])`, stereocenter or not.
     tet_sp3_centers: Vec<(usize, [usize; 4])>,
+    /// `true` when atom `i` belongs to at least one 3-membered ring.
+    in_3ring: Vec<bool>,
+    /// `true` when atom `i` belongs to two or more distinct 3-membered rings.
+    fused_3ring: Vec<bool>,
     ez_bonds: Vec<DoubleBondStereo>,
     stereo_expect: StereoExpectation3D,
     nb_pairs: Vec<NonBondedPair>,
@@ -334,6 +344,7 @@ pub fn generate_conformers(
             heavy_attached_h: em.heavy_attached_h,
             converged_count: 1,
             pruned_duplicates: 0,
+            warnings: Vec::new(),
         });
     }
 
@@ -489,6 +500,9 @@ pub fn generate_conformers(
     kept.push((candidates[0].1, ref_coords));
 
     for (_, e, mut c) in candidates.into_iter().skip(1) {
+        if kept.len() >= cfg.n_conformers {
+            break;
+        }
         if e - e_min > cfg.energy_window_kcal_mol {
             pruned_duplicates += 1;
             continue;
@@ -527,9 +541,6 @@ pub fn generate_conformers(
             c = al;
         }
         kept.push((e, c));
-        if kept.len() >= cfg.n_conformers {
-            break;
-        }
     }
 
     let mut conformers = Vec::with_capacity(kept.len());
@@ -539,12 +550,15 @@ pub fn generate_conformers(
         conformers.push(conf);
     }
 
+    let warnings = detect_distorted_sp3_warnings(&em, &conformers);
+
     Ok(GeneratedConformerEnsemble {
         ensemble: ConformerEnsemble::new(conformers),
         heavy_to_3d: em.heavy_to_3d,
         heavy_attached_h: em.heavy_attached_h,
         converged_count,
         pruned_duplicates,
+        warnings,
     })
 }
 
@@ -948,6 +962,22 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         bond_map.insert((a.min(b), a.max(b)), bi);
     }
 
+    // Basis-independent count of distinct 3-membered rings containing each atom.
+    let mut three_ring_count = vec![0usize; n_total];
+    for (i, nbs) in adj.iter().enumerate() {
+        for a in 0..nbs.len() {
+            for b in (a + 1)..nbs.len() {
+                let u = nbs[a].0;
+                let v = nbs[b].0;
+                if bond_map.contains_key(&(u.min(v), u.max(v))) {
+                    three_ring_count[i] += 1;
+                }
+            }
+        }
+    }
+    let in_3ring: Vec<bool> = three_ring_count.iter().map(|&c| c >= 1).collect();
+    let fused_3ring: Vec<bool> = three_ring_count.iter().map(|&c| c >= 2).collect();
+
     let mut aromatic_rings: Vec<AromaticRingInfo> = Vec::new();
     for r in &sssr {
         let len = r.len();
@@ -1317,6 +1347,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                         target_sign,
                         min_volume: 1.5,
                         is_pyramidal: is_pyr,
+                        is_fused_3ring: fused_3ring[h_pos],
                     });
                 } else {
                     return Err(ConformerShiftError::InvalidGeometry(format!(
@@ -1367,6 +1398,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                     target_sign: if is_r { -1.0 } else { 1.0 },
                     min_volume: 1.5,
                     is_pyramidal: is_pyr,
+                    is_fused_3ring: fused_3ring[h_pos],
                 });
             }
         }
@@ -2084,6 +2116,8 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         impropers,
         chirals,
         tet_sp3_centers,
+        in_3ring,
+        fused_3ring,
         ez_bonds,
         stereo_expect,
         nb_pairs,
@@ -3353,7 +3387,8 @@ fn accum_chiral_penalty(
 
     // Center-to-face triple-product penalties pull a squeezed central atom back
     // inside its ligand tetrahedron (zero on normal tetrahedral geometries where t_k ~ 1.2-2.0).
-    if !ch.is_pyramidal {
+    // Fused 3-ring centers (bicyclobutanes, [1.1.1]propellane, tetrahedrane) legitimately sit outside.
+    if !ch.is_pyramidal && !ch.is_fused_3ring {
         const MIN_CENTER_TRIPLE: f64 = 0.15;
         let pc_idx = ch.center;
         let pc = [
@@ -3624,9 +3659,13 @@ fn center_vector_triple_products(
 }
 
 /// Reject any 4-coordinate sp3 center (stereocenter or not) squeezed clearly
-/// outside the tetrahedron of its four neighbors.
+/// outside the tetrahedron of its four neighbors, except centers shared by two or
+/// more distinct 3-membered rings (bicyclobutanes, benzvalene, tetrahedrane, [1.1.1]propellane).
 fn verify_sp3_centers_inside_tetrahedra(em: &ExpandedMol, c: &[f64]) -> bool {
     for &(center, nbs) in &em.tet_sp3_centers {
+        if em.fused_3ring[center] {
+            continue;
+        }
         let pc = [c[3 * center], c[3 * center + 1], c[3 * center + 2]];
         let p0 = [c[3 * nbs[0]], c[3 * nbs[0] + 1], c[3 * nbs[0] + 2]];
         let p1 = [c[3 * nbs[1]], c[3 * nbs[1] + 1], c[3 * nbs[1] + 2]];
@@ -3644,6 +3683,44 @@ fn verify_sp3_centers_inside_tetrahedra(em: &ExpandedMol, c: &[f64]) -> bool {
         }
     }
     true
+}
+
+/// Warn if any non-3-ring 4-coordinate sp3 center exhibits a severely distorted bond angle (> 150°).
+fn detect_distorted_sp3_warnings(em: &ExpandedMol, conformers: &[Conformer3D]) -> Vec<String> {
+    let mut worst: Option<(f64, &str, usize, &str)> = None;
+    for conf in conformers {
+        for &(center, nbs) in &em.tet_sp3_centers {
+            if em.in_3ring[center] {
+                continue;
+            }
+            let pc = conf.atoms[center].coords_angstrom;
+            for a in 0..4 {
+                let va = v3_sub(conf.atoms[nbs[a]].coords_angstrom, pc);
+                let na = v3_norm(va);
+                if na < 1e-8 {
+                    continue;
+                }
+                for &nb_b in nbs.iter().skip(a + 1) {
+                    let vb = v3_sub(conf.atoms[nb_b].coords_angstrom, pc);
+                    let nb = v3_norm(vb);
+                    if nb < 1e-8 {
+                        continue;
+                    }
+                    let cos_t = (v3_dot(va, vb) / (na * nb)).clamp(-1.0, 1.0);
+                    let deg = cos_t.acos().to_degrees();
+                    if deg > 150.0 && worst.is_none_or(|(prev, _, _, _)| deg > prev) {
+                        worst = Some((deg, &conf.id, center, &conf.atoms[center].element));
+                    }
+                }
+            }
+        }
+    }
+    match worst {
+        Some((deg, id, idx, elem)) => vec![format!(
+            "distorted non-cage sp3 geometry: conformer {id} atom {idx} ({elem}) has bond angle {deg:.1}° (> 150°); consider increasing --max-attempts or inspecting 3D geometry"
+        )],
+        None => Vec::new(),
+    }
 }
 
 /// Independently re-perceive 3D R/S (exact signed tetrahedral volume over CIP-ranked neighbors
@@ -3677,9 +3754,11 @@ fn verify_output_stereo_3d(em: &ExpandedMol, c: &[f64]) -> bool {
         if vol * sign <= 1e-4 {
             return false;
         }
-        for t in ts {
-            if !t.is_finite() || t * sign <= 0.0 {
-                return false;
+        if !em.fused_3ring[center] {
+            for t in ts {
+                if !t.is_finite() || t * sign <= 0.0 {
+                    return false;
+                }
             }
         }
     }
@@ -3725,9 +3804,11 @@ fn verify_chirality(em: &ExpandedMol, c: &[f64]) -> bool {
         if !vol.is_finite() || vol * ch.target_sign <= 0.2 {
             return false;
         }
-        for t in ts {
-            if !t.is_finite() || t * ch.target_sign <= 0.0 {
-                return false;
+        if !ch.is_fused_3ring {
+            for t in ts {
+                if !t.is_finite() || t * ch.target_sign <= 0.0 {
+                    return false;
+                }
             }
         }
     }
@@ -6755,6 +6836,106 @@ mod tests {
         assert!(
             crate::chem_mol::parse_smiles(r"C/1=C/CCCCCC\1").is_ok(),
             "chem_mol::parse_smiles should accept agreeing ring-closure tags C/1=C/CCCCCC\\1"
+        );
+    }
+
+    #[test]
+    fn u1_n_conformers_cap_never_exceeded() {
+        for (name, smi) in [
+            ("butane", "CCCC"),
+            ("octane", "CCCCCCCC"),
+            ("ibuprofen", "CC(C)Cc1ccc(C(C)C(=O)O)cc1"),
+            ("E-cyclooctene", "C1CCC/C=C/CC1"),
+        ] {
+            for target in [1usize, 2, 3] {
+                let cfg = ConformerGenConfig {
+                    n_conformers: target,
+                    max_attempts: 24,
+                    seed: 42,
+                    ..ConformerGenConfig::default()
+                };
+                let (_, res) = generate_conformers_from_smiles(smi, &cfg)
+                    .unwrap_or_else(|e| panic!("U1 {name} n={target} failed: {e}"));
+                let got = res.ensemble.conformers.len();
+                assert!(
+                    got >= 1 && got <= target,
+                    "U1 {name}: asked n_conformers={target}, got {got}"
+                );
+                if target == 1 {
+                    assert_eq!(got, 1, "U1 {name}: n=1 must return exactly 1 conformer");
+                    let w = res
+                        .ensemble
+                        .boltzmann_weights(DEFAULT_TEMPERATURE_K)
+                        .unwrap();
+                    assert_eq!(w.len(), 1);
+                    assert!((w[0] - 1.0).abs() < 1e-12);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn u2_fused_3ring_cages_and_u3_angle_warning() {
+        let cages = [
+            ("bicyclo[1.1.0]butane", "C1C2CC12"),
+            ("chiral_bicyclobutane_ester", "COC(=O)[C@]12C[C@@]1(C)C2"),
+            ("bicyclobutane_phenyl_sulfone", "O=S(=O)(c1ccccc1)C12CC1C2"),
+            ("azabicyclobutane", "C1N2CC12"),
+            ("benzvalene", "C1=CC2C3C1C23"),
+            ("tetrahedrane", "C12C3C1C23"),
+            ("[1.1.1]propellane", "C1C23CC12C3"),
+            ("spiropentane", "C1CC12CC2"),
+            (
+                "tetra_tert_butyltetrahedrane",
+                "CC(C)(C)C12C3(C(C)(C)C)C1(C(C)(C)C)C23C(C)(C)C",
+            ),
+        ];
+        for (name, smi) in cages {
+            for seed in [42u64, 1, 2, 3, 4, 5] {
+                let cfg = ConformerGenConfig {
+                    n_conformers: 1,
+                    seed,
+                    ..ConformerGenConfig::default()
+                };
+                let (mol, res) = generate_conformers_from_smiles(smi, &cfg)
+                    .unwrap_or_else(|e| panic!("U2 {name} seed={seed} failed: {e}"));
+                assert_eq!(res.ensemble.conformers.len(), 1, "U2 {name} seed={seed}");
+                let em = build_expanded_mol(&mol).unwrap();
+                let coords: Vec<f64> = res.ensemble.conformers[0]
+                    .atoms
+                    .iter()
+                    .flat_map(|a| a.coords_angstrom)
+                    .collect();
+                assert!(
+                    verify_output_stereo_3d(&em, &coords),
+                    "U2 {name} seed={seed} stereo failed"
+                );
+            }
+        }
+
+        // U3: normal molecule produces no warning; congested natural product with angle > 150° warns.
+        let cfg_norm = ConformerGenConfig {
+            n_conformers: 1,
+            seed: 42,
+            ..ConformerGenConfig::default()
+        };
+        let (_, ibu) =
+            generate_conformers_from_smiles("CC(C)Cc1ccc(C(C)C(=O)O)cc1", &cfg_norm).unwrap();
+        assert!(
+            ibu.warnings.is_empty(),
+            "U3 false-positive warning on ibuprofen: {:?}",
+            ibu.warnings
+        );
+
+        let (_, copaene) = generate_conformers_from_smiles(
+            "CC1=CC[C@@H]2[C@H]3[C@@H]1[C@@]2(CC[C@@H]3C(C)C)C",
+            &cfg_norm,
+        )
+        .unwrap();
+        assert!(
+            !copaene.warnings.is_empty() && copaene.warnings[0].contains("> 150"),
+            "U3 expected > 150° sp3 warning on alpha-copaene, got: {:?}",
+            copaene.warnings
         );
     }
 }

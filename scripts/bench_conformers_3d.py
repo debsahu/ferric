@@ -1010,6 +1010,77 @@ def bench_s1_natural_products_n1(ferric_bin: str) -> dict:
     }
 
 
+def bench_u1_u2(ferric_bin: str) -> dict:
+    """Verify R7 U1 (n_conformers cap) and U2 (7+ fused 3-ring cages across 6 seeds)."""
+    u1_rows = []
+    u1_ok = True
+    for name, smi in [
+        ("butane", "CCCC"),
+        ("octane", "CCCCCCCC"),
+        ("ibuprofen", "CC(C)Cc1ccc(C(C)C(=O)O)cc1"),
+        ("E-cyclooctene", "C1CCC/C=C/CC1"),
+    ]:
+        for target in (1, 2, 3):
+            proc = subprocess.run(
+                [ferric_bin, "conformers", "--smiles", smi, "--n-conformers", str(target), "--seed", "42", "--format", "json"],
+                capture_output=True, text=True,
+            )
+            if proc.returncode != 0:
+                u1_ok = False
+                u1_rows.append({"name": name, "target": target, "ok": False, "error": proc.stderr.strip()})
+                continue
+            data = json.loads(proc.stdout)
+            got = int(data["n_conformers"])
+            ok = (1 <= got <= target) and (target != 1 or got == 1) and isinstance(data.get("warnings"), list)
+            u1_ok = u1_ok and ok
+            u1_rows.append({"name": name, "target": target, "got": got, "ok": ok})
+
+    u2_cases = [
+        ("bicyclo[1.1.0]butane", "C1C2CC12"),
+        ("chiral_bicyclobutane_ester", "COC(=O)[C@]12C[C@@]1(C)C2"),
+        ("bicyclobutane_phenyl_sulfone", "O=S(=O)(c1ccccc1)C12CC1C2"),
+        ("azabicyclobutane", "C1N2CC12"),
+        ("benzvalene", "C1=CC2C3C1C23"),
+        ("tetrahedrane", "C12C3C1C23"),
+        ("[1.1.1]propellane", "C1C23CC12C3"),
+        ("spiropentane", "C1CC12CC2"),
+        ("tetra_tert_butyltetrahedrane", "CC(C)(C)C12C3(C(C)(C)C)C1(C(C)(C)C)C23C(C)(C)C"),
+    ]
+    u2_rows = []
+    u2_ok = True
+    for name, smi in u2_cases:
+        errs = 0
+        wrong = 0
+        has_stereo = "@" in smi
+        exp_iso = Chem.MolToSmiles(Chem.MolFromSmiles(smi), isomericSmiles=True)
+        exp_conn = Chem.MolToSmiles(Chem.MolFromSmiles(smi), isomericSmiles=False)
+        for seed in (42, 1, 2, 3, 4, 5):
+            proc = subprocess.run(
+                [ferric_bin, "conformers", "--smiles", smi, "--n-conformers", "1", "--seed", str(seed), "--format", "sdf"],
+                capture_output=True, text=True,
+            )
+            if proc.returncode != 0:
+                errs += 1
+                continue
+            mols = load_sdf_mols(proc.stdout)
+            if len(mols) != 1:
+                errs += 1
+                continue
+            m = mols[0]
+            Chem.AssignStereochemistryFrom3D(m)
+            m_no_h = Chem.RemoveHs(m)
+            if has_stereo:
+                if Chem.MolToSmiles(m_no_h, isomericSmiles=True) != exp_iso:
+                    wrong += 1
+            elif Chem.MolToSmiles(m_no_h, isomericSmiles=False) != exp_conn:
+                wrong += 1
+        ok = errs == 0 and wrong == 0
+        u2_ok = u2_ok and ok
+        u2_rows.append({"name": name, "errors": errs, "wrong": wrong, "seeds": 6, "ok": ok})
+
+    return {"all_ok": u1_ok and u2_ok, "u1_ok": u1_ok, "u2_ok": u2_ok, "u1": u1_rows, "u2": u2_rows}
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ferric", default="target/release/ferric", help="Path to ferric binary")
@@ -1026,6 +1097,7 @@ def main() -> int:
     p1 = bench_p1_conjugation_limits(args.ferric)
     q123 = bench_q1_q2_q3(args.ferric)
     s1 = bench_s1_natural_products_n1(args.ferric)
+    u12 = bench_u1_u2(args.ferric)
 
     report = {
         "geometry_is3d": geom,
@@ -1038,6 +1110,7 @@ def main() -> int:
         "p1_conjugation_limits": p1,
         "q1_q2_q3": q123,
         "s1_natural_products_n1": s1,
+        "u1_u2": u12,
     }
     print(json.dumps(report, indent=2))
     if args.json_out is not None:
@@ -1053,6 +1126,7 @@ def main() -> int:
         or not p1["all_ok"]
         or not q123["all_ok"]
         or not s1["all_ok"]
+        or not u12["all_ok"]
     )
     return 1 if failed else 0
 

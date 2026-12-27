@@ -922,9 +922,18 @@ fn generate_conformers(
     out.set_item("boltzmann_weights", weights)?;
     out.set_item("heavy_to_3d", &gen.heavy_to_3d)?;
     out.set_item("heavy_attached_h", &gen.heavy_attached_h)?;
+    out.set_item("warnings", &gen.warnings)?;
     out.set_item("conformers", confs_py)?;
     out.set_item("sdf", sdf_all)?;
     out.set_item("xyz", xyz_all)?;
+    for w in &gen.warnings {
+        PyErr::warn_bound(
+            py,
+            &py.get_type_bound::<pyo3::exceptions::PyUserWarning>(),
+            w,
+            1,
+        )?;
+    }
     Ok(out.into_any().unbind())
 }
 

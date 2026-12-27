@@ -100,6 +100,18 @@ def test_generate_conformers():
     res2 = ferric_nmr.generate_conformers("CCCC", n_conformers=4, seed=42, temperature_k=298.15)
     assert res["energies_kcal_mol"] == res2["energies_kcal_mol"]
     assert res["boltzmann_weights"] == res2["boltzmann_weights"]
+    assert isinstance(res["warnings"], list)
+
+    # U1: n_conformers cap is strictly respected (especially n=1)
+    for target in (1, 2, 3):
+        r_oct = ferric_nmr.generate_conformers("CCCCCCCC", n_conformers=target, seed=42)
+        assert 1 <= r_oct["n_conformers"] <= target
+        assert len(r_oct["coords"]) == r_oct["n_conformers"]
+        assert len(r_oct["boltzmann_weights"]) == r_oct["n_conformers"]
+        assert isinstance(r_oct["warnings"], list)
+        if target == 1:
+            assert r_oct["n_conformers"] == 1
+            assert np.isclose(r_oct["boltzmann_weights"][0], 1.0, atol=1e-12)
 
     with pytest.raises(ValueError):
         ferric_nmr.generate_conformers("CCCC", n_conformers=0)

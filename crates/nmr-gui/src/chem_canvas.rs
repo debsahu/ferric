@@ -273,6 +273,7 @@ pub struct ConformerGenSummary {
     pub temperature_k: f64,
     pub sdf_text: String,
     pub xyz_text: String,
+    pub warnings: Vec<String>,
 }
 
 impl ConformerGenSummary {
@@ -4718,6 +4719,7 @@ impl ChemDrawPanel {
                     temperature_k: DEFAULT_TEMPERATURE_K,
                     sdf_text,
                     xyz_text,
+                    warnings: gen.warnings,
                 });
             }
             Err(e) => {
@@ -4798,6 +4800,22 @@ impl ChemDrawPanel {
                         ));
                         ui.end_row();
                     });
+                if !summary.warnings.is_empty() {
+                    ui.add_space(6.0);
+                    egui::Frame::NONE
+                        .fill(egui::Color32::from_rgb(254, 243, 199))
+                        .stroke(egui::Stroke::new(1.0, egui::Color32::from_rgb(180, 83, 9)))
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            for w in &summary.warnings {
+                                ui.label(
+                                    egui::RichText::new(format!("Warning: {w}"))
+                                        .color(egui::Color32::from_rgb(120, 53, 15)),
+                                );
+                            }
+                        });
+                }
                 ui.add_space(6.0);
 
                 ui.horizontal(|ui| {

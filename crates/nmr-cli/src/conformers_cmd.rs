@@ -75,6 +75,7 @@ struct ConformersJsonOutput {
     boltzmann_weights: Vec<f64>,
     heavy_to_3d: Vec<usize>,
     heavy_attached_h: Vec<Vec<usize>>,
+    warnings: Vec<String>,
     conformers: Vec<ConformerJsonEntry>,
 }
 
@@ -381,6 +382,7 @@ pub fn run_conformers_cli(args: &[String]) -> Result<(), String> {
                 boltzmann_weights: weights.clone(),
                 heavy_to_3d: gen.heavy_to_3d,
                 heavy_attached_h: gen.heavy_attached_h,
+                warnings: gen.warnings.clone(),
                 conformers,
             };
             let mut s = serde_json::to_string_pretty(&payload)
@@ -416,6 +418,9 @@ pub fn run_conformers_cli(args: &[String]) -> Result<(), String> {
             "  {}: E={:.4} kcal/mol (dE={:.4}), w={:.4}",
             conf.id, conf.energy_kcal_mol, rel_e, w
         );
+    }
+    for w in &gen.warnings {
+        eprintln!("warning: {w}");
     }
 
     Ok(())

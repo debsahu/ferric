@@ -329,3 +329,40 @@ fn test_request02_unfamiliar_warnings_in_chem_and_hetero_cli() {
         );
     }
 }
+
+#[test]
+fn test_conformers_cli_n_conformers_cap_and_warnings() {
+    for target in [1usize, 2, 3] {
+        let out = Command::new(ferric_bin())
+            .args([
+                "conformers",
+                "--smiles",
+                "CCCCCCCC",
+                "--n-conformers",
+                &target.to_string(),
+                "--seed",
+                "42",
+                "--format",
+                "json",
+            ])
+            .output()
+            .expect("run ferric conformers octane");
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let v: Value = serde_json::from_slice(&out.stdout).expect("valid JSON");
+        let got = v["n_conformers"].as_u64().unwrap() as usize;
+        assert!(
+            (1..=target).contains(&got),
+            "asked n_conformers={target}, got {got}"
+        );
+        assert_eq!(v["conformers"].as_array().unwrap().len(), got);
+        assert!(v["warnings"].is_array(), "missing warnings field");
+        if target == 1 {
+            assert_eq!(got, 1);
+            assert_eq!(v["boltzmann_weights"].as_array().unwrap().len(), 1);
+        }
+    }
+}

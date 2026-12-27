@@ -9950,6 +9950,7 @@ impl McpServer {
             "boltzmann_weights": weights,
             "heavy_to_3d": gen.heavy_to_3d,
             "heavy_attached_h": gen.heavy_attached_h,
+            "warnings": gen.warnings,
             "conformers": conformers_json,
         }))
     }
