@@ -1455,6 +1455,189 @@ pub fn fit_trosy_four_operator(
         .iter()
         .any(|o| o.status == PeakObservationStatus::MissingBelowNoise);
 
+    let product_only = cfg.eta_mode.is_product_only();
+    let timings = dataset.timings;
+    let thresh = cfg.censoring_sigma_threshold;
+
+    // X1: In product-only mode, fit in the exact full-rank gauge-invariant 4-operator basis
+    // `[ln_a, ln_b, ln_prod, ln_alpha, c_aa, c_bb, eta_z_a, rho_hh_a, (eta_z_b, rho_hh_b)]`
+    // via similarity transform `T = diag(1, 1, eta_ratio, eta_ratio)`. Zero singularity!
+    if product_only {
+        let n_params = if per_state_cross_relax { 10 } else { 8 };
+        if obs.len() <= n_params {
+            return Err(format!(
+                "TROSY 4-operator fit needs > {n_params} observations, found {}",
+                obs.len()
+            ));
+        }
+        let a0 = (init_params.r1_a + init_params.k_ab).max(1.0e-3);
+        let b0 = (init_params.r1_b + init_params.k_ba).max(1.0e-3);
+        let prod0 = (init_params.k_ab * init_params.k_ba).max(1.0e-8);
+        let alpha0 = (init_params.eta_ratio() * init_params.k_ab).max(1.0e-6);
+        let c_aa0 = (init_params.eta_a * init_params.m_a0).max(1.0e-12);
+        let c_bb0 = (init_params.eta_b * init_params.m_b0).max(1.0e-12);
+        let mut x = vec![
+            a0.ln(),
+            b0.ln(),
+            prod0.ln(),
+            alpha0.ln(),
+            c_aa0,
+            c_bb0,
+            -0.1,
+            0.5,
+        ];
+        if per_state_cross_relax {
+            x.push(-0.1);
+            x.push(0.5);
+        }
+        let (att_a, att_b) = timings.transfer_attenuation();
+        let pa = att_a.sqrt();
+        let pb = att_b.sqrt();
+
+        let (x_opt, chi2, jtj, converged) = run_lm(&x, obs.len(), cfg.max_iters, |v, out| {
+            let a = v[0].clamp(-8.0, 5.0).exp();
+            let b = v[1].clamp(-8.0, 5.0).exp();
+            let prod = v[2].clamp(-16.0, 10.0).exp();
+            let alpha = v[3].clamp(-12.0, 8.0).exp();
+            let beta = prod / alpha;
+            let c_aa = v[4].max(1.0e-12);
+            let c_bb = v[5].max(1.0e-12);
+            let eta_z_a = v[6].clamp(-10.0, 10.0);
+            let rho_hh_a = v[7].clamp(0.0, 30.0);
+            let (eta_z_b, rho_hh_b) = if per_state_cross_relax {
+                (v[8].clamp(-10.0, 10.0), v[9].clamp(0.0, 30.0))
+            } else {
+                (eta_z_a, rho_hh_a)
+            };
+            let l4 = [
+                [-a, -eta_z_a, beta, 0.0],
+                [-eta_z_a, -(a + rho_hh_a), 0.0, beta],
+                [alpha, 0.0, -b, -eta_z_b],
+                [0.0, alpha, -eta_z_b, -(b + rho_hh_b)],
+            ];
+            let mut c2 = 0.0;
+            for (i, o) in obs.iter().enumerate() {
+                let mut scaled = [[0.0; 4]; 4];
+                for r_i in 0..4 {
+                    for c_j in 0..4 {
+                        scaled[r_i][c_j] = l4[r_i][c_j] * o.t_mix_s;
+                    }
+                }
+                let e = expm_pade66(&scaled)?;
+                let proj = |r0: usize, c0: usize| -> f64 {
+                    0.5 * (e[r0][c0] + e[r0][c0 + 1] + e[r0 + 1][c0] + e[r0 + 1][c0 + 1])
+                };
+                let pred = match o.kind {
+                    ZzPeakKind::AA => (pa * pa) * c_aa * proj(0, 0),
+                    ZzPeakKind::BB => (pb * pb) * c_bb * proj(2, 2),
+                    ZzPeakKind::AB => (pa * pb) * c_aa * proj(2, 0),
+                    ZzPeakKind::BA => (pb * pa) * c_bb * proj(0, 2),
+                };
+                let r = obs_residual(o, pred, thresh);
+                out[i] = r;
+                c2 += r * r;
+            }
+            Ok(c2)
+        })?;
+
+        let a = x_opt[0].clamp(-8.0, 5.0).exp();
+        let b = x_opt[1].clamp(-8.0, 5.0).exp();
+        let prod = x_opt[2].clamp(-16.0, 10.0).exp();
+        let alpha = x_opt[3].clamp(-12.0, 8.0).exp();
+        let c_aa = x_opt[4].max(1.0e-12);
+        let c_bb = x_opt[5].max(1.0e-12);
+        let eta_z_a = x_opt[6].clamp(-10.0, 10.0);
+        let rho_hh_a = x_opt[7].clamp(0.0, 30.0);
+        let (eta_z_b, rho_hh_b) = if per_state_cross_relax {
+            (x_opt[8].clamp(-10.0, 10.0), x_opt[9].clamp(0.0, 30.0))
+        } else {
+            (eta_z_a, rho_hh_a)
+        };
+        let rep = representative_from_invariants(a, b, prod, alpha, c_aa, c_bb);
+        let p_opt = TrosyFourOpParams::trosy_defaults(
+            rep.k_ab,
+            rep.k_ba,
+            rep.r1_a,
+            rep.r1_b,
+            eta_z_a,
+            eta_z_b,
+            rho_hh_a,
+            rho_hh_b,
+            rep.m_a0,
+            rep.m_b0,
+            rep.eta_ratio(),
+        );
+        let dof = obs.len().saturating_sub(n_params);
+        let chi2_red = if dof > 0 { chi2 / dof as f64 } else { 0.0 };
+        let poor_gof = dof > 0 && chi2_red > CHI2_RED_WARN_THRESHOLD;
+        let ci_inflate = if poor_gof { chi2_red.sqrt() } else { 1.0 };
+        let cov = invert_sym_mat(&jtj);
+        let mut prod_est = cov.as_ref().and_then(|c| {
+            let v = c[2][2];
+            (v.is_finite() && v > 0.0)
+                .then(|| ZzParamEstimate::from_val_se_opt(prod, prod * v.sqrt()))
+                .flatten()
+        });
+        if poor_gof {
+            if let Some(ref mut pe) = prod_est {
+                pe.inflate_by(ci_inflate);
+            }
+        }
+
+        let mut warnings = Vec::new();
+        let mut flags = Vec::new();
+        if dataset.pulse_sequence != ZzPulseSequence::Trosy15N {
+            flags.push(ZzMeasurabilityWarning::ModelMismatch);
+            warnings.push(
+                "4-operator TROSY model applied to dataset not tagged as trosy_15n".to_string(),
+            );
+        }
+        if has_partial_censor {
+            flags.push(ZzMeasurabilityWarning::PartialCensoringBiasRisk);
+            warnings.push(
+                "Partial missing_below_noise cross-peak delays included as one-sided upper limits; verify potential censoring bias"
+                    .to_string(),
+            );
+        }
+        if !converged {
+            warnings.push("TROSY 4-operator optimizer did not converge cleanly".to_string());
+        }
+        if poor_gof {
+            flags.push(ZzMeasurabilityWarning::PoorGoodnessOfFit);
+            warnings.push(format!(
+                "Poor goodness-of-fit warning: chi2/dof = {chi2_red:.2} > {CHI2_RED_WARN_THRESHOLD:.1}; CIs marked unreliable and inflated by sqrt(chi2/dof)"
+            ));
+        }
+        check_measurability_product(prod, dataset.t_range(), &mut flags, &mut warnings);
+        warnings.push(
+            "Free eta_ratio with R1_A != R1_B: fitted in full-rank invariant basis; only product k_AB * k_BA is identifiable and separate k_AB/k_BA are returned as None"
+                .to_string(),
+        );
+        let (aicc, bic) = info_criteria(chi2, n_params, obs.len());
+        return Ok(TrosyFourOpFitResult {
+            residue: dataset.residue.clone(),
+            pulse_sequence: dataset.pulse_sequence,
+            identifiability: RateIdentifiabilitySource::TrosyFourOperatorProductOnly,
+            eta_assumption: cfg.eta_mode.assumption_label(),
+            params: Some(p_opt),
+            k_ab: None,
+            k_ba: None,
+            k_ex: None,
+            p_b: None,
+            product_rate_s2: prod_est,
+            censoring: None,
+            chi2,
+            chi2_red,
+            dof,
+            aicc,
+            bic,
+            ci_reliable: converged && !has_partial_censor && !poor_gof && prod_est.is_some(),
+            converged,
+            measurability_flags: flags,
+            warnings,
+        });
+    }
+
     let (fixed_eta_ratio, fixed_eta_sd): (Option<f64>, f64) = match cfg.eta_mode {
         EtaParameterization::Unit => (Some(1.0), 0.0),
         EtaParameterization::FixedRatio {
@@ -1463,7 +1646,6 @@ pub fn fit_trosy_four_operator(
         } => (Some(eta_ratio.max(1.0e-6)), eta_ratio_sd.max(0.0)),
         _ => (None, 0.0),
     };
-    let product_only = cfg.eta_mode.is_product_only();
     let shared_r1 = matches!(cfg.eta_mode, EtaParameterization::RatioSharedR1);
 
     let base_p = if per_state_cross_relax { 10 } else { 8 };
@@ -1544,22 +1726,13 @@ pub fn fit_trosy_four_operator(
         )
     };
 
-    let timings = dataset.timings;
-    let thresh = cfg.censoring_sigma_threshold;
     let eval_with_eta =
         |v: &[f64], out: &mut [f64], eta_override: Option<f64>| -> Result<f64, String> {
             let p = unpack_with_eta(v, eta_override);
             let mut chi2 = 0.0;
             for (i, o) in obs.iter().enumerate() {
                 let pred = predict_trosy_four_op(&p, o.t_mix_s, &timings)?[o.kind as usize];
-                let r = match o.status {
-                    PeakObservationStatus::Observed => (pred - o.intensity) / o.sigma,
-                    PeakObservationStatus::MissingBelowNoise => {
-                        let limit = (thresh * o.sigma).max(o.intensity);
-                        (pred - limit).max(0.0) / o.sigma
-                    }
-                    PeakObservationStatus::Overlapped => 0.0,
-                };
+                let r = obs_residual(o, pred, thresh);
                 out[i] = r;
                 chi2 += r * r;
             }
@@ -1617,36 +1790,6 @@ pub fn fit_trosy_four_operator(
         if let Some(ref mut pe) = prod_est {
             pe.inflate_by(ci_inflate);
         }
-    }
-
-    if product_only {
-        check_measurability_product(prod, dataset.t_range(), &mut flags, &mut warnings);
-        warnings.push(
-            "Free eta_ratio with R1_A != R1_B: only product k_AB * k_BA is identifiable; separate k_AB and k_BA are returned as None"
-                .to_string(),
-        );
-        return Ok(TrosyFourOpFitResult {
-            residue: dataset.residue.clone(),
-            pulse_sequence: dataset.pulse_sequence,
-            identifiability: RateIdentifiabilitySource::TrosyFourOperatorProductOnly,
-            eta_assumption: cfg.eta_mode.assumption_label(),
-            params: Some(p_opt),
-            k_ab: None,
-            k_ba: None,
-            k_ex: None,
-            p_b: None,
-            product_rate_s2: prod_est,
-            censoring: None,
-            chi2,
-            chi2_red,
-            dof,
-            aicc: info_criteria(chi2, n_params, obs.len()).0,
-            bic: info_criteria(chi2, n_params, obs.len()).1,
-            ci_reliable: ci_reliable && prod_est.is_some(),
-            converged,
-            measurability_flags: flags,
-            warnings,
-        });
     }
 
     // Optional finite-difference propagation of fixed_eta_sd.

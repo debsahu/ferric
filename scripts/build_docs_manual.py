@@ -68,6 +68,7 @@ EXPECTED_MANUAL_CHAPTERS: Tuple[str, ...] = (
     "13-protein-cs-ensembles-and-planner.md",
     "14-structure-elucidation-and-heteronuclei.md",
     "15-python-bindings.md",
+    "16-zz-exchange-spectroscopy.md",
 )
 
 KNOWN_TOUR_PAGES: Set[str] = {

@@ -1046,3 +1046,133 @@ fn test_y3_shared_r1_and_unit_warn_everywhere_and_y6_guards() {
         .measurability_flags
         .contains(&ZzMeasurabilityWarning::PoorGoodnessOfFit));
 }
+
+#[test]
+fn test_x1_trosy_product_only_ci_invariant_and_60_run_coverage() {
+    let (k_ab, k_ba, r1_a, r1_b) = (0.7_f64, 1.8_f64, 0.9_f64, 1.4_f64);
+    let prod_true = k_ab * k_ba;
+    let (eta_z, rho_hh) = (-0.30_f64, 1.2_f64);
+    let (r2_a, r2_b) = (18.0_f64, 26.0_f64);
+    let p_b = k_ab / (k_ab + k_ba);
+    let p_a = 1.0 - p_b;
+    let delays = [0.015, 0.04, 0.08, 0.14, 0.22, 0.35, 0.55, 0.85, 1.25];
+    let sigma = 0.002_f64;
+    let n_runs = 60usize;
+    let mut rng = Rng::new(2026_1101);
+
+    let mut cov_ratio = 0usize;
+    let mut miss_ratio = 0usize;
+    let mut cov_fixed = 0usize;
+    let mut miss_fixed = 0usize;
+    let mut max_ci_width_diff = 0.0_f64;
+
+    for run in 0..n_runs {
+        let mut obs = Vec::with_capacity(delays.len() * 4);
+        for &t in &delays {
+            let intens = sim_trosy_4op_sequence(
+                k_ab, k_ba, r1_a, r1_b, eta_z, eta_z, rho_hh, rho_hh, r2_a, r2_b, p_a, p_b, t,
+                0.0108, 0.0108, 0.030,
+            );
+            for (i, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+                obs.push(ZzObservation {
+                    kind,
+                    t_mix_s: t,
+                    intensity: intens[i] + rng.normal(0.0, sigma),
+                    sigma,
+                    status: PeakObservationStatus::Observed,
+                });
+            }
+        }
+        let ds = ZzResidueDataset {
+            residue: "W108".to_string(),
+            pulse_sequence: ZzPulseSequence::Trosy15N,
+            timings: ZzTransferTimings {
+                tau_inept_s: 0.0108,
+                tau_trosy_s: 0.0108,
+                t1_max_s: 0.030,
+                r2_a_s_inv: Some(r2_a),
+                r2_b_s_inv: Some(r2_b),
+            },
+            observations: obs,
+        };
+
+        let f_ratio = fit_trosy_four_operator(
+            &ds,
+            &ZzFitConfig {
+                eta_mode: EtaParameterization::Ratio,
+                mc_replicates: 0,
+                max_iters: 120,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+        let f_fixed = fit_trosy_four_operator(
+            &ds,
+            &ZzFitConfig {
+                eta_mode: EtaParameterization::FixedRatio {
+                    eta_ratio: 1.0,
+                    eta_ratio_sd: 0.0,
+                },
+                mc_replicates: 0,
+                max_iters: 120,
+                ..Default::default()
+            },
+            false,
+        )
+        .unwrap();
+
+        match f_ratio.product_rate_s2 {
+            Some(pe) => {
+                if pe.ci95_lo <= prod_true && prod_true <= pe.ci95_hi {
+                    cov_ratio += 1;
+                }
+            }
+            None => miss_ratio += 1,
+        }
+        match f_fixed.product_rate_s2 {
+            Some(pe) => {
+                if pe.ci95_lo <= prod_true && prod_true <= pe.ci95_hi {
+                    cov_fixed += 1;
+                }
+            }
+            None => miss_fixed += 1,
+        }
+        if let (Some(pr), Some(pf)) = (f_ratio.product_rate_s2, f_fixed.product_rate_s2) {
+            max_ci_width_diff = max_ci_width_diff
+                .max(((pr.ci95_hi - pr.ci95_lo) - (pf.ci95_hi - pf.ci95_lo)).abs());
+        }
+        if run < 2 {
+            println!(
+                "run {run}: ratio chi2={:.2} prod={:?} p={:?} | fixed chi2={:.2} prod={:?}",
+                f_ratio.chi2,
+                f_ratio
+                    .product_rate_s2
+                    .map(|e| (e.value, e.ci95_lo, e.ci95_hi)),
+                f_ratio
+                    .params
+                    .map(|p| (p.k_ab, p.k_ba, p.r1_a, p.r1_b, p.eta_z_a, p.rho_hh_a)),
+                f_fixed.chi2,
+                f_fixed
+                    .product_rate_s2
+                    .map(|e| (e.value, e.ci95_lo, e.ci95_hi)),
+            );
+        }
+    }
+
+    println!(
+        "X1 TROSY 60-run product coverage: Ratio={cov_ratio}/{n_runs} (missing={miss_ratio}), FixedRatio={cov_fixed}/{n_runs} (missing={miss_fixed}), max_ci_width_diff={max_ci_width_diff:.6}"
+    );
+    assert!(
+        max_ci_width_diff < 1.0e-5,
+        "expected Ratio and FixedRatio product CIs to agree to < 1e-5, got {max_ci_width_diff:.3e}"
+    );
+    assert!(
+        miss_ratio <= miss_fixed,
+        "expected full-rank Ratio missing ({miss_ratio}) <= FixedRatio missing ({miss_fixed})"
+    );
+    assert!(
+        cov_ratio >= 50,
+        "expected >= 50/60 coverage in Ratio mode, got {cov_ratio}/{n_runs}"
+    );
+}

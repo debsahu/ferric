@@ -48,5 +48,6 @@ pub mod workbench_mode;
 pub mod workbook;
 pub mod workflow_bar;
 pub mod workflow_dag_panel;
+pub mod zz_exchange_panel;
 
 pub use web_models::{render_centered_loading_overlay, LoadingOverlayResponse};

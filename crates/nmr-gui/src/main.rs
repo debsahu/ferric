@@ -272,6 +272,7 @@ use nmr_gui::{
         WorkbenchAction, WorkspaceReadiness, MOBILE_TOUCH_MIN_HEIGHT,
     },
     workflow_dag_panel::{WorkflowDagAction, WorkflowDagPanel},
+    zz_exchange_panel::{render_zz_exchange_panel, ZzExchangePanelState},
 };
 
 const UBIQUITIN_SEQ: &str =
@@ -1878,6 +1879,7 @@ struct NmrWorkbenchApp {
     relax_panel: RelaxPanelState,
     show_relax_panel: bool,
     dynamics_panel: DynamicsStudioPanel,
+    zz_exchange_panel: ZzExchangePanelState,
     show_dynamics_panel: bool,
     stack1d_panel: Stack1dState,
     show_stack1d_panel: bool,
@@ -3729,6 +3731,7 @@ impl Default for NmrWorkbenchApp {
             relax_panel: RelaxPanelState::new(),
             show_relax_panel: false,
             dynamics_panel: DynamicsStudioPanel::new(),
+            zz_exchange_panel: ZzExchangePanelState::new(),
             show_dynamics_panel: false,
             stack1d_panel: Stack1dState::default(),
             show_stack1d_panel: false,
@@ -25967,6 +25970,9 @@ impl ResponsiveWorkbenchHost for NmrWorkbenchApp {
                 }
             }
             dyn_output = Some(self.dynamics_panel.show(ui));
+            ui.collapsing("15N ZZ-Exchange / z-Exchange / EXSY", |ui| {
+                render_zz_exchange_panel(ui, &mut self.zz_exchange_panel);
+            });
             self.dynamics_panel.last_canvas_rect.unwrap_or(body_avail)
         } else if self.show_stack1d_panel {
             self.draw_empty_1d_banner_if_needed(ui);
