@@ -32,9 +32,17 @@
 //!   `C8H10` yields `4,678` unique molecules rather than `4,679` raw Kekulé graphs).
 //! - **Default limits & WASM behavior:** `max_candidates` defaults to `5_000` (reached
 //!   honestly with [`SearchStatus::StoppedAtCandidateLimit`] on larger unsaturated
-//!   formulas such as `C8H8` [`7,437` structures] and `C7H6O2`). `max_time_ms` relies
+//!   formulas such as `C8H8` [`7,431` molecules] and `C7H6O2`). `max_time_ms` relies
 //!   on `std::time::Instant` and is a no-op on `wasm32-unknown-unknown`; callers in
 //!   WASM/GUI contexts should set `max_nodes` or `max_candidates` to bound execution.
+//! - **Stage 2 duplicate tie-break:** when multiple atom assignments map to the same
+//!   canonical molecule, Stage 2 keeps the single best assignment minimizing
+//!   `(hmbc_violations + cosy_violations, hmbc_violations, cosy_violations, sorted_warnings)`.
+//!   This guarantees constraint-order-invariant minimum violation counts.
+//! - **Opt-in strained-cage filter:** `StructureGenConfig::exclude_strained_cages`
+//!   (default `false`) incrementally prunes unsaturated 3-membered rings and
+//!   edge-sharing fused 3-membered rings (e.g., bicyclo[1.1.0]butane, tetrahedrane,
+//!   benzvalene) and records an explicit warning in `result.warnings`.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -500,6 +508,11 @@ pub struct StructureGenConfig {
     pub max_cosy_violations: usize,
     /// Stage 1 exhaustive heavy-atom cap (default `Some(8)`; set higher or `None` to override).
     pub max_exhaustive_heavy_atoms: Option<usize>,
+    /// Opt-in filter excluding extreme strained small-ring cages (unsaturated 3-membered
+    /// rings and edge-sharing fused 3-membered rings such as bicyclo[1.1.0]butane,
+    /// tetrahedrane, and benzvalene). Defaults to `false`; emits an explicit warning in
+    /// `result.warnings` when enabled.
+    pub exclude_strained_cages: bool,
     /// Optional cooperative cancellation flag.
     pub cancel: Option<Arc<AtomicBool>>,
 }
@@ -514,6 +527,7 @@ impl Default for StructureGenConfig {
             max_hmbc_violations: 1,
             max_cosy_violations: 0,
             max_exhaustive_heavy_atoms: Some(8),
+            exclude_strained_cages: false,
             cancel: None,
         }
     }
@@ -1051,13 +1065,58 @@ fn has_aromatic_chord(mol: &AnalytMol) -> bool {
     false
 }
 
+/// Incremental monotonic strained-cage detector: returns true if the newly added
+/// vertex `v` (`0 <= v < k`) closes either:
+/// - a 3-membered ring containing a double or triple bond (e.g., cyclopropene), or
+/// - two edge-sharing fused 3-membered rings (e.g., bicyclo[1.1.0]butane, tetrahedrane,
+///   benzvalene).
+fn has_strained_small_ring_cage_at(v: usize, k: usize, adj: &[u8], stride: usize) -> bool {
+    let mut nbs: Vec<usize> = Vec::new();
+    let v_row = v * stride;
+    for u in 0..k {
+        if u != v && adj[v_row + u] > 0 {
+            nbs.push(u);
+        }
+    }
+    for i in 0..nbs.len() {
+        let a = nbs[i];
+        let a_row = a * stride;
+        let o_va = adj[v_row + a];
+        for &b in nbs.iter().skip(i + 1) {
+            let o_ab = adj[a_row + b];
+            if o_ab == 0 {
+                continue;
+            }
+            let o_vb = adj[v_row + b];
+            if o_va >= 2 || o_vb >= 2 || o_ab >= 2 {
+                return true;
+            }
+            // Check whether any third vertex `z` shares an edge with triangle (v, a, b).
+            let b_row = b * stride;
+            for z in 0..k {
+                if z == v || z == a || z == b {
+                    continue;
+                }
+                let zv = adj[v_row + z] > 0;
+                let za = adj[a_row + z] > 0;
+                let zb = adj[b_row + z] > 0;
+                if (za && zb) || (zv && za) || (zv && zb) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 fn build_generated_structure(
     mol: AnalytMol,
     canonical_code: &[u8],
     hmbc_violations: usize,
     cosy_violations: usize,
-    warnings: Vec<String>,
+    mut warnings: Vec<String>,
 ) -> GeneratedStructure {
+    warnings.sort_unstable();
     let (_eff_arom, had_strained) = effective_arom_bond_flags(&mol);
     let smiles = if had_strained || has_aromatic_chord(&mol) {
         mol.to_kekule_smiles()
@@ -1202,6 +1261,7 @@ fn enum_bond_vectors(
 struct Stage1State {
     n: usize,
     h_target: usize,
+    exclude_strained_cages: bool,
     seen_molecules: BTreeSet<Vec<u8>>,
     structures: Vec<GeneratedStructure>,
     nodes_explored: u64,
@@ -1345,6 +1405,13 @@ impl Stage1State {
                         child_adj[i * nk + k] = order;
                         child_adj[k * nk + i] = order;
                     }
+                }
+
+                if self.exclude_strained_cages
+                    && has_strained_small_ring_cage_at(k, nk, &child_adj, nk)
+                {
+                    local_pruned += 1;
+                    return;
                 }
 
                 let mut canon = canonical_label(nk, &child_colors, &child_adj);
@@ -2110,7 +2177,8 @@ struct Stage2State {
     forbidden_frags: Vec<CompiledFragment>,
     max_hmbc_violations: usize,
     max_cosy_violations: usize,
-    seen_canonical: BTreeSet<Vec<u8>>,
+    exclude_strained_cages: bool,
+    seen_canonical: BTreeMap<Vec<u8>, usize>,
     structures: Vec<GeneratedStructure>,
     nodes_explored: u64,
     nodes_pruned: u64,
@@ -2278,6 +2346,14 @@ impl Stage2State {
             return;
         }
 
+        if self.exclude_strained_cages
+            && k >= 3
+            && has_strained_small_ring_cage_at(k - 1, k, adj, n)
+        {
+            self.nodes_pruned += 1;
+            return;
+        }
+
         // Build remaining valence vector for fragment/correlation checks.
         let mut rem_val = vec![0u8; n];
         for i in 0..n {
@@ -2326,11 +2402,30 @@ impl Stage2State {
                 return;
             }
             let (mol, arom_code) = build_mol_and_arom_key(&self.slot_colors, adj);
-            if !self.seen_canonical.insert(arom_code.clone()) {
+            let mut sorted_warnings = warnings;
+            sorted_warnings.sort_unstable();
+            if let Some(&idx) = self.seen_canonical.get(&arom_code) {
                 self.duplicates_rejected += 1;
+                // Keep the best-fitting assignment across all valid slot mappings using
+                // deterministic tie-break (total_violations, hmbc_violations, cosy_violations, sorted_warnings).
+                let existing = &mut self.structures[idx];
+                let new_rank = (hmbc_v + cosy_v, hmbc_v, cosy_v, sorted_warnings.as_slice());
+                let old_rank = (
+                    existing.hmbc_violations + existing.cosy_violations,
+                    existing.hmbc_violations,
+                    existing.cosy_violations,
+                    existing.warnings.as_slice(),
+                );
+                if new_rank < old_rank {
+                    existing.hmbc_violations = hmbc_v;
+                    existing.cosy_violations = cosy_v;
+                    existing.warnings = sorted_warnings;
+                }
                 return;
             }
-            let gs = build_generated_structure(mol, &arom_code, hmbc_v, cosy_v, warnings);
+            let idx = self.structures.len();
+            let gs = build_generated_structure(mol, &arom_code, hmbc_v, cosy_v, sorted_warnings);
+            self.seen_canonical.insert(arom_code, idx);
             self.structures.push(gs);
             if self.structures.len() >= self.max_candidates {
                 self.status = SearchStatus::StoppedAtCandidateLimit;
@@ -2405,6 +2500,31 @@ impl Stage2State {
             candidates.push(w.to_vec());
         });
 
+        // Unsaturation-first ordering: explore pi bonds (double/triple) before extra
+        // single-bonded rings so aromatic/carbonyl structures surface ahead of strained cages.
+        fn order_key(
+            w: &[u8],
+        ) -> (
+            std::cmp::Reverse<usize>,
+            usize,
+            std::cmp::Reverse<u8>,
+            std::cmp::Reverse<usize>,
+            &[u8],
+        ) {
+            let w_sum: usize = w.iter().map(|&x| x as usize).sum();
+            let deg = w.iter().filter(|&&x| x > 0).count();
+            let pi_bonds = w_sum.saturating_sub(deg);
+            let max_order = w.iter().copied().max().unwrap_or(0);
+            (
+                std::cmp::Reverse(pi_bonds),
+                deg.saturating_sub(1),
+                std::cmp::Reverse(max_order),
+                std::cmp::Reverse(w_sum),
+                w,
+            )
+        }
+        candidates.sort_by(|a, b| order_key(a).cmp(&order_key(b)));
+
         for w in candidates {
             let mut w_sum = 0u8;
             for (i, &order) in w.iter().enumerate() {
@@ -2465,6 +2585,12 @@ pub fn generate_structures(
 
     let timer = SearchTimer::start(cfg.max_time_ms);
     let mut base_warnings = Vec::new();
+    if cfg.exclude_strained_cages {
+        base_warnings.push(
+            "exclude_strained_cages is enabled; strained small-ring cages (unsaturated 3-membered rings and edge-sharing fused 3-membered rings) are excluded"
+                .to_string(),
+        );
+    }
     #[cfg(target_arch = "wasm32")]
     if cfg.max_time_ms.is_some() && cfg.max_nodes.is_none() {
         base_warnings.push(
@@ -2507,6 +2633,7 @@ pub fn generate_structures(
         let mut state = Stage1State {
             n,
             h_target: formula.h_count(),
+            exclude_strained_cages: cfg.exclude_strained_cages,
             seen_molecules: BTreeSet::new(),
             structures: Vec::new(),
             nodes_explored: 0,
@@ -2600,7 +2727,8 @@ pub fn generate_structures(
         forbidden_frags,
         max_hmbc_violations: cfg.max_hmbc_violations,
         max_cosy_violations: cfg.max_cosy_violations,
-        seen_canonical: BTreeSet::new(),
+        exclude_strained_cages: cfg.exclude_strained_cages,
+        seen_canonical: BTreeMap::new(),
         structures: Vec::new(),
         nodes_explored: 0,
         nodes_pruned: 0,
@@ -3443,7 +3571,7 @@ mod tests {
 
     #[test]
     fn default_cap_documented_on_c8h8() {
-        // P6: Default max_candidates = 5_000 stops honestly on C8H8 (7,437 molecules).
+        // P6: Default max_candidates = 5_000 stops honestly on C8H8 (7,431 molecules).
         let f = parse_molecular_formula("C8H8").unwrap();
         let res = generate_structures(
             &f,
@@ -3601,5 +3729,277 @@ mod tests {
             .map(|s| s.canonical_key.as_str())
             .collect();
         assert_eq!(k1, k2);
+    }
+
+    #[test]
+    fn stage2_min_violation_counts_and_reversal_invariance() {
+        // Q1: Compare Stage 2 reported (hmbc_violations, cosy_violations) against exact
+        // brute-force minimum across all valid slot assignments, AND verify reversing
+        // the correlation list yields identical violation counts and warnings.
+        let bf_min_violations = |gs: &GeneratedStructure,
+                                 constraints: &StructureGenConstraints|
+         -> Option<(usize, usize)> {
+            let n = gs.mol.atoms.len();
+            let mut adj = vec![0u8; n * n];
+            for b in &gs.mol.bonds {
+                adj[b.a * n + b.b] = b.order;
+                adj[b.b * n + b.a] = b.order;
+            }
+            let dist = all_pairs_dist(n, &adj, n);
+            let mut used = vec![false; n];
+            let mut assign = vec![0usize; n];
+            let mut best: Option<(usize, usize, usize)> = None;
+
+            struct BfCtx<'a> {
+                gs: &'a GeneratedStructure,
+                constraints: &'a StructureGenConstraints,
+                dist: &'a [u8],
+                used: &'a mut [bool],
+                assign: &'a mut [usize],
+                best: &'a mut Option<(usize, usize, usize)>,
+            }
+            impl BfCtx<'_> {
+                fn go(&mut self, idx: usize) {
+                    let n = self.gs.mol.atoms.len();
+                    if idx == n {
+                        let mut hv = 0usize;
+                        let mut cv = 0usize;
+                        for link in &self.constraints.correlations {
+                            let from_all_exch = link
+                                .from_nodes
+                                .iter()
+                                .all(|&id| self.constraints.atom_constraints[id].exchangeable);
+                            let to_all_exch = link
+                                .to_nodes
+                                .iter()
+                                .all(|&id| self.constraints.atom_constraints[id].exchangeable);
+                            if matches!(link.kind, CorrelationKind::Hsqc | CorrelationKind::Cosy)
+                                && (from_all_exch || to_all_exch)
+                            {
+                                continue;
+                            }
+                            let ok = link.from_nodes.iter().any(|&fu| {
+                                link.to_nodes.iter().any(|&tu| {
+                                    let ex = self.constraints.atom_constraints[fu].exchangeable
+                                        || self.constraints.atom_constraints[tu].exchangeable;
+                                    let u = self.assign[fu];
+                                    let v = self.assign[tu];
+                                    let d = self.dist[u * n + v];
+                                    match link.kind {
+                                        CorrelationKind::Hsqc => {
+                                            ex || if fu == tu { true } else { d == 1 }
+                                        }
+                                        CorrelationKind::Cosy => {
+                                            let hi = if link.allow_long_range { 2 } else { 1 };
+                                            ex || d <= hi
+                                        }
+                                        CorrelationKind::Hmbc => {
+                                            let hi = if link.allow_long_range { 3 } else { 2 };
+                                            (1..=hi).contains(&d)
+                                        }
+                                    }
+                                })
+                            });
+                            if !ok {
+                                match link.kind {
+                                    CorrelationKind::Hsqc => return,
+                                    CorrelationKind::Cosy => cv += 1,
+                                    CorrelationKind::Hmbc => hv += 1,
+                                }
+                            }
+                        }
+                        let cand = (hv + cv, hv, cv);
+                        if self.best.is_none_or(|b| cand < b) {
+                            *self.best = Some(cand);
+                        }
+                        return;
+                    }
+                    let ac = &self.constraints.atom_constraints[idx];
+                    let (_, val) = element_info(&ac.element).unwrap();
+                    let need_h = ac
+                        .carbon_multiplicity
+                        .map(|m| m.h_count())
+                        .or(ac.exact_h_count);
+                    for v in 0..n {
+                        if self.used[v] || self.gs.mol.atoms[v].element != ac.element {
+                            continue;
+                        }
+                        if let Some(h) = need_h {
+                            let hv = val - self.gs.mol.bond_order_sum(v);
+                            if hv != h {
+                                continue;
+                            }
+                        }
+                        self.used[v] = true;
+                        self.assign[idx] = v;
+                        self.go(idx + 1);
+                        self.used[v] = false;
+                    }
+                }
+            }
+
+            let mut ctx = BfCtx {
+                gs,
+                constraints,
+                dist: &dist,
+                used: &mut used,
+                assign: &mut assign,
+                best: &mut best,
+            };
+            ctx.go(0);
+            best.map(|(_, hv, cv)| (hv, cv))
+        };
+
+        // Test C5H10O / CC(O)C1CC1 with relaxed budgets (1, 1) and verify exact brute-force
+        // violation count parity for EVERY emitted molecule + reversal invariance.
+        let (f, c_fwd, _) = constraints_from_smiles("CC(O)C1CC1");
+        let mut c_rev = c_fwd.clone();
+        c_rev.correlations.reverse();
+        let cfg_11 = StructureGenConfig {
+            max_hmbc_violations: 1,
+            max_cosy_violations: 1,
+            ..Default::default()
+        };
+        let r_fwd = generate_structures(&f, &c_fwd, &cfg_11).unwrap();
+        let r_rev = generate_structures(&f, &c_rev, &cfg_11).unwrap();
+        assert_eq!(r_fwd.status, SearchStatus::Exhaustive);
+        assert_eq!(r_rev.status, SearchStatus::Exhaustive);
+        assert_eq!(r_fwd.structures.len(), r_rev.structures.len());
+
+        let mut target_seen = false;
+        let target_key =
+            arom_canonical_key_of_mol(&AnalytMol::from_smiles("CC(O)C1CC1").unwrap()).unwrap();
+        for (gf, gr) in r_fwd.structures.iter().zip(r_rev.structures.iter()) {
+            assert_eq!(gf.canonical_key, gr.canonical_key);
+            assert_eq!(
+                (gf.hmbc_violations, gf.cosy_violations, &gf.warnings),
+                (gr.hmbc_violations, gr.cosy_violations, &gr.warnings),
+                "reversal changed reported violations for {}",
+                gf.smiles
+            );
+            let bf = bf_min_violations(gf, &c_fwd).expect("valid assignment must exist");
+            assert_eq!(
+                (gf.hmbc_violations, gf.cosy_violations),
+                bf,
+                "Stage 2 violation mismatch vs brute force on {} (got {:?}, expected {bf:?})",
+                gf.smiles,
+                (gf.hmbc_violations, gf.cosy_violations)
+            );
+            if gf.canonical_key == target_key {
+                target_seen = true;
+                assert_eq!((gf.hmbc_violations, gf.cosy_violations), (0, 0));
+            }
+        }
+        assert!(target_seen, "CC(O)C1CC1 missing from C5H10O result");
+
+        // Verify 3,4-dimethylpyridine (Cc1cnccc1C) and 2-pyridone (O=c1cccc[nH]1) report
+        // (0, 0) violations for the true structure under default budgets (1, 0).
+        let default_cfg = StructureGenConfig::default();
+        for smi in ["Cc1cnccc1C", "O=c1cccc[nH]1"] {
+            let (formula, c_f, _) = constraints_from_smiles(smi);
+            let mut c_r = c_f.clone();
+            c_r.correlations.reverse();
+            let res_f = generate_structures(&formula, &c_f, &default_cfg).unwrap();
+            let res_r = generate_structures(&formula, &c_r, &default_cfg).unwrap();
+            let tkey = arom_canonical_key_of_mol(&AnalytMol::from_smiles(smi).unwrap()).unwrap();
+            let hit_f = res_f
+                .structures
+                .iter()
+                .find(|s| s.canonical_key == tkey)
+                .unwrap_or_else(|| panic!("{smi} missing in forward run"));
+            let hit_r = res_r
+                .structures
+                .iter()
+                .find(|s| s.canonical_key == tkey)
+                .unwrap_or_else(|| panic!("{smi} missing in reversed run"));
+            assert_eq!(
+                (hit_f.hmbc_violations, hit_f.cosy_violations),
+                (0, 0),
+                "{smi} forward reported nonzero violations"
+            );
+            assert_eq!(
+                (hit_r.hmbc_violations, hit_r.cosy_violations),
+                (0, 0),
+                "{smi} reversed reported nonzero violations"
+            );
+        }
+    }
+
+    #[test]
+    fn q3_strained_cage_filter_semantics() {
+        // C4H6 has 9 molecules total; excluding unsaturated 3-rings (1-methylcyclopropene,
+        // 3-methylcyclopropene) and edge-sharing fused 3-rings (bicyclo[1.1.0]butane)
+        // keeps exactly 6 unstrained isomers and emits an explicit warning.
+        let f = parse_molecular_formula("C4H6").unwrap();
+        let cfg = StructureGenConfig {
+            exclude_strained_cages: true,
+            ..Default::default()
+        };
+        let res = generate_structures(&f, &StructureGenConstraints::default(), &cfg).unwrap();
+        assert_eq!(res.status, SearchStatus::Exhaustive);
+        assert_eq!(res.structures.len(), 6);
+        assert!(res
+            .warnings
+            .iter()
+            .any(|w| w.contains("exclude_strained_cages")));
+        assert!(contains_smiles_isomer(&res, "C=CC=C"));
+        assert!(contains_smiles_isomer(&res, "C1=CCC1"));
+        assert!(contains_smiles_isomer(&res, "C=C1CC1"));
+        assert!(contains_smiles_isomer(&res, "CCC#C"));
+        assert!(contains_smiles_isomer(&res, "CC#CC"));
+        assert!(contains_smiles_isomer(&res, "CC=C=C"));
+        assert!(!contains_smiles_isomer(&res, "C1C2C1C2"));
+        assert!(!contains_smiles_isomer(&res, "CC1=CC1"));
+        assert!(!contains_smiles_isomer(&res, "C1=CC1C"));
+    }
+
+    #[test]
+    fn q3_11_molecule_benchmark_panel() {
+        let panel = [
+            ("vanillin", "COc1cc(C=O)ccc1O"),
+            ("caffeine", "Cn1cnc2c1c(=O)n(C)c(=O)n2C"),
+            ("aspirin", "CC(=O)Oc1ccccc1C(=O)O"),
+            ("paracetamol", "CC(=O)Nc1ccc(O)cc1"),
+            ("benzocaine", "CCOC(=O)c1ccc(N)cc1"),
+            ("quinoline", "c1ccc2ncccc2c1"),
+            ("azulene", "c1ccc2cccc2cc1"),
+            ("ibuprofen", "CC(C)Cc1ccc(C(C)C(=O)O)cc1"),
+            ("menthol", "CC(C)C1CCC(C)CC1O"),
+            ("camphor", "CC1(C)C2CCC1(C)C(=O)C2"),
+            ("limonene", "CC1=CCC(C(=C)C)CC1"),
+        ];
+        println!("Q3_PANEL mode name found count status nodes elapsed_ms");
+        for exclude_cages in [false, true] {
+            let mode = if exclude_cages { "no_cages" } else { "default" };
+            let cfg = StructureGenConfig {
+                max_exhaustive_heavy_atoms: None,
+                max_candidates: 5_000,
+                max_time_ms: Some(30_000),
+                max_hmbc_violations: 1,
+                max_cosy_violations: 0,
+                exclude_strained_cages: exclude_cages,
+                ..Default::default()
+            };
+            let mut found_total = 0usize;
+            for &(name, smi) in &panel {
+                let (formula, constraints, _) = constraints_from_smiles(smi);
+                let res = generate_structures(&formula, &constraints, &cfg).unwrap();
+                let found = contains_smiles_isomer(&res, smi);
+                if found {
+                    found_total += 1;
+                }
+                println!(
+                    "Q3_PANEL {mode} {name} found={found} count={} status={:?} nodes={} elapsed_ms={:.2}",
+                    res.structures.len(),
+                    res.status,
+                    res.nodes_explored,
+                    res.elapsed_ms
+                );
+            }
+            println!(
+                "Q3_PANEL_SUMMARY {mode} found={found_total}/{}",
+                panel.len()
+            );
+        }
     }
 }
