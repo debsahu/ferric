@@ -1,0 +1,105 @@
+# Spec 31: De Novo Constitutional Structure Generator (`REQUEST_04`, Phase 39)
+
+- **Status:** Approved (Stages 1 & 2 core implemented in `crates/nmr-core/src/chem_analyt/structure_gen.rs`; Stage 3 guided search and CLI/GUI wiring planned).
+- **CLI Subcommand (planned):** `ferric generate`
+- **Scope Rule:** `docs/specs/03-assignment.md` is unmodified (`0`-byte diff).
+- **Target:** Pure `f64` Rust, `wasm32-unknown-unknown` clean, zero GPL/LGPL/RDKit/proprietary source code.
+
+## 1. Clean-Room Literature Provenance
+
+All algorithms in `crates/nmr-core/src/chem_analyt/structure_gen.rs` are clean-room implementations derived exclusively from peer-reviewed literature and standard graph theory:
+
+- **Faulon, J.-L.** (1996). *Stochastic Generator of Chemical Structure. 2. Using Simulated Annealing To Search the Space of Constitutional Isomers.* *J. Chem. Inf. Comput. Sci.* **36**(4), 731–740. (Constitutional graph space formulation, multigraph feasibility bounds, and foundation for Stage 3 guided search.)
+- **McKay, B. D.** (1981). *Practical Graph Isomorphism.* *Congressus Numerantium* **30**, 45–87; and **McKay, B. D. & Piperno, A.** (2014). *Practical Graph Isomorphism, II.* *J. Symb. Comput.* **60**, 94–112. (Color refinement, individualization-refinement search tree, and exact canonical labeling for isomorphism-free orderly generation.)
+- **Nuzillard, J.-M. & Massiot, G.** (1991). *Logic for structure determination.* *Anal. Chim. Acta* **242**, 37–41. (Incremental construction of molecular graphs constrained by 2D NMR bond-distance correlations.)
+- **Elyashberg, M. E., Williams, A. J. & Blinov, K. A.** (2012). *Contemporary Computer-Assisted Approaches to Molecular Structure Elucidation.* Royal Society of Chemistry. (CASE correlation-table encoding, fault-tolerant HMBC `⁴J` violation budgets, ambiguous/overlapped cross-peak sets, and exchangeable-proton handling.)
+
+## 2. Architecture & Phased Plan
+
+| Stage | Scope | Status |
+|---|---|---|
+| **Stage 1** | Exhaustive orderly canonical multigraph generator for neutral standard-valence molecular formulas | **This phase** |
+| **Stage 2** | During-generation constraint propagation (DEPT/edited-HSQC, HSQC, COSY, HMBC, ambiguous sets, required/forbidden fragments, violation budgets) | **This phase** |
+| **Stage 3** | Guided / stochastic isomer search (Faulon 1996) auto-selected above the exhaustive cap | Planned |
+| **Stage 4** | CLI `ferric generate`, forward 1D/2D NMR scoring via `elucidation.rs`, MCP & GUI integration | Planned |
+
+### 2.1 Auto-Switch Thresholds & Defaults
+
+- **CLI subcommand:** `ferric generate`
+- **Stage 1 exhaustive cap:** `<= 8` heavy atoms **and** `<= 5,000` generated isomers. Above either threshold, the workflow auto-switches to Stage 3 guided search (never silently claims exhaustiveness).
+- **Default violation budgets:**
+  - `max_hmbc_violations = 1` (tolerates one unexpected `⁴J`/`⁵J` long-range HMBC peak or artefact without discarding the true structure).
+  - `max_cosy_violations = 0` (strict `1–3` bond `¹H–¹H` coupling by default; configurable for `⁴J` allylic/W-couplings).
+- **Determinism:** `seed = 42` default; identical inputs and seed yield identical candidate ordering.
+- **Cancellation & Limits:** Optional `Arc<AtomicBool>` cancel flag plus `max_candidates`, `max_time_ms` (wall-clock gated off on `wasm32-unknown-unknown` where `std::time::Instant` is unavailable), and `max_nodes`.
+
+### 2.2 Honest Completeness Reporting (`SearchStatus`)
+
+Every run reports exactly how termination occurred:
+
+- `Exhaustive` — search tree completed without hitting any cap or cancellation.
+- `StoppedAtCandidateLimit` — stopped after collecting `max_candidates` unique canonical isomers.
+- `StoppedAtTimeLimit` — stopped after exceeding `max_time_ms`.
+- `StoppedAtNodeLimit` — stopped after exploring `max_nodes` search nodes.
+- `Cancelled` — stopped cleanly in response to the caller's `AtomicBool` cancel flag.
+
+## 3. Chemical Valence & Formula Conventions
+
+### 3.1 Supported Elements & Standard Neutral Valences
+
+`parse_molecular_formula(hill: &str)` parses Hill-ordered (and general) molecular formulas containing:
+
+| Element | `C` | `N` | `O` | `S` | `P` | `F` | `Cl` | `Br` | `I` | `Si` | `B` | `H` |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Standard neutral valence | `4` | `3` | `2` | `2` | `3` | `1` | `1` | `1` | `1` | `4` | `3` | `1` |
+
+This standard neutral-valence convention matches classic constitutional isomer enumeration (e.g., alkane, alcohol, ether, carbonyl, amine, alkyne, diene, and haloalkane benchmarks). Hypervalent states (`S(IV)`, `S(VI)`, `P(V)`) and formal-charge/zwitterionic forms (e.g., nitro `-NO2`, amine oxides) are intentionally out of scope for Stage 1 neutral enumeration and documented explicitly rather than silently mixed into standard-valence isomer counts.
+
+### 3.2 Structural Validity Invariants
+
+Every emitted `GeneratedStructure` satisfies:
+
+1. **Exact formula conservation:** heavy-atom counts match `formula`, and total implicit hydrogens `sum_i (valence(i) - bond_order_sum(i))` equal `formula.h_count()`.
+2. **Valid valence:** every heavy atom satisfies `0 <= bond_order_sum(i) <= valence(i)`.
+3. **Connectivity:** the heavy-atom graph is a single connected component (or trivial single-atom molecule such as `CH4`).
+4. **Simple multigraph:** no self-loops; pairwise bond orders in `{0, 1, 2, 3}`.
+5. **Aromaticity perception:** `AnalytMol::perceive_aromaticity()` runs on emitted molecules via the repository's Hückel `4n + 2` perceiver.
+6. **Exact uniqueness:** canonical isomorphism elimination uses McKay-style color refinement + individualization-refinement canonical adjacency matrices (exact graph equality, never heuristic fingerprint or SMILES-only deduplication).
+
+## 4. Stage 2 During-Generation Constraint Propagation
+
+Constraints are enforced **incrementally during search** (not solely as post-filters) so infeasible branches are pruned as soon as partial graph assignments make satisfaction impossible:
+
+1. **Atom multiplicity & H-count domains (`CarbonMultiplicityConstraint`, `AtomConstraint`):**
+   - `C` (`0 H`, required bond-order sum `4`), `CH` (`1 H`, sum `3`), `CH2` (`2 H`, sum `2`), `CH3` (`3 H`, sum `1`).
+   - Enforced directly as upper/lower degree & bond-order-sum bounds (`remaining_val`, `min_implicit_h`, `max_implicit_h`) on every partial graph.
+   - Exchangeable atoms (`OH`, `NH`, `SH`, or `AtomConstraint::exchangeable = true`) bypass strict HSQC/COSY pruning.
+2. **Correlation links (`CorrelationLink`):**
+   - `Hsqc` — 1-bond heteronuclear attachment (or explicit heavy-atom–H ownership when matching atom constraints).
+   - `Cosy` — topological shortest-path distance `1..=3` (for non-exchangeable atoms; `0` violations allowed by default). If `allow_long_range` is true, distances up to `4` are permitted.
+   - `Hmbc` — topological shortest-path distance `2..=3` (or `2..=4` if `allow_long_range` is true). Up to `max_hmbc_violations` (default `1`) violations are tolerated before pruning.
+   - **Ambiguous / overlapping peaks:** each endpoint of a `CorrelationLink` is a candidate set of constraint-node indices (`from_nodes`, `to_nodes`); a link is satisfied if *any* pair `(u, v)` in `from_nodes × to_nodes` meets the distance constraint.
+   - **Incremental distance bounds:**
+     - Lower bound on shortest path `d_min(u, v)` in any completion of the current partial graph: if `u` and `v` are already at distance `<= D` in the current graph, adding future edges can only *decrease* (never increase) distance. Therefore, if a link requires `d >= d_lo` (e.g. `HMBC` requires `d >= 2`, meaning no direct bond between `u` and `v`), adding a bond `(u, v)` **immediately** triggers a violation count increment!
+     - Upper bound on shortest path: once the graph becomes saturated/complete (or when remaining unallocated valence budget makes bridging `u` and `v` within `d_hi` impossible), the violation counter increments immediately and prunes the subtree if `hmbc_violations > max_hmbc_violations` or `cosy_violations > max_cosy_violations`.
+     - Missing cross-peaks **never** prune any graph.
+3. **Substructure fragment constraints (`required_fragments`, `forbidden_fragments`):**
+   - Forbidden bond/edge motifs (e.g., `O-O` peroxides, `C#C` triple bonds, or arbitrary small-graph patterns) prune immediately as soon as a partial graph contains a forbidden subgraph match.
+   - Required fragments (e.g., carbonyl `C=O`, ester, aromatic ring, or connected bond motif) prune whenever remaining valence budget can no longer complete the required motif.
+
+## 5. Verification Gates
+
+### 5.1 Stage 1 Exact Constitutional Isomer Counts
+
+All counts verified with zero duplicates and exact standard neutral valences:
+
+- **Alkanes:** `CH4` (1), `C2H6` (1), `C3H8` (1), `C4H10` (2), `C5H12` (3), `C6H14` (5), `C7H16` (9), `C8H18` (18), `C9H20` (35).
+- **Heteroatom & unsaturated:** `C2H6O` (2), `C3H8O` (3), `C4H10O` (7), `C3H6O` (9), `C4H8O` (26), `C3H6O2` (34), `C2H7N` (2), `C3H9N` (4), `C4H11N` (8), `C4H6` (9), `C5H8` (26), `C3H5Cl` (4), `C2H4Cl2` (2), `C3H6Cl2` (4), `C2H4O` (3), `C2H6S` (2).
+
+### 5.2 Stage 2 Soundness, Robustness, Pruning & Determinism
+
+- **Soundness:** true structure never eliminated on noise-free constraints across `>= 15` diverse molecules (linear, branched, cyclic, aromatic, carbonyl, ester, amide, amine, alcohol, ether, halogen).
+- **Noise / `⁴J` robustness:** injected missing cross-peaks + `⁴J` HMBC links; true structure survives with `max_hmbc_violations = 1` (and is pruned or warned at `0`).
+- **Pruning proof:** Stage 2 explores strictly fewer `nodes_explored` than Stage 1 exhaustive on the same molecular formula.
+- **Honest truncation:** low `max_candidates` / `max_nodes` yield `StoppedAtCandidateLimit` / `StoppedAtNodeLimit`; triggered `AtomicBool` yields `Cancelled`.
+- **Determinism:** identical input + `seed` produces identical candidate ordering.
