@@ -330,6 +330,318 @@ def bench_isotopes_and_sulfur_stereo(ferric_bin: str) -> dict:
     return {"isotopes": iso_rows, "sulfur_stereo": s_rows}
 
 
+def _twist_from_plane(phi_deg: float) -> float:
+    a = abs(phi_deg) % 180.0
+    return min(a, 180.0 - a)
+
+
+def _measure_bond_dihedral(mol: Chem.Mol, a: int, b: int) -> float:
+    conf = mol.GetConformer()
+    atom_a = mol.GetAtomWithIdx(a)
+    atom_b = mol.GetAtomWithIdx(b)
+    nbs_a = [nb.GetIdx() for nb in atom_a.GetNeighbors() if nb.GetIdx() != b]
+    nbs_b = [nb.GetIdx() for nb in atom_b.GetNeighbors() if nb.GetIdx() != a]
+    # Prefer heavy-atom substituents; fall back to H (e.g. phenol OH).
+    i = next((x for x in nbs_a if mol.GetAtomWithIdx(x).GetAtomicNum() > 1), nbs_a[0])
+    l = next((x for x in nbs_b if mol.GetAtomWithIdx(x).GetAtomicNum() > 1), nbs_b[0])
+    return float(rdMolTransforms.GetDihedralDeg(conf, i, a, b, l))
+
+
+def _n_eff_from_mols(mols: list[Chem.Mol], temp_k: float = 298.15) -> float:
+    kt = 0.0019872041 * temp_k
+    es = [float(m.GetProp("ENERGY_KCAL_MOL")) for m in mols]
+    e0 = min(es)
+    ws = [math.exp(-(e - e0) / kt) for e in es]
+    s = sum(ws)
+    return 1.0 / sum((w / s) ** 2 for w in ws)
+
+
+def bench_n1_conjugated_torsions(ferric_bin: str) -> dict:
+    # (name, smiles, selector_kind, min_twist, max_twist, extra_check)
+    cases = [
+        ("phenol", "Oc1ccccc1", "ar_O", 0.0, 10.0, None),
+        ("anisole", "COc1ccccc1", "ar_O", 0.0, 10.0, None),
+        ("vanillin", "COc1cc(C=O)ccc1O", "ar_all_OC", 0.0, 10.0, None),
+        ("thioanisole", "CSc1ccccc1", "ar_S", 0.0, 10.0, None),
+        ("N,N-dimethylaniline", "CN(C)c1ccccc1", "ar_N", 0.0, 20.0, None),
+        ("nitrobenzene", "O=[N+]([O-])c1ccccc1", "ar_N", 0.0, 10.0, None),
+        ("acetophenone", "CC(=O)c1ccccc1", "ar_C", 0.0, 10.0, None),
+        ("methyl_benzoate", "COC(=O)c1ccccc1", "ar_C", 0.0, 10.0, None),
+        ("benzoic_acid", "O=C(O)c1ccccc1", "ar_C", 0.0, 10.0, None),
+        ("acetanilide", "CC(=O)Nc1ccccc1", "ar_N", 0.0, 20.0, None),
+        ("methyl_vinyl_ether", "C=COC", "enol_co", 0.0, 15.0, "s_cis"),
+        ("S-methyl_thioacetate", "CC(=O)SC", "thioester_cs", 0.0, 10.0, "z_thioester"),
+        ("styrene", "C=Cc1ccccc1", "ar_C", 0.0, 25.0, None),
+        ("2,2'-bipyridine", "c1ccc(-c2ccccn2)nc1", "ar_ar", 0.0, 10.0, "trans_nccn"),
+        ("biphenyl", "c1ccc(-c2ccccc2)cc1", "ar_ar", 35.0, 55.0, None),
+        # Ortho-crowded negative controls
+        ("2,6-dimethylanisole", "COc1c(C)cccc1C", "ar_O", 55.0, 90.0, None),
+        ("2,2'-dimethylbiphenyl", "Cc1ccccc1-c1ccccc1C", "ar_ar", 65.0, 90.0, None),
+        ("lidocaine", "CCN(CC)CC(=O)Nc1c(C)cccc1C", "ar_N", 50.0, 90.0, None),
+    ]
+    rows = []
+    all_ok = True
+    for name, smi, kind, lo, hi, extra in cases:
+        sdf = run_ferric(ferric_bin, smiles=smi, n_conformers=8, max_attempts=24, seed=42)
+        mols = load_sdf_mols(sdf)
+        if not mols:
+            rows.append({"name": name, "ok": False, "reason": "no SDF mol parsed"})
+            all_ok = False
+            continue
+        m0 = mols[0]
+        matched_bonds = []
+        for b in m0.GetBonds():
+            if b.GetIsAromatic() or b.GetBondTypeAsDouble() != 1.0:
+                continue
+            a, c = b.GetBeginAtomIdx(), b.GetEndAtomIdx()
+            aa, ac = m0.GetAtomWithIdx(a), m0.GetAtomWithIdx(c)
+            if aa.GetAtomicNum() == 1 or ac.GetAtomicNum() == 1:
+                continue
+            if kind == "ar_ar" and aa.GetIsAromatic() and ac.GetIsAromatic():
+                matched_bonds.append((a, c))
+            elif kind == "ar_all_OC" and (aa.GetIsAromatic() != ac.GetIsAromatic()):
+                sub = ac if aa.GetIsAromatic() else aa
+                if sub.GetSymbol() in ("O", "C"):
+                    matched_bonds.append((a, c))
+            elif kind.startswith("ar_") and (aa.GetIsAromatic() != ac.GetIsAromatic()):
+                target_el = kind.split("_", 1)[1]
+                sub = ac if aa.GetIsAromatic() else aa
+                if sub.GetSymbol() == target_el:
+                    matched_bonds.append((a, c))
+            elif kind == "enol_co" and {aa.GetSymbol(), ac.GetSymbol()} == {"C", "O"}:
+                matched_bonds.append((a, c))
+            elif kind == "thioester_cs" and {aa.GetSymbol(), ac.GetSymbol()} == {"C", "S"}:
+                c_atom = aa if aa.GetSymbol() == "C" else ac
+                if any(nb.GetSymbol() == "O" for nb in c_atom.GetNeighbors()):
+                    matched_bonds.append((a, c))
+
+        if not matched_bonds:
+            rows.append({"name": name, "ok": False, "reason": f"no bond matched {kind}"})
+            all_ok = False
+            continue
+
+        twists = []
+        phis = []
+        ok = True
+        for a, c in matched_bonds:
+            phi = _measure_bond_dihedral(m0, a, c)
+            tw = _twist_from_plane(phi)
+            phis.append(round(phi, 2))
+            twists.append(round(tw, 2))
+            if not (lo <= tw <= hi):
+                ok = False
+
+        extra_val = None
+        if extra == "s_cis":
+            extra_val = phis[0]
+            ok = ok and abs(extra_val) < 15.0
+        elif extra == "z_thioester":
+            a, c = matched_bonds[0]
+            c_idx = a if m0.GetAtomWithIdx(a).GetSymbol() == "C" else c
+            s_idx = c if c_idx == a else a
+            o_idx = next(
+                nb.GetIdx()
+                for nb in m0.GetAtomWithIdx(c_idx).GetNeighbors()
+                if nb.GetSymbol() == "O"
+            )
+            cm_idx = next(
+                nb.GetIdx()
+                for nb in m0.GetAtomWithIdx(s_idx).GetNeighbors()
+                if nb.GetIdx() != c_idx and nb.GetAtomicNum() > 1
+            )
+            extra_val = round(
+                float(rdMolTransforms.GetDihedralDeg(m0.GetConformer(), o_idx, c_idx, s_idx, cm_idx)),
+                2,
+            )
+            ok = ok and abs(extra_val) < 15.0
+        elif extra == "trans_nccn":
+            a, c = matched_bonds[0]
+            n1 = next(
+                nb.GetIdx()
+                for nb in m0.GetAtomWithIdx(a).GetNeighbors()
+                if nb.GetIdx() != c and nb.GetSymbol() == "N"
+            )
+            n2 = next(
+                nb.GetIdx()
+                for nb in m0.GetAtomWithIdx(c).GetNeighbors()
+                if nb.GetIdx() != a and nb.GetSymbol() == "N"
+            )
+            extra_val = round(
+                float(rdMolTransforms.GetDihedralDeg(m0.GetConformer(), n1, a, c, n2)),
+                2,
+            )
+            ok = ok and abs(extra_val) > 170.0
+
+        all_ok = all_ok and ok
+        rows.append(
+            {
+                "name": name,
+                "smiles": smi,
+                "target_twist": [lo, hi],
+                "phi_deg": phis[0] if len(phis) == 1 else phis,
+                "twist_deg": twists[0] if len(twists) == 1 else twists,
+                "extra": extra,
+                "extra_deg": extra_val,
+                "kept": len(mols),
+                "ok": ok,
+            }
+        )
+    return {"all_ok": all_ok, "rows": rows}
+
+
+def _count_unique_achiral(no_hs: list[Chem.Mol], mirror_tol: float = 0.05) -> int:
+    reps: list[Chem.Mol] = []
+    for m in no_hs:
+        m_mir = Chem.Mol(m)
+        conf = m_mir.GetConformer()
+        for a in range(m_mir.GetNumAtoms()):
+            p = conf.GetAtomPosition(a)
+            conf.SetAtomPosition(a, (-p.x, p.y, p.z))
+        is_enantiomer = any(
+            float(rdMolAlign.GetBestRMS(m, r)) < mirror_tol
+            or float(rdMolAlign.GetBestRMS(m_mir, r)) < mirror_tol
+            for r in reps
+        )
+        if not is_enantiomer:
+            reps.append(m)
+    return len(reps)
+
+
+def bench_n2_symmetry_dedup(ferric_bin: str) -> dict:
+    # (name, smiles, max_so3_kept_or_none, max_achiral_unique, exact_one)
+    cases = [
+        ("neopentylbenzene", "CC(C)(C)Cc1ccccc1", 1, 1, True),
+        ("t-butylcyclohexane", "CC(C)(C)C1CCCCC1", 1, 1, True),
+        ("anisole", "COc1ccccc1", 1, 1, True),
+        ("triethylamine", "CCN(CC)CC", None, 5, False),
+        ("pentane", "CCCCC", 6, 4, False),
+        ("diisopropyl_ether", "CC(C)OC(C)C", None, 5, False),
+    ]
+    rows = []
+    all_ok = True
+    for name, smi, max_so3, max_achiral, exact_one in cases:
+        sdf = run_ferric(
+            ferric_bin,
+            smiles=smi,
+            n_conformers=8,
+            max_attempts=24,
+            seed=42,
+            energy_window=5.0,
+            rmsd_threshold=0.35,
+        )
+        mols = load_sdf_mols(sdf)
+        kept = len(mols)
+        neff = _n_eff_from_mols(mols) if mols else 0.0
+        no_hs = [Chem.RemoveHs(Chem.Mol(m)) for m in mols]
+        n_achiral = _count_unique_achiral(no_hs) if no_hs else 0
+        # Check for any remaining RDKit proper-rotation symmetry-aware duplicate pairs (< 0.35 Å).
+        min_pair_rms = None
+        if kept > 1:
+            min_pair_rms = min(
+                float(rdMolAlign.GetBestRMS(no_hs[i], no_hs[j]))
+                for i in range(kept)
+                for j in range(i + 1, kept)
+            )
+        no_dups = min_pair_rms is None or min_pair_rms >= 0.35
+        ok = (
+            (kept == 1 and abs(neff - 1.0) < 1e-4)
+            if exact_one
+            else (no_dups and n_achiral <= max_achiral and (max_so3 is None or kept <= max_so3))
+        )
+        all_ok = all_ok and ok
+        rows.append(
+            {
+                "name": name,
+                "smiles": smi,
+                "kept_so3": kept,
+                "unique_achiral": n_achiral,
+                "max_achiral": max_achiral,
+                "n_eff": round(neff, 3),
+                "min_rdkit_best_rms": round(min_pair_rms, 4) if min_pair_rms is not None else None,
+                "ok": ok,
+            }
+        )
+
+    # t-butylcyclohexane at 8 kcal/mol window: eq + ax (2 unique achiral; SO(3) may split ax+/ax- mirror twist-boats).
+    tbu8_sdf = run_ferric(
+        ferric_bin,
+        smiles="CC(C)(C)C1CCCCC1",
+        n_conformers=8,
+        max_attempts=32,
+        seed=42,
+        energy_window=8.0,
+        rmsd_threshold=0.35,
+    )
+    tbu8_mols = load_sdf_mols(tbu8_sdf)
+    tbu8_nohs = [Chem.RemoveHs(Chem.Mol(m)) for m in tbu8_mols]
+    tbu8_achiral = _count_unique_achiral(tbu8_nohs)
+    tbu8_min_rms = (
+        min(
+            float(rdMolAlign.GetBestRMS(tbu8_nohs[i], tbu8_nohs[j]))
+            for i in range(len(tbu8_nohs))
+            for j in range(i + 1, len(tbu8_nohs))
+        )
+        if len(tbu8_nohs) > 1
+        else None
+    )
+    tbu8_ok = tbu8_achiral == 2 and (tbu8_min_rms is None or tbu8_min_rms >= 0.35)
+    all_ok = all_ok and tbu8_ok
+
+    # Butane & pentane mirror-image gauche+ / gauche- preservation.
+    but_mols = load_sdf_mols(
+        run_ferric(ferric_bin, smiles="CCCC", n_conformers=16, max_attempts=48, seed=42)
+    )
+    but_phis = [
+        round(float(rdMolTransforms.GetDihedralDeg(m.GetConformer(), 0, 1, 2, 3)), 1)
+        for m in but_mols
+    ]
+    but_gp = any(35.0 <= p <= 85.0 for p in but_phis)
+    but_gm = any(-85.0 <= p <= -35.0 for p in but_phis)
+    but_ok = but_gp and but_gm
+    all_ok = all_ok and but_ok
+
+    pen_mols = load_sdf_mols(
+        run_ferric(ferric_bin, smiles="CCCCC", n_conformers=16, max_attempts=48, seed=42)
+    )
+    pen_pairs = [
+        (
+            round(float(rdMolTransforms.GetDihedralDeg(m.GetConformer(), 0, 1, 2, 3)), 1),
+            round(float(rdMolTransforms.GetDihedralDeg(m.GetConformer(), 1, 2, 3, 4)), 1),
+        )
+        for m in pen_mols
+    ]
+    pen_pos = any(p1 > 35.0 or p2 > 35.0 for p1, p2 in pen_pairs)
+    pen_neg = any(p1 < -35.0 or p2 < -35.0 for p1, p2 in pen_pairs)
+    pen_ok = pen_pos and pen_neg
+    all_ok = all_ok and pen_ok
+
+    return {
+        "all_ok": all_ok,
+        "rows": rows,
+        "t_butylcyclohexane_8kcal": {
+            "kept_so3": len(tbu8_mols),
+            "unique_achiral": tbu8_achiral,
+            "min_rdkit_best_rms": round(tbu8_min_rms, 4) if tbu8_min_rms is not None else None,
+            "energies": [float(m.GetProp("ENERGY_KCAL_MOL")) for m in tbu8_mols],
+            "ok": tbu8_ok,
+        },
+        "butane_mirror_images": {
+            "kept": len(but_mols),
+            "dihedrals_deg": but_phis,
+            "has_g_plus": but_gp,
+            "has_g_minus": but_gm,
+            "ok": but_ok,
+        },
+        "pentane_mirror_images": {
+            "kept": len(pen_mols),
+            "dihedral_pairs_deg": pen_pairs,
+            "has_pos_gauche": pen_pos,
+            "has_neg_gauche": pen_neg,
+            "ok": pen_ok,
+        },
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ferric", default="target/release/ferric", help="Path to ferric binary")
@@ -341,6 +653,8 @@ def main() -> int:
     flex = bench_flexible_ensembles(args.ferric)
     mol_io = bench_mol_inputs(args.ferric)
     iso_s = bench_isotopes_and_sulfur_stereo(args.ferric)
+    n1 = bench_n1_conjugated_torsions(args.ferric)
+    n2 = bench_n2_symmetry_dedup(args.ferric)
 
     report = {
         "geometry_is3d": geom,
@@ -348,6 +662,8 @@ def main() -> int:
         "flexible_ensembles": flex,
         "mol_file_inputs": mol_io,
         "isotopes_and_sulfur_stereo": iso_s,
+        "n1_conjugated_torsions": n1,
+        "n2_symmetry_dedup": n2,
     }
     print(json.dumps(report, indent=2))
     if args.json_out is not None:
@@ -358,6 +674,8 @@ def main() -> int:
         or any(not r["ok"] for r in mol_io)
         or any(not r["ok"] for r in iso_s["isotopes"])
         or any(not r["ok"] for r in iso_s["sulfur_stereo"])
+        or not n1["all_ok"]
+        or not n2["all_ok"]
     )
     return 1 if failed else 0
 

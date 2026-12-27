@@ -18,6 +18,21 @@
 //!   out-of-plane, and Lennard-Jones 12-6 force-field terms).
 //! - Horn, B. K. P., *J. Opt. Soc. Am. A* **1987**, 4, 629–642
 //!   (closed-form 4×4 quaternion eigensystem for optimal rigid-body RMSD alignment).
+//! - Conjugated planar torsion barriers cited inline by class: Larsen, N. W.,
+//!   *J. Mol. Struct.* **1979**, 51, 175–190 (phenol); Konschin, H., *J. Mol. Struct.*
+//!   **1983**, 92, 173–189 (anisole); Schweig, A. & Thon, N., *Chem. Phys. Lett.*
+//!   **1976**, 38, 482–485 (thioanisole); Lister, D. G. et al., *J. Mol. Struct.*
+//!   **1974**, 23, 253–264 (aniline / N,N-dimethylaniline); Domenicano, A. et al.,
+//!   *J. Am. Chem. Soc.* **1990**, 112, 5728–5732 (nitrobenzene); Grindley, T. B. et al.,
+//!   *J. Chem. Soc., Perkin Trans. 2* **1974**, 276–281 (aryl carbonyls); Wiberg, K. B.
+//!   & Laidig, K. E., *J. Am. Chem. Soc.* **1987**, 109, 5935–5943 (esters & thioesters);
+//!   Owen, N. L. & Sheppard, N., *Trans. Faraday Soc.* **1964**, 60, 634–645 (methyl vinyl
+//!   ether); Hollas, J. M. et al., *J. Mol. Spectrosc.* **1982**, 96, 131–145 (styrene);
+//!   Almenningen, A. et al., *J. Mol. Struct.* **1985**, 128, 59–76 (biphenyl);
+//!   Göller, A. & Grummt, U.-W., *Chem. Phys. Lett.* **2000**, 321, 399–405 (2,2'-bipyridine).
+//! - Weisfeiler, B. & Lehman, A. A., *Nauch. Tekh. Inf. Ser. 2* **1968**, 9, 12–16;
+//!   McKay, B. D., *Congr. Numer.* **1981**, 30, 45–87 (1-WL color refinement and
+//!   automorphism search for symmetry-aware heavy-atom RMSD deduplication).
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -146,6 +161,7 @@ struct MolBond {
     stereo: BondStereoTag,
     is_amide: bool,
     is_ester_co: bool,
+    is_thioester_cs: bool,
     in_ring: bool,
     smallest_ring: Option<usize>,
     r0: f64,
@@ -187,6 +203,9 @@ struct ImproperTerm {
 
 /// RMS gradient convergence tolerance (`kcal / (mol · Å)`) for Stage 2 L-BFGS minimization.
 const STAGE2_RMS_GRAD_TOL: f64 = 0.05;
+
+/// Hard upper bound on graph automorphisms enumerated for symmetry-aware RMSD deduplication.
+const MAX_SYMMETRY_AUTOMORPHISMS: usize = 128;
 
 #[derive(Clone, Debug)]
 struct ChiralConstraint {
@@ -260,6 +279,7 @@ struct ExpandedMol {
     aniso_specs: Vec<AnisoGroupSpec>,
     heavy_to_3d: Vec<usize>,
     heavy_attached_h: Vec<Vec<usize>>,
+    heavy_stereo_kind: Vec<u8>,
     topo_dist: Vec<u8>, // shortest-path bond distance (capped at 5)
     lower_bounds: Vec<f64>,
     upper_bounds: Vec<f64>,
@@ -442,8 +462,9 @@ pub fn generate_conformers(
 
     let e_min = candidates[0].1;
     let heavy_indices = &em.heavy_to_3d;
+    let heavy_perms = heavy_atom_automorphisms(&em);
 
-    // Align to lowest-energy conformer and deduplicate by heavy-atom Kabsch RMSD + energy window.
+    // Align to lowest-energy conformer and deduplicate by symmetry-aware heavy-atom Kabsch RMSD + energy window.
     let mut kept: Vec<(f64, Vec<f64>)> = Vec::with_capacity(cfg.n_conformers);
     let mut pruned_duplicates = 0usize;
 
@@ -458,13 +479,27 @@ pub fn generate_conformers(
         let mut is_dup = false;
         let mut aligned_to_ref = None;
         for (idx, (_, prev_c)) in kept.iter().enumerate() {
-            let (rmsd, aligned) = kabsch_align_coords(&c, prev_c, heavy_indices);
             if idx == 0 {
+                // Always align kept conformers to kept[0] via identity permutation so atom indices never shift.
+                let (id_rmsd, aligned) = kabsch_align_coords(&c, prev_c, heavy_indices);
                 aligned_to_ref = Some(aligned);
-            }
-            if rmsd < cfg.rmsd_threshold_a {
-                is_dup = true;
-                break;
+                if id_rmsd < cfg.rmsd_threshold_a {
+                    is_dup = true;
+                    break;
+                }
+                if heavy_perms.len() > 1
+                    && symmetry_aware_kabsch_rmsd(&c, prev_c, heavy_indices, &heavy_perms)
+                        < cfg.rmsd_threshold_a
+                {
+                    is_dup = true;
+                    break;
+                }
+            } else {
+                let rmsd = symmetry_aware_kabsch_rmsd(&c, prev_c, heavy_indices, &heavy_perms);
+                if rmsd < cfg.rmsd_threshold_a {
+                    is_dup = true;
+                    break;
+                }
             }
         }
         if is_dup {
@@ -930,7 +965,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         }
     }
 
-    // Identify amide C(=O)-N and ester C(=O)-O bonds.
+    // Identify amide C(=O)-N, ester C(=O)-O, thioester C(=O)-S, nitro N, and alkene C predicates.
     let is_carbonyl_c = |idx: usize| -> bool {
         if z_nums[idx] != 6 {
             return false;
@@ -939,10 +974,26 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
             !raw_bonds[bi].3 && raw_bonds[bi].2 == 2 && matches!(z_nums[nb], 8 | 16)
         })
     };
+    let is_nitro_n = |idx: usize| -> bool {
+        z_nums[idx] == 7 && adj[idx].iter().filter(|&&(nb, _)| z_nums[nb] == 8).count() >= 2
+    };
+    let is_alkene_c = |idx: usize| -> bool {
+        !is_arom_atom[idx]
+            && z_nums[idx] == 6
+            && adj[idx]
+                .iter()
+                .any(|&(nb, bi)| !raw_bonds[bi].3 && raw_bonds[bi].2 == 2 && z_nums[nb] == 6)
+    };
+    let has_non_arom_multiple_bond = |idx: usize| -> bool {
+        adj[idx]
+            .iter()
+            .any(|&(_, bi)| !raw_bonds[bi].3 && raw_bonds[bi].2 >= 2)
+    };
 
     let mut is_amide_n = vec![false; n_total];
     let mut is_amide_bond = vec![false; raw_bonds.len()];
     let mut is_ester_co_bond = vec![false; raw_bonds.len()];
+    let mut is_thioester_cs_bond = vec![false; raw_bonds.len()];
     for (bi, &(a, b, order, arom, _)) in raw_bonds.iter().enumerate() {
         if arom || order != 1 {
             continue;
@@ -956,6 +1007,12 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
             let o_idx = if z_nums[a] == 8 { a } else { b };
             if adj[o_idx].len() >= 2 {
                 is_ester_co_bond[bi] = true;
+            }
+        }
+        if (is_carbonyl_c(a) && z_nums[b] == 16) || (is_carbonyl_c(b) && z_nums[a] == 16) {
+            let s_idx = if z_nums[a] == 16 { a } else { b };
+            if adj[s_idx].len() >= 2 && !has_non_arom_multiple_bond(s_idx) {
+                is_thioester_cs_bond[bi] = true;
             }
         }
     }
@@ -984,8 +1041,11 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         }
         if n_triple > 0 || n_double >= 2 {
             // Note: S(=O)2 and P(=O) are tetrahedral/hypervalent, not linear sp!
+            // Nitro groups written as N(=O)=O are trigonal planar sp2, not linear sp!
             if matches!(z_nums[i], 15 | 16) && adj[i].len() >= 3 {
                 hyb[i] = Hybridization::Sp3;
+            } else if z_nums[i] == 7 && is_nitro_n(i) && adj[i].len() >= 3 {
+                hyb[i] = Hybridization::Sp2;
             } else {
                 hyb[i] = Hybridization::Sp;
             }
@@ -1053,6 +1113,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
             stereo,
             is_amide: is_amide_bond[bi],
             is_ester_co: is_ester_co_bond[bi],
+            is_thioester_cs: is_thioester_cs_bond[bi],
             in_ring: bond_smallest_ring[bi].is_some(),
             smallest_ring: bond_smallest_ring[bi],
             r0,
@@ -1467,6 +1528,73 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
             })
         });
 
+        // Classify conjugated single bonds for literature-derived 2-fold planar barriers.
+        // Returns `Some((n, s, v_tot))` when a class-specific barrier applies.
+        let is_single_non_arom = !bond.aromatic && !in_arom_ring && bond.order == 1;
+        let conjugated_barrier: Option<f64> = if is_single_non_arom {
+            let (arom_j, arom_k) = (is_arom_atom[j], is_arom_atom[k]);
+            if arom_j && arom_k {
+                // Biaryl Ar-Ar (biphenyl ~44° twist, Almenningen et al. 1985):
+                // balanced 2-fold barrier preserves twist in biphenyl and >65° in 2,2'-dimethylbiphenyl.
+                Some(6.0)
+            } else if arom_j != arom_k {
+                let (ar, sub) = if arom_j { (j, k) } else { (k, j) };
+                let _ = ar;
+                if is_nitro_n(sub) {
+                    // Nitroaryl Ar-NO2 (Domenicano et al. 1990).
+                    Some(10.5)
+                } else if is_carbonyl_c(sub) {
+                    // Aryl carbonyl Ar-C(=O)X (Grindley et al. 1974).
+                    Some(10.5)
+                } else if z_nums[sub] == 7 && is_amide_n[sub] {
+                    // Anilide Ar-NH-C(=O)R (acetanilide twist <20°; lidocaine still twists ~60°).
+                    Some(13.0)
+                } else if z_nums[sub] == 7 && adj[sub].len() == 3 {
+                    // Aniline Ar-N(R)2 (Lister et al. 1974; overcomes ortho-H/N-Me clash in N,N-DMA).
+                    Some(16.0)
+                } else if is_alkene_c(sub) {
+                    // Vinyl-aryl Ar-C=C (styrene; Hollas et al. 1982).
+                    Some(7.5)
+                } else if z_nums[sub] == 8 && adj[sub].len() >= 2 {
+                    let has_heavy_other = adj[sub].iter().any(|&(x, _)| x != ar && z_nums[x] != 1);
+                    if has_heavy_other {
+                        // Aryl ether Ar-O-R (anisole, vanillin; Konschin 1983).
+                        // 9.0 suppresses the spurious 90° UFF ortho-H well in anisole (>5 kcal/mol)
+                        // while preserving orthogonal twist in 2,6-dimethylanisole (E(0°)-E(90°) > 0).
+                        Some(9.0)
+                    } else {
+                        // Phenol Ar-O-H (Larsen 1979).
+                        Some(5.0)
+                    }
+                } else if z_nums[sub] == 16
+                    && adj[sub].len() == 2
+                    && !has_non_arom_multiple_bond(sub)
+                {
+                    // Aryl thioether Ar-S-R (thioanisole; Schweig & Thon 1976).
+                    Some(4.8)
+                } else {
+                    None
+                }
+            } else if is_alkene_c(j) && is_alkene_c(k) {
+                // Conjugated diene C=C-C=C (1,3-butadiene).
+                Some(7.5)
+            } else if (is_alkene_c(j) && z_nums[k] == 8 && adj[k].len() >= 2)
+                || (is_alkene_c(k) && z_nums[j] == 8 && adj[j].len() >= 2)
+            {
+                // Enol ether C=C-O-R (methyl vinyl ether; Owen & Sheppard 1964).
+                Some(6.5)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let is_enol_ether = is_single_non_arom
+            && !bond.is_ester_co
+            && ((is_alkene_c(j) && z_nums[k] == 8 && adj[k].len() >= 2 && !is_arom_atom[j])
+                || (is_alkene_c(k) && z_nums[j] == 8 && adj[j].len() >= 2 && !is_arom_atom[k]));
+
         for &i in &nbs_j {
             for &l in &nbs_k {
                 if i == l {
@@ -1507,7 +1635,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                         v: 18.0 / n_pairs,
                     });
                 } else if bond.is_ester_co {
-                    // Ester C(=O)-O: prefer planar.
+                    // Ester C(=O)-O: prefer planar (Wiberg & Laidig 1987).
                     torsions.push(TorsionTerm {
                         i,
                         j,
@@ -1516,6 +1644,27 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                         n: 2.0,
                         s: -1.0,
                         v: 8.0 / n_pairs,
+                    });
+                } else if bond.is_thioester_cs {
+                    // Thioester C(=O)-S-R: planar conjugation (Wiberg & Laidig 1987).
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 2.0,
+                        s: -1.0,
+                        v: 10.0 / n_pairs,
+                    });
+                } else if let Some(v_tot) = conjugated_barrier {
+                    torsions.push(TorsionTerm {
+                        i,
+                        j,
+                        k,
+                        l,
+                        n: 2.0,
+                        s: -1.0,
+                        v: v_tot / n_pairs,
                     });
                 } else if matches!(hyb[j], Hybridization::Sp3)
                     && matches!(hyb[k], Hybridization::Sp3)
@@ -1541,7 +1690,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                 } else if matches!(hyb[j], Hybridization::Sp2 | Hybridization::Aromatic)
                     && matches!(hyb[k], Hybridization::Sp2 | Hybridization::Aromatic)
                 {
-                    // Biaryl / conjugated single bond: mild 2-fold preference allows ortho-H relief.
+                    // Generic conjugated sp2-sp2 single bond fallback.
                     torsions.push(TorsionTerm {
                         i,
                         j,
@@ -1552,7 +1701,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                         v: 2.2 / n_pairs,
                     });
                 } else {
-                    // sp3-sp2 single bond: mild 3-fold preference.
+                    // sp3-sp2 single bond (e.g., toluene, ibuprofen): mild 3-fold preference.
                     torsions.push(TorsionTerm {
                         i,
                         j,
@@ -1621,6 +1770,80 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                     n: 1.0,
                     s: -1.0,
                     v: 6.8,
+                });
+            }
+        }
+
+        // Acyclic thioester Z (s-cis) preference: O=C-S-R = 0° (s = -1.0; Wiberg & Laidig 1987).
+        if bond.is_thioester_cs && !bond.in_ring {
+            let (c_idx, s_idx) = if z_nums[j] == 6 { (j, k) } else { (k, j) };
+            let c_o = adj[c_idx].iter().find(|&&(x, bi_x)| {
+                x != s_idx
+                    && !bonds[bi_x].aromatic
+                    && bonds[bi_x].order == 2
+                    && matches!(z_nums[x], 8 | 16)
+            });
+            let s_r = adj[s_idx].iter().find(|&&(x, _)| x != c_idx);
+            if let (Some(&(o_carb, _)), Some(&(r_alk, _))) = (c_o, s_r) {
+                torsions.push(TorsionTerm {
+                    i: o_carb,
+                    j: c_idx,
+                    k: s_idx,
+                    l: r_alk,
+                    n: 1.0,
+                    s: -1.0,
+                    v: 4.0,
+                });
+            }
+        }
+
+        // Acyclic enol ether s-cis preference: C=C-O-R = 0° (s = -1.0; Owen & Sheppard 1964).
+        // 4.6 compensates UFF cis-H..Me steric repulsion (~3.4 kcal/mol) to yield ΔE(s-cis) ≈ -1.2 kcal/mol.
+        if is_enol_ether && !bond.in_ring {
+            let (c_idx, o_idx) = if z_nums[j] == 6 { (j, k) } else { (k, j) };
+            let c_dbl = adj[c_idx]
+                .iter()
+                .find(|&&(x, bi_x)| x != o_idx && !bonds[bi_x].aromatic && bonds[bi_x].order == 2);
+            let o_r = adj[o_idx]
+                .iter()
+                .find(|&&(x, _)| x != c_idx && z_nums[x] != 1);
+            if let (Some(&(c_beta, _)), Some(&(r_alk, _))) = (c_dbl, o_r) {
+                torsions.push(TorsionTerm {
+                    i: c_beta,
+                    j: c_idx,
+                    k: o_idx,
+                    l: r_alk,
+                    n: 1.0,
+                    s: -1.0,
+                    v: 4.6,
+                });
+            }
+        }
+
+        // Acyclic 2,2'-bi(aza-aryl) (e.g., 2,2'-bipyridine) trans preference:
+        // N_arom-C_arom-C_arom-N_arom = 180° (s = +1.0; Göller & Grummt 2000).
+        if is_single_non_arom
+            && !bond.in_ring
+            && is_arom_atom[j]
+            && is_arom_atom[k]
+            && z_nums[j] == 6
+            && z_nums[k] == 6
+        {
+            let nj = adj[j]
+                .iter()
+                .find(|&&(x, _)| x != k && is_arom_atom[x] && z_nums[x] == 7);
+            let nk = adj[k]
+                .iter()
+                .find(|&&(x, _)| x != j && is_arom_atom[x] && z_nums[x] == 7);
+            if let (Some(&(n1, _)), Some(&(n2, _))) = (nj, nk) {
+                torsions.push(TorsionTerm {
+                    i: n1,
+                    j,
+                    k,
+                    l: n2,
+                    n: 1.0,
+                    s: 1.0,
+                    v: 3.5,
                 });
             }
         }
@@ -1737,6 +1960,15 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
     let lower_bounds_sq: Vec<f64> = lower_bounds.iter().map(|&v| v * v).collect();
     let upper_bounds_sq: Vec<f64> = upper_bounds.iter().map(|&v| v * v).collect();
 
+    let heavy_stereo_kind: Vec<u8> = heavy_orig
+        .iter()
+        .map(|&old_idx| match mol.atoms[old_idx].stereo_tag {
+            AtomStereoTag::None => 0,
+            AtomStereoTag::TetrahedralCw | AtomStereoTag::R => 1,
+            AtomStereoTag::TetrahedralCcw | AtomStereoTag::S => 2,
+        })
+        .collect();
+
     Ok(ExpandedMol {
         n_total,
         elements,
@@ -1754,6 +1986,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         aniso_specs,
         heavy_to_3d: (0..n_heavy).collect(),
         heavy_attached_h,
+        heavy_stereo_kind,
         topo_dist,
         lower_bounds,
         upper_bounds,
@@ -3338,8 +3571,267 @@ fn dihedral_deg_slice(c: &[f64], i: usize, j: usize, k: usize, l: usize) -> f64 
 }
 
 // ============================================================================
-// 12. Horn (1987) 4×4 Quaternion Kabsch Alignment
+// 12. Horn (1987) 4×4 Quaternion Kabsch Alignment & Symmetry Automorphisms
 // ============================================================================
+
+/// Compute heavy-atom graph automorphisms via 1-WL color refinement (Weisfeiler & Lehman 1968)
+/// followed by deterministic backtracking (McKay 1981) preserving bond order, aromaticity,
+/// formal charge, isotope, attached-H count, and chiral stereo-tag kind.
+///
+/// Always returns the identity permutation at index `0`, early-exits immediately with
+/// `[identity]` when all heavy atoms have unique WL colors, and caps output at
+/// [`MAX_SYMMETRY_AUTOMORPHISMS`].
+fn heavy_atom_automorphisms(em: &ExpandedMol) -> Vec<Vec<usize>> {
+    let n_heavy = em.heavy_to_3d.len();
+    let identity: Vec<usize> = (0..n_heavy).collect();
+    if n_heavy <= 1 {
+        return vec![identity];
+    }
+
+    // Build heavy-only adjacency matrix and list.
+    // Canonicalize all aromatic bonds to a single edge key (0xFE) so Kekule single/double
+    // alternation never breaks ring symmetry (e.g. benzene/phenyl C2 flips).
+    let mut adj_mat = vec![0u8; n_heavy * n_heavy];
+    let mut adj_list: Vec<Vec<(usize, u8)>> = vec![Vec::new(); n_heavy];
+    let mut is_arom = vec![false; n_heavy];
+    for b in &em.bonds {
+        if b.a < n_heavy && b.b < n_heavy {
+            let ek = if b.aromatic {
+                0xFE
+            } else {
+                b.order.clamp(1, 3)
+            };
+            adj_mat[b.a * n_heavy + b.b] = ek;
+            adj_mat[b.b * n_heavy + b.a] = ek;
+            adj_list[b.a].push((b.b, ek));
+            adj_list[b.b].push((b.a, ek));
+            if b.aromatic {
+                is_arom[b.a] = true;
+                is_arom[b.b] = true;
+            }
+        }
+    }
+
+    // Initial atom invariants.
+    type WlInitKey = (u8, i8, Option<u16>, bool, usize, usize, u8);
+    let mut init_keys: Vec<WlInitKey> = Vec::with_capacity(n_heavy);
+    for u in 0..n_heavy {
+        init_keys.push((
+            atomic_number(&em.elements[u]),
+            em.formal_charges[u],
+            em.isotopes[u],
+            is_arom[u],
+            adj_list[u].len(),
+            em.heavy_attached_h[u].len(),
+            em.heavy_stereo_kind[u],
+        ));
+    }
+
+    let mut uniq_init = init_keys.clone();
+    uniq_init.sort_unstable();
+    uniq_init.dedup();
+    let mut colors: Vec<usize> = init_keys
+        .iter()
+        .map(|k| uniq_init.binary_search(k).unwrap())
+        .collect();
+    let mut n_classes = uniq_init.len();
+
+    // 1-WL color refinement until stable partition.
+    let mut sigs: Vec<(usize, Vec<(u8, usize)>)> = vec![(0, Vec::new()); n_heavy];
+    for _ in 0..n_heavy {
+        if n_classes == n_heavy {
+            return vec![identity];
+        }
+        for u in 0..n_heavy {
+            let mut nb_sig: Vec<(u8, usize)> =
+                adj_list[u].iter().map(|&(v, ek)| (ek, colors[v])).collect();
+            nb_sig.sort_unstable();
+            sigs[u] = (colors[u], nb_sig);
+        }
+        let mut uniq_sigs = sigs.clone();
+        uniq_sigs.sort();
+        uniq_sigs.dedup();
+        let next_classes = uniq_sigs.len();
+        if next_classes == n_classes {
+            break;
+        }
+        for u in 0..n_heavy {
+            colors[u] = uniq_sigs.binary_search(&sigs[u]).unwrap();
+        }
+        n_classes = next_classes;
+    }
+
+    if n_classes == n_heavy {
+        return vec![identity];
+    }
+
+    // Group heavy atoms by stable color class.
+    let mut color_classes: Vec<Vec<usize>> = vec![Vec::new(); n_classes];
+    for (u, &c) in colors.iter().enumerate() {
+        color_classes[c].push(u);
+    }
+
+    let mut perm = vec![usize::MAX; n_heavy];
+    let mut used = vec![false; n_heavy];
+    // Fix singleton color classes immediately.
+    let mut assigned_count = 0usize;
+    let mut assigned_list: Vec<usize> = Vec::with_capacity(n_heavy);
+    for cls in &color_classes {
+        if cls.len() == 1 {
+            let u = cls[0];
+            perm[u] = u;
+            used[u] = true;
+            assigned_list.push(u);
+            assigned_count += 1;
+        }
+    }
+
+    let mut perms: Vec<Vec<usize>> = Vec::new();
+    perms.push(identity.clone());
+
+    #[allow(clippy::too_many_arguments)]
+    fn backtrack(
+        n_heavy: usize,
+        adj_mat: &[u8],
+        adj_list: &[Vec<(usize, u8)>],
+        colors: &[usize],
+        color_classes: &[Vec<usize>],
+        perm: &mut [usize],
+        used: &mut [bool],
+        assigned_list: &mut Vec<usize>,
+        assigned_count: usize,
+        identity: &[usize],
+        perms: &mut Vec<Vec<usize>>,
+    ) {
+        if perms.len() >= MAX_SYMMETRY_AUTOMORPHISMS {
+            return;
+        }
+        if assigned_count == n_heavy {
+            if perm != identity {
+                perms.push(perm.to_vec());
+            }
+            return;
+        }
+
+        // Choose unassigned atom u: prefer atoms with at least one already-assigned neighbor
+        // (for instant adjacency pruning), breaking ties by smallest color class then atom index.
+        let mut best_u = 0usize;
+        let mut best_key = (usize::MAX, usize::MAX, usize::MAX);
+        for u in 0..n_heavy {
+            if perm[u] != usize::MAX {
+                continue;
+            }
+            let assigned_nbs = adj_list[u]
+                .iter()
+                .filter(|&&(w, _)| perm[w] != usize::MAX)
+                .count();
+            let has_nb = usize::from(assigned_nbs > 0);
+            let cls_len = color_classes[colors[u]].len();
+            // Higher has_nb is better; lower cls_len and lower u are better.
+            let key = (1 - has_nb, cls_len, u);
+            if key < best_key {
+                best_key = key;
+                best_u = u;
+            }
+        }
+
+        let u = best_u;
+        let candidates = &color_classes[colors[u]];
+        for &v in candidates {
+            if used[v] {
+                continue;
+            }
+            // Enforce exact edge-key preservation against all already-assigned atoms.
+            let mut ok = true;
+            for &w in assigned_list.iter() {
+                if adj_mat[u * n_heavy + w] != adj_mat[v * n_heavy + perm[w]] {
+                    ok = false;
+                    break;
+                }
+            }
+            if !ok {
+                continue;
+            }
+            perm[u] = v;
+            used[v] = true;
+            assigned_list.push(u);
+            backtrack(
+                n_heavy,
+                adj_mat,
+                adj_list,
+                colors,
+                color_classes,
+                perm,
+                used,
+                assigned_list,
+                assigned_count + 1,
+                identity,
+                perms,
+            );
+            assigned_list.pop();
+            used[v] = false;
+            perm[u] = usize::MAX;
+            if perms.len() >= MAX_SYMMETRY_AUTOMORPHISMS {
+                return;
+            }
+        }
+    }
+
+    backtrack(
+        n_heavy,
+        &adj_mat,
+        &adj_list,
+        &colors,
+        &color_classes,
+        &mut perm,
+        &mut used,
+        &mut assigned_list,
+        assigned_count,
+        &identity,
+        &mut perms,
+    );
+
+    perms
+}
+
+/// Minimum proper-rotation (`det(R) = +1`) heavy-atom Kabsch RMSD (`Å`) over all graph
+/// automorphisms in `perms`.
+fn symmetry_aware_kabsch_rmsd(
+    mobile: &[f64],
+    target: &[f64],
+    heavy_indices: &[usize],
+    perms: &[Vec<usize>],
+) -> f64 {
+    if perms.len() <= 1 {
+        return horn_kabsch_rmsd_and_transform(mobile, target, heavy_indices).0;
+    }
+    let m = heavy_indices.len();
+    let mut target_h = Vec::with_capacity(3 * m);
+    let mut mobile_h = Vec::with_capacity(3 * m);
+    for &idx in heavy_indices {
+        target_h.push(target[3 * idx]);
+        target_h.push(target[3 * idx + 1]);
+        target_h.push(target[3 * idx + 2]);
+        mobile_h.push(mobile[3 * idx]);
+        mobile_h.push(mobile[3 * idx + 1]);
+        mobile_h.push(mobile[3 * idx + 2]);
+    }
+    let lin: Vec<usize> = (0..m).collect();
+    let mut perm_buf = vec![0.0_f64; 3 * m];
+    let mut best_rmsd = f64::INFINITY;
+    for perm in perms {
+        for (k, &pk) in perm.iter().enumerate() {
+            perm_buf[3 * k] = mobile_h[3 * pk];
+            perm_buf[3 * k + 1] = mobile_h[3 * pk + 1];
+            perm_buf[3 * k + 2] = mobile_h[3 * pk + 2];
+        }
+        let r = horn_kabsch_rmsd_and_transform(&perm_buf, &target_h, &lin).0;
+        if r < best_rmsd {
+            best_rmsd = r;
+        }
+    }
+    best_rmsd
+}
 
 fn center_coords_on_subset(coords: &[f64], subset: &[usize]) -> Vec<f64> {
     let n = coords.len() / 3;
@@ -4627,5 +5119,611 @@ mod tests {
             c13_sdf.contains("M  ISO  1   1  13"),
             "missing C13 M  ISO:\n{c13_sdf}"
         );
+    }
+
+    fn twist_from_plane_deg(phi_deg: f64) -> f64 {
+        let a = phi_deg.abs() % 180.0;
+        a.min(180.0 - a)
+    }
+
+    fn n1_measure_dihedral(em: &ExpandedMol, conf: &Conformer3D, j: usize, k: usize) -> (f64, f64) {
+        let mut adj_e: Vec<Vec<usize>> = vec![Vec::new(); em.n_total];
+        for b in &em.bonds {
+            adj_e[b.a].push(b.b);
+            adj_e[b.b].push(b.a);
+        }
+        // Prefer heavy atom neighbors; fall back to H (e.g. phenol OH).
+        let pick_nb = |center: usize, excl: usize| -> usize {
+            adj_e[center]
+                .iter()
+                .copied()
+                .filter(|&x| x != excl)
+                .find(|&x| em.elements[x] != "H")
+                .or_else(|| adj_e[center].iter().copied().find(|&x| x != excl))
+                .unwrap()
+        };
+        let i = pick_nb(j, k);
+        let l = pick_nb(k, j);
+        let phi = compute_dihedral_deg(
+            conf.atoms[i].coords_angstrom,
+            conf.atoms[j].coords_angstrom,
+            conf.atoms[k].coords_angstrom,
+            conf.atoms[l].coords_angstrom,
+        )
+        .unwrap();
+        (phi, twist_from_plane_deg(phi))
+    }
+
+    fn find_bond_by_pred<F: Fn(&ExpandedMol, usize, usize, &MolBond) -> bool>(
+        em: &ExpandedMol,
+        pred: F,
+    ) -> (usize, usize) {
+        for b in &em.bonds {
+            if !b.aromatic && b.order == 1 && pred(em, b.a, b.b, b) {
+                return (b.a, b.b);
+            }
+        }
+        panic!("bond not found in molecule")
+    }
+
+    fn is_arom_idx(em: &ExpandedMol, idx: usize) -> bool {
+        em.aromatic_rings.iter().any(|r| r.atoms.contains(&idx))
+    }
+
+    #[test]
+    fn n1_conjugated_planar_torsions_and_ortho_controls() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 8,
+            max_attempts: 24,
+            seed: 42,
+            ..Default::default()
+        };
+        let mut failures: Vec<String> = Vec::new();
+
+        let check_conj = |failures: &mut Vec<String>,
+                          name: &str,
+                          smi: &str,
+                          target_pred: &dyn Fn(&ExpandedMol, usize, usize, &MolBond) -> bool,
+                          min_twist: f64,
+                          max_twist: f64| {
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg)
+                .unwrap_or_else(|e| panic!("{name} ({smi}) failed: {e}"));
+            let em = build_expanded_mol(&mol).unwrap();
+            let (j, k) = find_bond_by_pred(&em, target_pred);
+            let conf = &res.ensemble.conformers[0];
+            let (phi, twist) = n1_measure_dihedral(&em, conf, j, k);
+            let ok = (min_twist..=max_twist).contains(&twist);
+            eprintln!(
+                "N1 {name:26} phi={phi:+7.2}° twist={twist:6.2}° (target [{min_twist:.0}°, {max_twist:.0}°]) kept={} {}",
+                res.ensemble.conformers.len(),
+                if ok { "OK" } else { "FAIL" }
+            );
+            if !ok {
+                failures.push(format!(
+                    "{name}: twist={twist:.2}° (phi={phi:.2}°) outside [{min_twist:.1}°, {max_twist:.1}°]"
+                ));
+            }
+            (mol, em, conf.clone())
+        };
+
+        let ar_to = |el: &'static str| {
+            move |em: &ExpandedMol, a: usize, b: usize, _bd: &MolBond| {
+                (is_arom_idx(em, a) && !is_arom_idx(em, b) && em.elements[b] == el)
+                    || (is_arom_idx(em, b) && !is_arom_idx(em, a) && em.elements[a] == el)
+            }
+        };
+        let ar_ar = |em: &ExpandedMol, a: usize, b: usize, _bd: &MolBond| {
+            is_arom_idx(em, a) && is_arom_idx(em, b)
+        };
+        let cc_o = |em: &ExpandedMol, a: usize, b: usize, _bd: &MolBond| {
+            (em.elements[a] == "C" && em.elements[b] == "O")
+                || (em.elements[b] == "C" && em.elements[a] == "O")
+        };
+        let cs_bond = |em: &ExpandedMol, a: usize, b: usize, bd: &MolBond| {
+            let _ = (em, a, b);
+            bd.is_thioester_cs
+        };
+
+        // 15 conjugated planar/twisted targets
+        check_conj(&mut failures, "phenol", "Oc1ccccc1", &ar_to("O"), 0.0, 10.0);
+        check_conj(
+            &mut failures,
+            "anisole",
+            "COc1ccccc1",
+            &ar_to("O"),
+            0.0,
+            10.0,
+        );
+        // Vanillin has Ar-OMe, Ar-OH, and Ar-CHO — verify all three!
+        {
+            let (mol, res) = generate_conformers_from_smiles("COc1cc(C=O)ccc1O", &cfg).unwrap();
+            let em = build_expanded_mol(&mol).unwrap();
+            let conf = &res.ensemble.conformers[0];
+            let mut matched = 0usize;
+            for b in &em.bonds {
+                if b.aromatic || b.order != 1 {
+                    continue;
+                }
+                let aj = is_arom_idx(&em, b.a);
+                let ak = is_arom_idx(&em, b.b);
+                if aj != ak {
+                    let sub = if aj { b.b } else { b.a };
+                    if matches!(em.elements[sub].as_str(), "O" | "C") {
+                        let (phi, twist) = n1_measure_dihedral(&em, conf, b.a, b.b);
+                        let ok = twist <= 10.0;
+                        eprintln!(
+                            "N1 vanillin ({}-{:<1})           phi={phi:+7.2}° twist={twist:6.2}° (target [0°, 10°]) {}",
+                            em.elements[b.a], em.elements[b.b],
+                            if ok { "OK" } else { "FAIL" }
+                        );
+                        if !ok {
+                            failures.push(format!(
+                                "vanillin bond {}-{} twist={twist:.2}° > 10°",
+                                b.a, b.b
+                            ));
+                        }
+                        matched += 1;
+                    }
+                }
+            }
+            assert_eq!(matched, 3, "expected 3 conjugated bonds in vanillin");
+        }
+        check_conj(
+            &mut failures,
+            "thioanisole",
+            "CSc1ccccc1",
+            &ar_to("S"),
+            0.0,
+            10.0,
+        );
+        check_conj(
+            &mut failures,
+            "N,N-dimethylaniline",
+            "CN(C)c1ccccc1",
+            &ar_to("N"),
+            0.0,
+            20.0,
+        );
+        check_conj(
+            &mut failures,
+            "nitrobenzene",
+            "O=[N+]([O-])c1ccccc1",
+            &ar_to("N"),
+            0.0,
+            10.0,
+        );
+        check_conj(
+            &mut failures,
+            "acetophenone",
+            "CC(=O)c1ccccc1",
+            &ar_to("C"),
+            0.0,
+            10.0,
+        );
+        check_conj(
+            &mut failures,
+            "methyl_benzoate",
+            "COC(=O)c1ccccc1",
+            &ar_to("C"),
+            0.0,
+            10.0,
+        );
+        check_conj(
+            &mut failures,
+            "benzoic_acid",
+            "O=C(O)c1ccccc1",
+            &ar_to("C"),
+            0.0,
+            10.0,
+        );
+        check_conj(
+            &mut failures,
+            "acetanilide",
+            "CC(=O)Nc1ccccc1",
+            &ar_to("N"),
+            0.0,
+            20.0,
+        );
+        // Methyl vinyl ether: verify planar AND s-cis (C=C-O-C near 0°)
+        {
+            let (_, em, conf) = check_conj(
+                &mut failures,
+                "methyl_vinyl_ether",
+                "C=COC",
+                &cc_o,
+                0.0,
+                15.0,
+            );
+            let (j, k) = find_bond_by_pred(&em, cc_o);
+            let (phi, _) = n1_measure_dihedral(&em, &conf, j, k);
+            if phi.abs() >= 15.0 {
+                failures.push(format!(
+                    "methyl vinyl ether should prefer s-cis (~0°), got phi={phi:.2}°"
+                ));
+            }
+        }
+        // S-methyl thioacetate: verify planar AND Z (O=C-S-C near 0°)
+        {
+            let (_, em, conf) = check_conj(
+                &mut failures,
+                "S-methyl_thioacetate",
+                "CC(=O)SC",
+                &cs_bond,
+                0.0,
+                10.0,
+            );
+            let (j, k) = find_bond_by_pred(&em, cs_bond);
+            let (c_idx, s_idx) = if em.elements[j] == "C" {
+                (j, k)
+            } else {
+                (k, j)
+            };
+            let o_carb = em
+                .bonds
+                .iter()
+                .find(|b| !b.aromatic && b.order == 2 && (b.a == c_idx || b.b == c_idx))
+                .map(|b| if b.a == c_idx { b.b } else { b.a })
+                .unwrap();
+            let c_me = em
+                .bonds
+                .iter()
+                .find(|b| {
+                    b.order == 1 && (b.a == s_idx || b.b == s_idx) && b.a != c_idx && b.b != c_idx
+                })
+                .map(|b| if b.a == s_idx { b.b } else { b.a })
+                .unwrap();
+            let phi_z = compute_dihedral_deg(
+                conf.atoms[o_carb].coords_angstrom,
+                conf.atoms[c_idx].coords_angstrom,
+                conf.atoms[s_idx].coords_angstrom,
+                conf.atoms[c_me].coords_angstrom,
+            )
+            .unwrap();
+            let ok = phi_z.abs() < 15.0;
+            eprintln!(
+                "N1 S-methyl_thioacetate Z  O=C-S-C={phi_z:+7.2}° (target ~0°) {}",
+                if ok { "OK" } else { "FAIL" }
+            );
+            if !ok {
+                failures.push(format!(
+                    "S-methyl thioacetate should prefer Z (O=C-S-C ~0°), got {phi_z:.2}°"
+                ));
+            }
+        }
+        check_conj(
+            &mut failures,
+            "styrene",
+            "C=Cc1ccccc1",
+            &ar_to("C"),
+            0.0,
+            25.0,
+        );
+        // 2,2'-bipyridine: verify planar AND N-C-C-N trans (~180°)
+        {
+            let (_, em, conf) = check_conj(
+                &mut failures,
+                "2,2'-bipyridine",
+                "c1ccc(-c2ccccn2)nc1",
+                &ar_ar,
+                0.0,
+                10.0,
+            );
+            let (j, k) = find_bond_by_pred(&em, ar_ar);
+            let n_of = |c: usize, excl: usize| -> usize {
+                em.bonds
+                    .iter()
+                    .find_map(|b| {
+                        let nb = if b.a == c {
+                            Some(b.b)
+                        } else if b.b == c {
+                            Some(b.a)
+                        } else {
+                            None
+                        }?;
+                        (nb != excl && em.elements[nb] == "N").then_some(nb)
+                    })
+                    .unwrap()
+            };
+            let n1 = n_of(j, k);
+            let n2 = n_of(k, j);
+            let phi_nccn = compute_dihedral_deg(
+                conf.atoms[n1].coords_angstrom,
+                conf.atoms[j].coords_angstrom,
+                conf.atoms[k].coords_angstrom,
+                conf.atoms[n2].coords_angstrom,
+            )
+            .unwrap();
+            let ok = phi_nccn.abs() > 170.0;
+            eprintln!(
+                "N1 2,2'-bipyridine N-C-C-N phi={phi_nccn:+7.2}° (target ~180°) {}",
+                if ok { "OK" } else { "FAIL" }
+            );
+            if !ok {
+                failures.push(format!(
+                    "2,2'-bipyridine should prefer trans N-C-C-N (~180°), got {phi_nccn:.2}°"
+                ));
+            }
+        }
+        check_conj(
+            &mut failures,
+            "biphenyl",
+            "c1ccc(-c2ccccc2)cc1",
+            &ar_ar,
+            35.0,
+            55.0,
+        );
+
+        // 3 ortho-crowded negative controls (must stay twisted!)
+        check_conj(
+            &mut failures,
+            "2,6-dimethylanisole",
+            "COc1c(C)cccc1C",
+            &ar_to("O"),
+            55.0,
+            90.0,
+        );
+        check_conj(
+            &mut failures,
+            "2,2'-dimethylbiphenyl",
+            "Cc1ccccc1-c1ccccc1C",
+            &ar_ar,
+            65.0,
+            90.0,
+        );
+        check_conj(
+            &mut failures,
+            "lidocaine",
+            "CCN(CC)CC(=O)Nc1c(C)cccc1C",
+            &ar_to("N"),
+            50.0,
+            90.0,
+        );
+        assert!(failures.is_empty(), "N1 failures:\n{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn n2_symmetry_aware_rmsd_deduplication() {
+        let cfg = ConformerGenConfig {
+            n_conformers: 8,
+            max_attempts: 24,
+            seed: 42,
+            ..Default::default()
+        };
+        let mut failures: Vec<String> = Vec::new();
+
+        let n_eff_of = |confs: &[Conformer3D]| -> f64 {
+            let kt = 0.001_987_204_1 * DEFAULT_TEMPERATURE_K;
+            let ws: Vec<f64> = confs
+                .iter()
+                .map(|c| (-c.energy_kcal_mol / kt).exp())
+                .collect();
+            let s: f64 = ws.iter().sum();
+            let sq: f64 = ws.iter().map(|&w| (w / s).powi(2)).sum();
+            1.0 / sq
+        };
+
+        let min_pairwise_sym_rms = |em: &ExpandedMol, confs: &[Conformer3D], mirror: bool| -> f64 {
+            let perms = heavy_atom_automorphisms(em);
+            let mut min_r = f64::INFINITY;
+            for i in 0..confs.len() {
+                let ci: Vec<f64> = confs[i]
+                    .atoms
+                    .iter()
+                    .flat_map(|a| a.coords_angstrom)
+                    .collect();
+                for conf_j in confs.iter().skip(i + 1) {
+                    let cj: Vec<f64> = conf_j
+                        .atoms
+                        .iter()
+                        .flat_map(|a| {
+                            let [x, y, z] = a.coords_angstrom;
+                            if mirror {
+                                [-x, y, z]
+                            } else {
+                                [x, y, z]
+                            }
+                        })
+                        .collect();
+                    let r = symmetry_aware_kabsch_rmsd(&cj, &ci, &em.heavy_to_3d, &perms);
+                    min_r = min_r.min(r);
+                }
+            }
+            min_r
+        };
+
+        let count_unique_achiral = |em: &ExpandedMol, confs: &[Conformer3D]| -> usize {
+            let perms = heavy_atom_automorphisms(em);
+            let mut reps: Vec<Vec<f64>> = Vec::new();
+            for c in confs {
+                let cc: Vec<f64> = c.atoms.iter().flat_map(|a| a.coords_angstrom).collect();
+                let cm: Vec<f64> = c
+                    .atoms
+                    .iter()
+                    .flat_map(|a| {
+                        [
+                            -a.coords_angstrom[0],
+                            a.coords_angstrom[1],
+                            a.coords_angstrom[2],
+                        ]
+                    })
+                    .collect();
+                let is_enantiomer = reps.iter().any(|r| {
+                    symmetry_aware_kabsch_rmsd(&cc, r, &em.heavy_to_3d, &perms) < 0.05
+                        || symmetry_aware_kabsch_rmsd(&cm, r, &em.heavy_to_3d, &perms) < 0.05
+                });
+                if !is_enantiomer {
+                    reps.push(cc);
+                }
+            }
+            reps.len()
+        };
+
+        // (name, smiles, max_so3_kept_or_none, max_achiral_unique, exact_one)
+        let cases = [
+            (
+                "neopentylbenzene",
+                "CC(C)(C)Cc1ccccc1",
+                Some(1usize),
+                1usize,
+                true,
+            ),
+            (
+                "t-butylcyclohexane",
+                "CC(C)(C)C1CCCCC1",
+                Some(1usize),
+                1usize,
+                true,
+            ),
+            ("anisole", "COc1ccccc1", Some(1usize), 1usize, true),
+            ("triethylamine", "CCN(CC)CC", None, 5usize, false),
+            ("pentane", "CCCCC", Some(6usize), 4usize, false),
+            ("diisopropyl_ether", "CC(C)OC(C)C", None, 5usize, false),
+        ];
+
+        for (name, smi, max_so3, max_achiral, exact_one) in cases {
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg).unwrap();
+            let em = build_expanded_mol(&mol).unwrap();
+            let n_perms = heavy_atom_automorphisms(&em).len();
+            let kept = res.ensemble.conformers.len();
+            let n_achiral = count_unique_achiral(&em, &res.ensemble.conformers);
+            let min_rms = if kept > 1 {
+                min_pairwise_sym_rms(&em, &res.ensemble.conformers, false)
+            } else {
+                f64::INFINITY
+            };
+            let neff = n_eff_of(&res.ensemble.conformers);
+            let no_dups = min_rms >= cfg.rmsd_threshold_a;
+            let ok = if exact_one {
+                kept == 1 && (neff - 1.0).abs() < 1e-6
+            } else {
+                no_dups && n_achiral <= max_achiral && max_so3.is_none_or(|m| kept <= m)
+            };
+            eprintln!(
+                "N2 {name:20} perms={n_perms:3} kept={kept:2} achiral={n_achiral:2} (max_a {max_achiral}) min_rms={min_rms:.3} N_eff={neff:.2} {}",
+                if ok { "OK" } else { "FAIL" }
+            );
+            if !ok {
+                let es: Vec<f64> = res
+                    .ensemble
+                    .conformers
+                    .iter()
+                    .map(|c| c.energy_kcal_mol)
+                    .collect();
+                failures.push(format!(
+                    "{name}: kept={kept}, achiral={n_achiral} (max={max_achiral}), min_rms={min_rms:.4}, perms={n_perms}, N_eff={neff:.2}, es={es:.4?}"
+                ));
+            }
+        }
+
+        // Verify t-butylcyclohexane finds eq + ax at 8 kcal/mol window.
+        // Proper rotation det(R)=+1 keeps the two enantiomeric axial twist-boats (mirror RMS ~0.003 Å) separate -> 3 SO(3), 2 unique achiral (eq + ax).
+        let cfg_8 = ConformerGenConfig {
+            n_conformers: 8,
+            max_attempts: 32,
+            seed: 42,
+            energy_window_kcal_mol: 8.0,
+            ..Default::default()
+        };
+        let (tbu8_mol, tbu8) = generate_conformers_from_smiles("CC(C)(C)C1CCCCC1", &cfg_8).unwrap();
+        let tbu8_em = build_expanded_mol(&tbu8_mol).unwrap();
+        let tbu8_achiral = count_unique_achiral(&tbu8_em, &tbu8.ensemble.conformers);
+        let tbu8_min_rms = min_pairwise_sym_rms(&tbu8_em, &tbu8.ensemble.conformers, false);
+        let tbu8_es: Vec<f64> = tbu8
+            .ensemble
+            .conformers
+            .iter()
+            .map(|c| c.energy_kcal_mol)
+            .collect();
+        eprintln!(
+            "N2 t-BuCy (8 kcal/mol) kept={} achiral={tbu8_achiral} min_rms={tbu8_min_rms:.4} es={tbu8_es:.4?}",
+            tbu8.ensemble.conformers.len(),
+        );
+        if tbu8_achiral != 2 || tbu8_min_rms < cfg_8.rmsd_threshold_a {
+            failures.push(format!(
+                "t-BuCy (8 kcal/mol): achiral={tbu8_achiral} != 2 (kept={}, min_rms={tbu8_min_rms:.4}), es={tbu8_es:.4?}",
+                tbu8.ensemble.conformers.len()
+            ));
+        }
+
+        // Verify mirror-image gauche+/gauche- remain DISTINCT in butane and pentane.
+        let cfg_flex = ConformerGenConfig {
+            n_conformers: 16,
+            max_attempts: 48,
+            seed: 42,
+            ..Default::default()
+        };
+        let (_, but) = generate_conformers_from_smiles("CCCC", &cfg_flex).unwrap();
+        let but_phis: Vec<f64> = but
+            .ensemble
+            .conformers
+            .iter()
+            .map(|c| {
+                compute_dihedral_deg(
+                    c.atoms[0].coords_angstrom,
+                    c.atoms[1].coords_angstrom,
+                    c.atoms[2].coords_angstrom,
+                    c.atoms[3].coords_angstrom,
+                )
+                .unwrap()
+            })
+            .collect();
+        let has_gp = but_phis.iter().any(|&p| (35.0..=85.0).contains(&p));
+        let has_gm = but_phis.iter().any(|&p| (-85.0..=-35.0).contains(&p));
+        eprintln!(
+            "N2 butane kept={} phis={but_phis:.1?} (g+={has_gp}, g-={has_gm})",
+            but_phis.len()
+        );
+        if !(has_gp && has_gm) {
+            failures.push(format!(
+                "butane lost g+/g- mirror-image conformer: {but_phis:?}"
+            ));
+        }
+
+        let (_, pen) = generate_conformers_from_smiles("CCCCC", &cfg_flex).unwrap();
+        let pen_pairs: Vec<(f64, f64)> = pen
+            .ensemble
+            .conformers
+            .iter()
+            .map(|c| {
+                let p1 = compute_dihedral_deg(
+                    c.atoms[0].coords_angstrom,
+                    c.atoms[1].coords_angstrom,
+                    c.atoms[2].coords_angstrom,
+                    c.atoms[3].coords_angstrom,
+                )
+                .unwrap();
+                let p2 = compute_dihedral_deg(
+                    c.atoms[1].coords_angstrom,
+                    c.atoms[2].coords_angstrom,
+                    c.atoms[3].coords_angstrom,
+                    c.atoms[4].coords_angstrom,
+                )
+                .unwrap();
+                (p1, p2)
+            })
+            .collect();
+        let pen_has_pos = pen_pairs.iter().any(|&(p1, p2)| p1 > 35.0 || p2 > 35.0);
+        let pen_has_neg = pen_pairs.iter().any(|&(p1, p2)| p1 < -35.0 || p2 < -35.0);
+        eprintln!(
+            "N2 pentane kept={} pairs={pen_pairs:.1?} (pos={pen_has_pos}, neg={pen_has_neg})",
+            pen_pairs.len()
+        );
+        if !(pen_has_pos && pen_has_neg) {
+            failures.push(format!(
+                "pentane lost g+/g- mirror-image conformer: {pen_pairs:?}"
+            ));
+        }
+
+        // Verify ibuprofen early-exits cleanly with identity at index 0.
+        let (ibu_mol, _) =
+            generate_conformers_from_smiles("CC(C)Cc1ccc([C@@H](C)C(=O)O)cc1", &cfg).unwrap();
+        let ibu_em = build_expanded_mol(&ibu_mol).unwrap();
+        let ibu_perms = heavy_atom_automorphisms(&ibu_em);
+        eprintln!("N2 ibuprofen perms={}", ibu_perms.len());
+        if ibu_perms[0] != (0..ibu_em.heavy_to_3d.len()).collect::<Vec<_>>() {
+            failures.push("ibuprofen perms[0] is not identity".to_string());
+        }
+
+        assert!(failures.is_empty(), "N2 failures:\n{}", failures.join("\n"));
     }
 }
