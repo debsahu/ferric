@@ -16,7 +16,7 @@ Implemented exclusively from peer-reviewed methods and public chemical constants
 - Nocedal, J., *Math. Comp.* **1980**, 35, 773–782 (L-BFGS minimization).
 
 ### 1.2 Capabilities & Interfaces
-- Deterministic seeded (`seed = 42` default across library, CLI, MCP, Python, and GUI) distance-geometry embedding, real CIP ligand ranking (`rank_cip_ligands_full`) for tetrahedral `R`/`S`, 3-coordinate pyramidal `S`/`P` (e.g. sulfoxides, preserving `@`/`@@` in `to_smiles()`), and `E`/`Z` double bonds (incl. oximes and tetrasubstituted alkenes), mandatory post-generation 3D stereo verification (`verify_output_stereo_3d`, dropping mismatches and failing closed if 0 survive), RMS-gradient-converged L-BFGS (`rms_grad <= 0.05 kcal/(mol·Å)`, counting only truly converged attempts), quaternion Kabsch RMSD deduplication, Boltzmann weighting (`298.15 K`, Kish `N_eff`), V2000 `"3D"` header (`cols 20..22`, RDKit `Is3D() == True`), `M  ISO` isotope preservation (`[2H]`/`[3H]`/`[13C]`), automatic `AromaticRing3D` / `AnisotropicGroup3D` detection, and SDF/XYZ export.
+- Deterministic seeded (`seed = 42` default across library, CLI, MCP, Python, and GUI) distance-geometry embedding, real CIP ligand ranking (`rank_cip_ligands_full`) for tetrahedral `R`/`S`, 3-coordinate pyramidal `S`/`P` (e.g. sulfoxides, preserving `@`/`@@` in `to_smiles()`), and `E`/`Z` double bonds (incl. oximes and tetrasubstituted alkenes), mandatory post-generation 3D stereo verification (`verify_output_stereo_3d`, dropping mismatches and failing closed if 0 survive), RMS-gradient-converged L-BFGS (`rms_grad <= 0.05 kcal/(mol·Å)`, counting only truly converged attempts), class-specific 2-fold conjugated planar torsion barriers (with steric relief on *ortho*-substituted systems), symmetry-aware proper-rotation (`SO(3)`, `det(R)=+1`) quaternion Kabsch RMSD deduplication via 1-WL + bounded backtracking heavy-atom graph automorphisms (`MAX_SYMMETRY_AUTOMORPHISMS = 128`, preserving `gauche+`/`gauche-` conformational enantiomers), Boltzmann weighting (`298.15 K`, Kish `N_eff`), V2000 `"3D"` header (`cols 20..22`, RDKit `Is3D() == True`), `M  ISO` isotope preservation (`[2H]`/`[3H]`/`[13C]`), automatic `AromaticRing3D` / `AnisotropicGroup3D` detection, and SDF/XYZ export.
 - `wasm32-unknown-unknown` clean; exposed via:
   - CLI: `ferric conformers` (`--smiles` / `--input`, `--n-conformers`, `--max-attempts` capped `1..=256`, `--seed 42`, `--temp-k`, `--format sdf|xyz|json`, `--out`)
   - Python (`nmr-py`): `generate_conformers(smiles, n_conformers=8, seed=42, temperature_k=298.15, ...)`
@@ -36,7 +36,20 @@ Implemented exclusively from peer-reviewed methods and public chemical constants
 | Methylcyclohexane | axial − equatorial | `+1.4 .. +2.0` | **`+1.414`** | `+1.416` |
 | t-Butylcyclohexane | axial − equatorial | `+4.0 .. +6.0` | **`+5.817`** | `+6.694` |
 
-- **Flexible ensemble diversity (`n_conformers=8, max_attempts=24, seed=42`):** `24/24` converged on all 8 targets (`icosane 8/8`, `dodecane 8/8`, `ibuprofen 8/8` [`44.86 ms` release], `lidocaine 8/8`, `atropine 8/8`, `quinine 6/8`, `penicillin_g 8/8`, `cholesterol 3/8`).
+- **Flexible ensemble diversity (`n_conformers=8, max_attempts=24, seed=42`):** `24/24` converged on all 8 targets (`icosane 8/8`, `dodecane 8/8`, `ibuprofen 8/8` [`42.49 ms` release], `lidocaine 8/8`, `atropine 8/8`, `quinine 6/8`, `penicillin_g 8/8`, `cholesterol 3/8`).
+- **Conjugated planarity & *ortho*-steric controls (`VERDICT_R2` N1, 15 conjugated + 3 controls, all PASS):**
+
+| Molecule | Twist (deg) | Target | Extra / Notes |
+|---|---:|---|---|
+| Phenol / Anisole / Vanillin | `0.03` / `0.02` / `0.05–0.11` | `0–10°` | `kept=1` (`phenol`, `anisole`), `4` (`vanillin`) |
+| Thioanisole / Nitrobenzene / Acetophenone | `0.09` / `0.00` / `0.01` | `0–10°` | `kept=1` each |
+| Methyl benzoate / Benzoic acid | `0.04` / `0.00` | `0–10°` | `kept=1` each |
+| *N,N*-Dimethylaniline / Acetanilide | `10.96` / `11.87` | `0–20°` | `kept=1` / `3` |
+| Methyl vinyl ether / *S*-Methyl thioacetate | `0.04` / `0.28` | `0–15°` / `0–10°` | `s-cis` `0.04°` / `Z` `0.23°` |
+| Styrene / 2,2'-Bipyridine / Biphenyl | `0.43` / `0.04` / `43.99` | `0–25°` / `0–10°` / `35–55°` | `2,2'-bipy` `N-C-C-N` trans `-179.98°` |
+| 2,6-Dimethylanisole / 2,2'-Dimethylbiphenyl / Lidocaine | `89.93` / `85.59` / `60.55` | `55–90°` / `65–90°` / `50–90°` | *ortho*-crowded controls stay twisted |
+
+- **Symmetry-aware `SO(3)` RMSD deduplication (`VERDICT_R2` N2, `n_conformers=8, max_attempts=24, seed=42`):** `neopentylbenzene` `1/1` (`N_eff=1.000`, `12` perms), `t-butylcyclohexane` (`5 kcal`) `1/1` (`N_eff=1.000`, `12` perms; `8 kcal`: `3` `SO(3)` / `2` achiral eq+ax), `anisole` `1/1` (`N_eff=1.000`, `2` perms), `triethylamine` `8` `SO(3)` / `5` achiral (min `GetBestRMS` `0.433 Å`; RDKit `9`), `pentane` `6` `SO(3)` / `4` achiral (`N_eff=2.676`, min `0.500 Å`; RDKit `6`), `diisopropyl ether` `6` `SO(3)` / `4` achiral (min `0.485 Å`; RDKit `2`). True `gauche+`/`gauche-` conformational enantiomers stay distinct (`butane`: `3` confs `[-180.0, -67.7, +67.7]°`; `pentane` `16/48`: `6` confs preserving `(+61.3, +61.3)` and `(-61.4, -61.4)`).
 - **Data-hygiene note (`test_300`):** While `v2` 3D train/val sets have `0` overlap with `test_300_checked`, **3 of the 300 `test_300` molecules appear in the shipped `v0.24.1` 2D/HOSE key list**; note this caveat whenever `2D` `test_300` accuracy is quoted.
 
 ## 2. Per-Atom Unfamiliar-Chemistry Check (`crates/nmr-core/src/chem_analyt/familiarity.rs`, `REQUEST_02`)
