@@ -800,7 +800,7 @@ fn test_nmr_shift_source_uncertainty_and_hose_vs_additivity() {
         assert_eq!(sig.source, ShiftSource::Additivity);
         assert_eq!(sig.sphere_level, 0);
         let base_sd = match sig.familiarity {
-            Some(ref f) if !f.is_familiar => sig.sd_ppm / f64::from(f.sigma_multiplier),
+            Some(ref f) if !f.is_familiar => sig.sd_ppm / f.sigma_multiplier,
             _ => sig.sd_ppm,
         };
         assert!(
@@ -1236,7 +1236,7 @@ fn test_nmr_20_textbook_compounds_literature_regression() {
             assert_eq!(sig.source, ShiftSource::Additivity, "{} 1H source", c.name);
             assert_eq!(sig.sphere_level, 0, "{} 1H sphere_level", c.name);
             let base_sd = match sig.familiarity {
-                Some(ref f) if !f.is_familiar => sig.sd_ppm / f64::from(f.sigma_multiplier),
+                Some(ref f) if !f.is_familiar => sig.sd_ppm / f.sigma_multiplier,
                 _ => sig.sd_ppm,
             };
             assert!(
