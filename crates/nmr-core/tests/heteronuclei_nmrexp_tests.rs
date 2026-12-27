@@ -950,3 +950,96 @@ fn r2_exact_identity_inorganic_rules_calibration_scope_and_solvent_validation() 
         );
     }
 }
+
+#[test]
+fn familiarity_unavailable_never_claims_calibrated_for_supported_heteronuclei() {
+    use nmr_core::chem_analyt::heteronuclei_nmrexp::{
+        assess_hetero_calibration, assess_hetero_calibration_with_warning,
+        NMREXP_CALIBRATED_UNCERTAINTY_LABEL, NMREXP_FAMILIARITY_UNAVAILABLE_LABEL,
+        NMREXP_GNN_SOURCE_TAG, NMREXP_MULTI_ENV_UNCERTAINTY_LABEL,
+    };
+
+    // 19F, 31P, and 29Si with missing familiarity table (familiarity: None) MUST fail closed.
+    for (smi, nuc) in [
+        ("Fc1ccccc1", HeteroNucleus::F19),
+        ("COP(=O)(OC)OC", HeteroNucleus::P31),
+        ("C[Si](C)(C)C", HeteroNucleus::Si29),
+    ] {
+        let mol = AnalytMol::from_smiles(smi).expect("parse SMILES");
+        let atom_idx = mol
+            .atoms
+            .iter()
+            .position(|a| a.element == nuc.element_symbol())
+            .expect("target atom present");
+        let preds = vec![HeteroShiftPrediction {
+            nucleus: nuc,
+            atom_indices: vec![atom_idx],
+            shift_ppm: 0.0,
+            sigma_ppm: 2.0,
+            reference: nuc.reference_standard().to_string(),
+            environment_label: "test".to_string(),
+            h_count: 0,
+            multiplicity: "s".to_string(),
+            couplings: Vec::new(),
+            source: NMREXP_GNN_SOURCE_TAG.to_string(),
+            familiarity: None,
+        }];
+        let (cal, lbl) = assess_hetero_calibration(&mol, &preds, true);
+        assert!(!cal, "{nuc} with familiarity=None must be uncalibrated");
+        assert_eq!(lbl, NMREXP_FAMILIARITY_UNAVAILABLE_LABEL);
+
+        let (cal_w, lbl_w) = assess_hetero_calibration_with_warning(&mol, &preds, true);
+        assert!(!cal_w, "{nuc} with familiarity=None must be uncalibrated");
+        assert_eq!(lbl_w, NMREXP_FAMILIARITY_UNAVAILABLE_LABEL);
+    }
+
+    // Even a multi-env 19F molecule with familiarity=None must flag missing table explicitly.
+    let multi_mol = AnalytMol::from_smiles("FC(F)(F)c1ccc(F)cc1").expect("parse multi-env 19F");
+    let multi_preds: Vec<HeteroShiftPrediction> = multi_mol
+        .atoms
+        .iter()
+        .enumerate()
+        .filter(|(_, a)| a.element == "F")
+        .map(|(i, _)| HeteroShiftPrediction {
+            nucleus: HeteroNucleus::F19,
+            atom_indices: vec![i],
+            shift_ppm: -60.0,
+            sigma_ppm: 2.0,
+            reference: HeteroNucleus::F19.reference_standard().to_string(),
+            environment_label: "test".to_string(),
+            h_count: 0,
+            multiplicity: "s".to_string(),
+            couplings: Vec::new(),
+            source: NMREXP_GNN_SOURCE_TAG.to_string(),
+            familiarity: None,
+        })
+        .collect();
+    let (cal_m, lbl_m) = assess_hetero_calibration(&multi_mol, &multi_preds, true);
+    assert!(!cal_m);
+    assert_eq!(lbl_m, NMREXP_FAMILIARITY_UNAVAILABLE_LABEL);
+    assert_ne!(lbl_m, NMREXP_MULTI_ENV_UNCERTAINTY_LABEL);
+
+    // 11B has no active familiarity check (raw 2σ already >= 95%), so familiarity=None does NOT block it.
+    let b11_mol = AnalytMol::from_smiles("OB(O)c1ccccc1").expect("parse PhB(OH)2");
+    let b_idx = b11_mol
+        .atoms
+        .iter()
+        .position(|a| a.element == "B")
+        .expect("B atom present");
+    let b11_preds = vec![HeteroShiftPrediction {
+        nucleus: HeteroNucleus::B11,
+        atom_indices: vec![b_idx],
+        shift_ppm: 28.0,
+        sigma_ppm: 1.5,
+        reference: HeteroNucleus::B11.reference_standard().to_string(),
+        environment_label: "RB(OH)2".to_string(),
+        h_count: 0,
+        multiplicity: "s".to_string(),
+        couplings: Vec::new(),
+        source: NMREXP_GNN_SOURCE_TAG.to_string(),
+        familiarity: None,
+    }];
+    let (cal_b, lbl_b) = assess_hetero_calibration(&b11_mol, &b11_preds, true);
+    assert!(cal_b, "11B must not be blocked by familiarity=None");
+    assert_eq!(lbl_b, NMREXP_CALIBRATED_UNCERTAINTY_LABEL);
+}

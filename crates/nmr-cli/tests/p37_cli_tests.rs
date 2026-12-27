@@ -324,7 +324,7 @@ fn test_request02_unfamiliar_warnings_in_chem_and_hetero_cli() {
         assert_eq!(tv["uncertainty_calibrated"], false, "{name}");
         let lbl = tv["uncertainty_label"].as_str().unwrap_or("");
         assert!(
-            lbl.contains("unavailable"),
+            lbl.contains("no familiarity check") && !lbl.contains("unavailable"),
             "{name}: unexpected uncertainty_label='{lbl}'"
         );
     }

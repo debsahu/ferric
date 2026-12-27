@@ -760,7 +760,7 @@ fn predict_small_molecule_shifts(
             "unfamiliar chemistry warning (uncertainty widened, not calibrated)",
         )
     } else if !has_fam_data {
-        (false, "familiarity check unavailable")
+        (false, "no familiarity check for 1H/13C (disabled)")
     } else {
         (true, "within training environment support")
     };

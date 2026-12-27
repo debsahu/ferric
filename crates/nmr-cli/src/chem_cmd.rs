@@ -605,7 +605,7 @@ pub fn run_chem_cli(args: &[String]) -> Result<(), String> {
             "unfamiliar chemistry warning (uncertainty widened, not calibrated)",
         )
     } else if !has_familiarity_data {
-        (false, "familiarity check unavailable")
+        (false, "no familiarity check for 1H/13C (disabled)")
     } else {
         (true, "within training environment support")
     };

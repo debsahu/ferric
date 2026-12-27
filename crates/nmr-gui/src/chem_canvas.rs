@@ -4354,7 +4354,17 @@ impl ChemDrawPanel {
                         }
 
                         ui.label(egui::RichText::new("3D Conformers").strong().size(11.0));
-                        if ui.button("Generate 3D Conformers (SDF/XYZ)").clicked() {
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::Button::new(
+                                    egui::RichText::new("Generate 3D Conformers (SDF/XYZ)")
+                                        .size(11.0),
+                                )
+                                .wrap(),
+                            )
+                            .clicked()
+                        {
                             self.generate_3d_conformers();
                         }
                         if let Some(ref summary) = self.conformer_summary {
@@ -6253,5 +6263,72 @@ mod tests {
         assert!(panel.conformer_summary.is_some());
         panel.set_scene(RenderScene::new());
         assert!(panel.conformer_summary.is_none());
+    }
+
+    #[test]
+    fn inspector_generate_conformers_button_does_not_clip_at_1440x900() {
+        let mut panel = ChemDrawPanel::new_ethyl_2_acetoxybenzoate_demo();
+        panel.show_right_drawer = true;
+
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1440.0, 900.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        panel.ui(ui);
+                    });
+                },
+            );
+            out.textures_delta.clear();
+        }
+
+        let mut btn_hits: Vec<(egui::Rect, egui::Rect)> = Vec::new();
+        fn walk(
+            shape: &egui::epaint::Shape,
+            clip: egui::Rect,
+            hits: &mut Vec<(egui::Rect, egui::Rect)>,
+        ) {
+            match shape {
+                egui::epaint::Shape::Text(t) => {
+                    if t.galley
+                        .job
+                        .text
+                        .contains("Generate 3D Conformers (SDF/XYZ)")
+                    {
+                        let r = t.galley.rect.translate(t.pos.to_vec2());
+                        hits.push((r, clip));
+                    }
+                }
+                egui::epaint::Shape::Vec(v) => {
+                    for s in v {
+                        walk(s, clip, hits);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for cs in &out.shapes {
+            walk(&cs.shape, cs.clip_rect, &mut btn_hits);
+        }
+        assert!(
+            !btn_hits.is_empty(),
+            "expected 'Generate 3D Conformers (SDF/XYZ)' button text to be painted at 1440x900"
+        );
+        for (text_rect, clip_rect) in btn_hits {
+            assert!(
+                text_rect.right() <= clip_rect.right() + 0.5,
+                "conformer button text clipped on right: text_rect={text_rect:?}, clip_rect={clip_rect:?}"
+            );
+            assert!(
+                text_rect.right() <= viewport.right() + 0.5,
+                "conformer button text overflowed viewport: text_rect={text_rect:?}, viewport={viewport:?}"
+            );
+        }
     }
 }

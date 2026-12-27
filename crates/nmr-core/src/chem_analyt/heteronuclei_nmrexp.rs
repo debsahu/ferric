@@ -81,6 +81,11 @@ pub const NMREXP_RULE_UNCERTAINTY_LABEL: &str = "literature-estimate ±σ (uncal
 pub const NMREXP_UNFAMILIAR_UNCERTAINTY_LABEL: &str =
     "unfamiliar chemistry warning: widened ±σ (uncalibrated; atom environment outside training support)";
 
+/// Honest label emitted when a heteronucleus with familiarity support (`19F`, `31P`, `29Si`)
+/// lacks a loaded familiarity table (e.g. failed browser download or non-embedded build).
+pub const NMREXP_FAMILIARITY_UNAVAILABLE_LABEL: &str =
+    "familiarity check unavailable (uncalibrated; familiarity table not loaded)";
+
 /// Predictor engine selector for heteronuclear chemical-shift evaluation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum HeteroPredictorMode {
@@ -169,6 +174,15 @@ pub fn assess_hetero_calibration(
         .any(|p| p.familiarity.as_ref().is_some_and(|f| !f.is_familiar))
     {
         return (false, NMREXP_UNFAMILIAR_UNCERTAINTY_LABEL);
+    }
+    if predictions.iter().any(|p| {
+        p.familiarity.is_none()
+            && matches!(
+                p.nucleus,
+                HeteroNucleus::F19 | HeteroNucleus::P31 | HeteroNucleus::Si29
+            )
+    }) {
+        return (false, NMREXP_FAMILIARITY_UNAVAILABLE_LABEL);
     }
     let env = perceive_topological_env(mol);
     for nuc in HeteroNucleus::ALL {
