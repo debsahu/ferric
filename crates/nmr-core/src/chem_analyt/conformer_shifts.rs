@@ -176,6 +176,8 @@ pub struct Atom3D {
     pub atom_index: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub formal_charge: Option<i8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub isotope: Option<u16>,
 }
 
 impl Atom3D {
@@ -185,11 +187,17 @@ impl Atom3D {
             coords_angstrom,
             atom_index,
             formal_charge: None,
+            isotope: None,
         }
     }
 
     pub fn with_formal_charge(mut self, charge: i8) -> Self {
         self.formal_charge = Some(charge);
+        self
+    }
+
+    pub fn with_isotope(mut self, isotope: u16) -> Self {
+        self.isotope = Some(isotope);
         self
     }
 

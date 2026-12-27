@@ -176,6 +176,7 @@ pub struct PerceivedStereo {
 
 pub const SMILES_BRACKET_H_SENTINEL: usize = usize::MAX;
 const SMILES_RING_SLOT_SENTINEL: usize = usize::MAX - 1;
+pub(crate) const SMILES_LONE_PAIR_SENTINEL: usize = usize::MAX - 2;
 
 pub fn normalize_element_symbol(raw: &str) -> String {
     let trimmed = raw.trim();
@@ -530,6 +531,122 @@ pub(crate) fn validate_standard_neutral_valence_analyt(mol: &AnalytMol) -> Resul
         }
     }
     Ok(())
+}
+
+/// Returns true if `idx` is a 3-coordinate pyramidal stereogenic heteroatom bearing a
+/// non-bonding lone pair (e.g., sulfoxides `R-S(=O)-R'`, sulfonium ions, pyramidal phosphines).
+pub(crate) fn is_pyramidal_lone_pair_center(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    idx: usize,
+) -> bool {
+    let Some(atom) = mol.atoms.get(idx) else {
+        return false;
+    };
+    if !matches!(atom.element.as_str(), "S" | "Se" | "Te" | "P" | "As") {
+        return false;
+    }
+    if adj[idx].len() != 3 || mol.implicit_h_count(idx) != 0 {
+        return false;
+    }
+    !adj[idx].iter().any(|&(_, bi)| mol.bonds[bi].aromatic)
+}
+
+/// Returns true if `idx` is a doubly bonded nitrogen with one single-bonded substituent and
+/// no implicit hydrogen (oxime `C=N-OH`, imine `C=N-R`, hydrazone), where a lone pair acts as
+/// the lowest-priority (`Z = 0`) CIP substituent.
+pub(crate) fn is_double_bond_lone_pair_n(
+    mol: &AnalytMol,
+    adj: &[Vec<(usize, usize)>],
+    idx: usize,
+) -> bool {
+    let Some(atom) = mol.atoms.get(idx) else {
+        return false;
+    };
+    atom.element == "N" && adj[idx].len() == 2 && mol.implicit_h_count(idx) == 0
+}
+
+/// Return the neighbor indices of tetrahedral (4-coord) or pyramidal lone-pair (3-coord S/P/Se/Te/As)
+/// atom `center`, ordered from highest CIP priority (`index 0`) to lowest (`index 3`).
+///
+/// Implicit hydrogen is represented by [`SMILES_BRACKET_H_SENTINEL`] and a pyramidal lone pair by
+/// [`SMILES_LONE_PAIR_SENTINEL`]. Returns `None` if `center` is not a supported stereocenter or
+/// has an unresolvable CIP tie.
+pub(crate) fn cip_ranked_neighbors(
+    mol: &AnalytMol,
+    center: usize,
+    perceived: &PerceivedStereo,
+) -> Option<Vec<usize>> {
+    if center >= mol.atoms.len() {
+        return None;
+    }
+    let adj = mol.adjacency();
+    let nbs: Vec<usize> = adj[center].iter().map(|&(v, _)| v).collect();
+    let ih = mol.implicit_h_count(center) as usize;
+    let mut ligand_ids: Vec<usize> = if nbs.len() + ih == 4 && (nbs.len() == 3 || nbs.len() == 4) {
+        let mut l = nbs;
+        if l.len() == 3 {
+            l.push(SMILES_BRACKET_H_SENTINEL);
+        }
+        l
+    } else if is_pyramidal_lone_pair_center(mol, &adj, center) {
+        let mut l = nbs;
+        l.push(SMILES_LONE_PAIR_SENTINEL);
+        l
+    } else {
+        return None;
+    };
+    let (prios, _) = rank_cip_ligands_full(mol, &adj, center, &ligand_ids, perceived, true)?;
+    let mut ordered = vec![0usize; ligand_ids.len()];
+    for (i, &rank) in prios.iter().enumerate() {
+        ordered[rank] = ligand_ids[i];
+    }
+    let _ = &mut ligand_ids;
+    Some(ordered)
+}
+
+/// Return the highest-CIP-priority substituent `(u_hi, v_hi)` on each end of non-aromatic double
+/// bond `bond_idx` (supporting alkenes, tetrasubstituted alkenes, imines, and oximes `C=N-OH`).
+///
+/// Implicit hydrogen is represented by [`SMILES_BRACKET_H_SENTINEL`]. A nitrogen lone pair on an
+/// oxime/imine is modeled as `Z = 0` so the real substituent is always selected. Returns `None`
+/// if either end has a CIP tie or invalid valence.
+pub(crate) fn cip_top_double_bond_substituents(
+    mol: &AnalytMol,
+    bond_idx: usize,
+    perceived: &PerceivedStereo,
+) -> Option<(usize, usize)> {
+    let b = mol.bonds.get(bond_idx)?;
+    if b.order != 2 || b.aromatic {
+        return None;
+    }
+    let adj = mol.adjacency();
+    let u = b.a;
+    let v = b.b;
+    let mut u_ligs: Vec<usize> = adj[u].iter().map(|&(x, _)| x).filter(|&x| x != v).collect();
+    let mut v_ligs: Vec<usize> = adj[v].iter().map(|&(x, _)| x).filter(|&x| x != u).collect();
+    if u_ligs.len() == 1 {
+        if mol.implicit_h_count(u) > 0 {
+            u_ligs.push(SMILES_BRACKET_H_SENTINEL);
+        } else if is_double_bond_lone_pair_n(mol, &adj, u) {
+            u_ligs.push(SMILES_LONE_PAIR_SENTINEL);
+        }
+    }
+    if v_ligs.len() == 1 {
+        if mol.implicit_h_count(v) > 0 {
+            v_ligs.push(SMILES_BRACKET_H_SENTINEL);
+        } else if is_double_bond_lone_pair_n(mol, &adj, v) {
+            v_ligs.push(SMILES_LONE_PAIR_SENTINEL);
+        }
+    }
+    if u_ligs.len() != 2 || v_ligs.len() != 2 {
+        return None;
+    }
+    let (u_prios, _) = rank_cip_ligands_full(mol, &adj, u, &u_ligs, perceived, true)?;
+    let (v_prios, _) = rank_cip_ligands_full(mol, &adj, v, &v_ligs, perceived, true)?;
+    let u_hi = u_ligs[u_prios.iter().position(|&p| p == 0)?];
+    let v_hi = v_ligs[v_prios.iter().position(|&p| p == 0)?];
+    Some((u_hi, v_hi))
 }
 
 fn is_protium_atom(atom: &AnalytAtom) -> bool {
@@ -1717,23 +1834,27 @@ impl AnalytMol {
             let allow_rule45 = pass >= 1;
             let mut changed = false;
 
-            // 1. Tetrahedral stereocenters.
+            // 1. Tetrahedral stereocenters and 3-coordinate pyramidal S/P/Se/Te/As centers.
             for center in 0..n {
                 if stereo.atom_rs.contains_key(&center) {
                     continue;
                 }
                 let atom = &self.atoms[center];
-                if adj[center].len() + self.implicit_h_count(center) as usize != 4 {
-                    continue;
-                }
                 let nbs: Vec<usize> = adj[center].iter().map(|&(v, _)| v).collect();
-                if nbs.len() < 3 || nbs.len() > 4 {
-                    continue;
-                }
-                let has_implicit_h = nbs.len() == 3;
+                let ih = self.implicit_h_count(center) as usize;
+                let (has_implicit_h, has_lone_pair) =
+                    if nbs.len() + ih == 4 && (nbs.len() == 3 || nbs.len() == 4) {
+                        (nbs.len() == 3, false)
+                    } else if is_pyramidal_lone_pair_center(self, &adj, center) {
+                        (false, true)
+                    } else {
+                        continue;
+                    };
                 let mut ligand_ids: Vec<usize> = nbs;
                 if has_implicit_h {
                     ligand_ids.push(SMILES_BRACKET_H_SENTINEL);
+                } else if has_lone_pair {
+                    ligand_ids.push(SMILES_LONE_PAIR_SENTINEL);
                 }
                 let Some((prios, is_pseudo)) =
                     rank_cip_ligands_full(self, &adj, center, &ligand_ids, &stereo, allow_rule45)
@@ -1747,6 +1868,8 @@ impl AnalytMol {
                         let mut ordered = atom.smiles_neighbor_order.clone();
                         if has_implicit_h && !ordered.contains(&SMILES_BRACKET_H_SENTINEL) {
                             ordered.push(SMILES_BRACKET_H_SENTINEL);
+                        } else if has_lone_pair && !ordered.contains(&SMILES_LONE_PAIR_SENTINEL) {
+                            ordered.push(SMILES_LONE_PAIR_SENTINEL);
                         }
                         ordered.retain(|x| ligand_ids.contains(x));
                         if ordered.len() != 4 {
@@ -1777,7 +1900,7 @@ impl AnalytMol {
                 }
             }
 
-            // 2. Double-bond (E)/(Z) stereochemistry.
+            // 2. Double-bond (E)/(Z) stereochemistry (including oximes/imines C=N-X).
             for (bi, b) in self.bonds.iter().enumerate() {
                 if stereo.bond_ez.contains_key(&bi) || b.order != 2 || b.aromatic {
                     continue;
@@ -1795,12 +1918,20 @@ impl AnalytMol {
                     continue;
                 }
                 let mut u_ligs = u_nbs;
-                if u_ligs.len() == 1 && self.implicit_h_count(u) > 0 {
-                    u_ligs.push(SMILES_BRACKET_H_SENTINEL);
+                if u_ligs.len() == 1 {
+                    if self.implicit_h_count(u) > 0 {
+                        u_ligs.push(SMILES_BRACKET_H_SENTINEL);
+                    } else if is_double_bond_lone_pair_n(self, &adj, u) {
+                        u_ligs.push(SMILES_LONE_PAIR_SENTINEL);
+                    }
                 }
                 let mut v_ligs = v_nbs;
-                if v_ligs.len() == 1 && self.implicit_h_count(v) > 0 {
-                    v_ligs.push(SMILES_BRACKET_H_SENTINEL);
+                if v_ligs.len() == 1 {
+                    if self.implicit_h_count(v) > 0 {
+                        v_ligs.push(SMILES_BRACKET_H_SENTINEL);
+                    } else if is_double_bond_lone_pair_n(self, &adj, v) {
+                        v_ligs.push(SMILES_LONE_PAIR_SENTINEL);
+                    }
                 }
                 if u_ligs.len() != 2 || v_ligs.len() != 2 {
                     continue;
@@ -2559,6 +2690,10 @@ fn emitted_stereo_tag_for_atom(
     for &(v, _) in children_u {
         emitted.push(v);
     }
+    let has_lp = is_pyramidal_lone_pair_center(mol, adj, u);
+    if has_lp && emitted.len() == 3 {
+        emitted.push(SMILES_LONE_PAIR_SENTINEL);
+    }
     if emitted.len() != 4 {
         return AtomStereoTag::None;
     }
@@ -2571,6 +2706,8 @@ fn emitted_stereo_tag_for_atom(
         let mut orig = mol.atoms[u].smiles_neighbor_order.clone();
         if h == 1 && !orig.contains(&SMILES_BRACKET_H_SENTINEL) {
             orig.push(SMILES_BRACKET_H_SENTINEL);
+        } else if has_lp && !orig.contains(&SMILES_LONE_PAIR_SENTINEL) {
+            orig.push(SMILES_LONE_PAIR_SENTINEL);
         }
         orig.retain(|x| emitted.contains(x));
         if orig.len() == 4 {
@@ -2590,9 +2727,11 @@ fn emitted_stereo_tag_for_atom(
     }
     // Path 2: derive @ / @@ directly from perceived/explicit CIP R/S configuration.
     if let Some(&rs) = perceived_stereo.atom_rs.get(&u) {
-        if let Some(prios) = rank_cip_ligands(mol, adj, u, &emitted) {
+        if let Some((prios, _)) =
+            rank_cip_ligands_full(mol, adj, u, &emitted, perceived_stereo, true)
+        {
             let parity = permutation_parity(&prios);
-            let is_r = rs == 'R';
+            let is_r = matches!(rs, 'R' | 'r');
             let cw = is_r ^ parity;
             return if cw {
                 AtomStereoTag::TetrahedralCw
@@ -2836,6 +2975,17 @@ fn make_h_leaf(root_dist: usize) -> DigraphNode {
     }
 }
 
+fn make_lone_pair_leaf(root_dist: usize) -> DigraphNode {
+    DigraphNode {
+        orig_atom: None,
+        z: 0,
+        mass: 0,
+        root_dist,
+        is_dup: false,
+        children: Vec::new(),
+    }
+}
+
 fn build_cip_digraph(
     mol: &AnalytMol,
     adj: &[Vec<(usize, usize)>],
@@ -3043,6 +3193,8 @@ fn compute_aux_rs(
         .map(|&lid| {
             if lid == SMILES_BRACKET_H_SENTINEL {
                 make_h_leaf(1)
+            } else if lid == SMILES_LONE_PAIR_SENTINEL {
+                make_lone_pair_leaf(1)
             } else {
                 let mut budget = 256usize;
                 let mut path = vec![u, lid];
@@ -3054,8 +3206,8 @@ fn compute_aux_rs(
         })
         .collect();
     let cmp_aux = |i: usize, j: usize| -> std::cmp::Ordering {
-        let ai = ligs[i] == anchor_parent.unwrap_or(usize::MAX - 2);
-        let aj = ligs[j] == anchor_parent.unwrap_or(usize::MAX - 2);
+        let ai = ligs[i] == anchor_parent.unwrap_or(usize::MAX - 3);
+        let aj = ligs[j] == anchor_parent.unwrap_or(usize::MAX - 3);
         if ai != aj {
             return aj.cmp(&ai);
         }
@@ -3166,6 +3318,8 @@ fn rank_cip_ligands_full(
         .map(|&lid| {
             if lid == SMILES_BRACKET_H_SENTINEL {
                 make_h_leaf(1)
+            } else if lid == SMILES_LONE_PAIR_SENTINEL {
+                make_lone_pair_leaf(1)
             } else {
                 let mut budget = MAX_CIP_NODES;
                 let mut path = vec![center, lid];
@@ -3275,20 +3429,32 @@ fn perceive_rs_from_2d_wedges(
     for (i, &lid) in ligands.iter().enumerate() {
         if lid == wlig {
             w_rank = prios[i];
-        } else if lid != SMILES_BRACKET_H_SENTINEL {
+        } else if lid != SMILES_BRACKET_H_SENTINEL && lid != SMILES_LONE_PAIR_SENTINEL {
             let ang = (mol.atoms[lid].y - cy).atan2(mol.atoms[lid].x - cx);
             plane.push((prios[i], ang));
         }
     }
-    if plane.len() == 2 && ligands.contains(&SMILES_BRACKET_H_SENTINEL) {
-        // Place implicit H opposite the bisector of the two planar ligands.
-        let h_rank = prios[ligands
-            .iter()
-            .position(|&x| x == SMILES_BRACKET_H_SENTINEL)
-            .unwrap()];
-        let mx = (mol.atoms[ligands[0]].x - cx) + (mol.atoms[ligands[1]].x - cx);
-        let my = (mol.atoms[ligands[0]].y - cy) + (mol.atoms[ligands[1]].y - cy);
-        plane.push((h_rank, (-my).atan2(-mx)));
+    let ghost_sentinel = if ligands.contains(&SMILES_BRACKET_H_SENTINEL) {
+        Some(SMILES_BRACKET_H_SENTINEL)
+    } else if ligands.contains(&SMILES_LONE_PAIR_SENTINEL) {
+        Some(SMILES_LONE_PAIR_SENTINEL)
+    } else {
+        None
+    };
+    if plane.len() == 2 {
+        if let Some(gs) = ghost_sentinel {
+            // Place implicit H or lone pair opposite the bisector of the two planar ligands.
+            let g_rank = prios[ligands.iter().position(|&x| x == gs).unwrap()];
+            let mut mx = 0.0;
+            let mut my = 0.0;
+            for &lid in ligands {
+                if lid != wlig && lid != gs {
+                    mx += mol.atoms[lid].x - cx;
+                    my += mol.atoms[lid].y - cy;
+                }
+            }
+            plane.push((g_rank, (-my).atan2(-mx)));
+        }
     }
     if plane.len() != 3 {
         return None;
@@ -3303,7 +3469,7 @@ fn perceive_rs_from_2d_wedges(
             let dy = mol.atoms[lid].y - cy;
             let l = dx.hypot(dy).max(1e-6);
             (dx / l, dy / l, if is_up { 0.8 } else { -0.8 })
-        } else if lid == SMILES_BRACKET_H_SENTINEL {
+        } else if lid == SMILES_BRACKET_H_SENTINEL || lid == SMILES_LONE_PAIR_SENTINEL {
             let p_ang = plane.iter().find(|&&(pr, _)| pr == r).unwrap().1;
             (p_ang.cos(), p_ang.sin(), 0.0)
         } else {
