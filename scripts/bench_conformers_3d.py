@@ -14,8 +14,10 @@ import math
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
+import numpy as np
 from rdkit import Chem
 from rdkit.Chem import AllChem, rdMolAlign, rdMolTransforms
 
@@ -838,6 +840,176 @@ def bench_q1_q2_q3(ferric_bin: str) -> dict:
     return {"all_ok": q1_ok and q2_ok and q3_ok, "q1": q1_rows, "q2": q2_rows, "q3": q3_rows}
 
 
+def bench_s1_natural_products_n1(ferric_bin: str) -> dict:
+    """Verify R6 S1: n=1 stereocentre preservation on PubChem natural products, macrolactone, and cages."""
+    natural_products = [
+        ("oleanolic_acid", "C[C@]12CC[C@@H](C([C@@H]1CC[C@@]3([C@@H]2CC=C4[C@]3(CC[C@@]5([C@H]4CC(CC5)(C)C)C(=O)O)C)C)(C)C)O"),
+        ("ursolic_acid", "C[C@@H]1CC[C@@]2(CC[C@@]3(C(=CC[C@H]4[C@]3(CC[C@@H]5[C@@]4(CC[C@@H](C5(C)C)O)C)C)[C@@H]2[C@H]1C)C)C(=O)O"),
+        ("betulin", "CC(=C)[C@@H]1CC[C@]2([C@H]1[C@H]3CC[C@@H]4[C@]5(CC[C@@H](C([C@@H]5CC[C@]4([C@@]3(CC2)C)C)(C)C)O)C)CO"),
+        ("lupeol", "CC(=C)[C@@H]1CC[C@]2([C@H]1[C@H]3CC[C@@H]4[C@]5(CC[C@@H](C([C@@H]5CC[C@]4([C@@]3(CC2)C)C)(C)C)O)C)C"),
+        ("erythromycin", "CC[C@@H]1[C@@]([C@@H]([C@H](C(=O)[C@@H](C[C@@]([C@@H]([C@H]([C@@H]([C@H](C(=O)O1)C)O[C@H]2C[C@@]([C@H]([C@@H](O2)C)O)(C)OC)C)O[C@H]3[C@@H]([C@H](C[C@H](O3)C)N(C)C)O)(C)O)C)C)O)(C)O"),
+        ("reserpine", "CO[C@H]1[C@@H](C[C@@H]2CN3CCC4=C([C@H]3C[C@@H]2[C@@H]1C(=O)OC)NC5=C4C=CC(=C5)OC)OC(=O)C6=CC(=C(C(=C6)OC)OC)OC"),
+    ]
+    cages = [
+        ("quadricyclane", "C1C2C3C4C2C1C34"),
+        ("methyl_quadricyclane", "C[C@@]12[C@H]3[C@@H]4[C@H]2[C@H]1[C@@H]34"),
+        ("quadricyclane_acid", "O=C(O)[C@]12[C@@H]3C[C@H]4[C@@H]1[C@@H]3[C@H]24"),
+        ("cubane", "C12C3C4C1C5C2C3C45"),
+        ("prismane", "C12C3C1C4C2C34"),
+        ("camphor", "CC1(C)[C@@H]2CC[C@@]1(C)C(=O)C2"),
+    ]
+    seeds16 = [42] + list(range(1, 16))
+    seeds8 = [42, 1, 2, 3, 4, 5, 6, 7]
+
+    def _iso_can(smi: str) -> str:
+        m = Chem.MolFromSmiles(smi)
+        assert m is not None
+        return Chem.MolToSmiles(m, isomericSmiles=True)
+
+    def _min_bary(mol: Chem.Mol) -> float:
+        conf = mol.GetConformer()
+        worst = 10.0
+        for a in mol.GetAtoms():
+            if a.GetDegree() == 4 and a.GetHybridization() == Chem.HybridizationType.SP3:
+                pc = np.array(conf.GetAtomPosition(a.GetIdx()))
+                nbs = [np.array(conf.GetAtomPosition(nb.GetIdx())) for nb in a.GetNeighbors()]
+                p0, p1, p2, p3 = nbs
+                v_tot = float(np.dot(np.cross(p2 - p1, p3 - p1), p0 - p1))
+                if abs(v_tot) < 1e-6:
+                    return -999.0
+                v = [p - pc for p in nbs]
+                ts = [
+                    float(np.dot(v[1], np.cross(v[3], v[2]))),
+                    float(np.dot(v[0], np.cross(v[2], v[3]))),
+                    float(np.dot(v[0], np.cross(v[3], v[1]))),
+                    float(np.dot(v[0], np.cross(v[1], v[2]))),
+                ]
+                worst = min(worst, *(t / v_tot for t in ts))
+        return worst
+
+    np_rows = []
+    all_ok = True
+    for name, smi in natural_products:
+        exp = _iso_can(smi)
+        wrong = 0
+        errs = 0
+        min_b = 10.0
+        times_ms = []
+        for seed in seeds16:
+            t0 = time.perf_counter()
+            proc = subprocess.run(
+                [ferric_bin, "conformers", "--smiles", smi, "--n-conformers", "1", "--seed", str(seed), "--format", "sdf"],
+                capture_output=True, text=True,
+            )
+            times_ms.append((time.perf_counter() - t0) * 1000.0)
+            if proc.returncode != 0:
+                errs += 1
+                continue
+            mols = load_sdf_mols(proc.stdout)
+            if not mols:
+                errs += 1
+                continue
+            m = mols[0]
+            min_b = min(min_b, _min_bary(m))
+            Chem.AssignStereochemistryFrom3D(m)
+            got = Chem.MolToSmiles(Chem.RemoveHs(m), isomericSmiles=True)
+            if got != exp:
+                wrong += 1
+        ok = wrong == 0 and errs == 0
+        all_ok = all_ok and ok
+        np_rows.append(
+            {
+                "name": name,
+                "wrong": wrong,
+                "errors": errs,
+                "seeds": len(seeds16),
+                "min_bary": round(min_b, 3),
+                "avg_ms": round(float(np.mean(times_ms)), 1),
+                "max_ms": round(float(np.max(times_ms)), 1),
+                "ok": ok,
+            }
+        )
+
+    # Smaller macrolactone at n=1, max_attempts=8.
+    macro_smi = "[C@H]1(C(=O)O[C@@H]2[C@]([C@H]1O)(C)O[C@H]([C@H](OC(/C=C/[C@H](CCCC)O)=O)[C@H]2C)C)C"
+    macro_exp = _iso_can(macro_smi)
+    macro_wrong = 0
+    macro_errs = 0
+    macro_min_b = 10.0
+    for seed in seeds8:
+        proc = subprocess.run(
+            [ferric_bin, "conformers", "--smiles", macro_smi, "--n-conformers", "1", "--max-attempts", "8", "--seed", str(seed), "--format", "sdf"],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            macro_errs += 1
+            continue
+        mols = load_sdf_mols(proc.stdout)
+        if not mols:
+            macro_errs += 1
+            continue
+        m = mols[0]
+        macro_min_b = min(macro_min_b, _min_bary(m))
+        Chem.AssignStereochemistryFrom3D(m)
+        if Chem.MolToSmiles(Chem.RemoveHs(m), isomericSmiles=True) != macro_exp:
+            macro_wrong += 1
+    macro_ok = macro_wrong == 0 and macro_errs == 0
+    all_ok = all_ok and macro_ok
+
+    cage_rows = []
+    for name, smi in cages:
+        has_input_stereo = "@" in smi
+        exp = _iso_can(smi)
+        exp_conn = Chem.MolToSmiles(Chem.MolFromSmiles(smi), isomericSmiles=False)
+        proc = subprocess.run(
+            [ferric_bin, "conformers", "--smiles", smi, "--n-conformers", "1", "--seed", "42", "--format", "sdf"],
+            capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            all_ok = False
+            cage_rows.append({"name": name, "ok": False, "error": proc.stderr.strip()})
+            continue
+        mols = load_sdf_mols(proc.stdout)
+        if not mols:
+            all_ok = False
+            cage_rows.append({"name": name, "ok": False, "error": "no conformers"})
+            continue
+        m = mols[0]
+        mb = _min_bary(m)
+        Chem.AssignStereochemistryFrom3D(m)
+        m_no_h = Chem.RemoveHs(m)
+        if has_input_stereo:
+            got = Chem.MolToSmiles(m_no_h, isomericSmiles=True)
+            ok = got == exp and mb >= -0.18
+        else:
+            got_conn = Chem.MolToSmiles(m_no_h, isomericSmiles=False)
+            ok = got_conn == exp_conn and mb >= -0.18
+        all_ok = all_ok and ok
+        cage_rows.append({"name": name, "min_bary": round(mb, 3), "has_input_stereo": has_input_stereo, "ok": ok})
+
+    # Minor parser check: chem info rejects contradictory ring-closure tags.
+    ci_proc = subprocess.run(
+        [ferric_bin, "chem", "info", "--smiles", "C/1=C/CCCCCC/1", "--json"],
+        capture_output=True, text=True,
+    )
+    ci_reject_ok = ci_proc.returncode != 0
+    all_ok = all_ok and ci_reject_ok
+
+    return {
+        "all_ok": all_ok,
+        "natural_products_n1": np_rows,
+        "small_macrolactone_8att": {
+            "wrong": macro_wrong,
+            "errors": macro_errs,
+            "seeds": len(seeds8),
+            "min_bary": round(macro_min_b, 3),
+            "ok": macro_ok,
+        },
+        "strained_cages": cage_rows,
+        "chem_info_rejects_contradictory_ring_tags": ci_reject_ok,
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ferric", default="target/release/ferric", help="Path to ferric binary")
@@ -853,6 +1025,7 @@ def main() -> int:
     n2 = bench_n2_symmetry_dedup(args.ferric)
     p1 = bench_p1_conjugation_limits(args.ferric)
     q123 = bench_q1_q2_q3(args.ferric)
+    s1 = bench_s1_natural_products_n1(args.ferric)
 
     report = {
         "geometry_is3d": geom,
@@ -864,6 +1037,7 @@ def main() -> int:
         "n2_symmetry_dedup": n2,
         "p1_conjugation_limits": p1,
         "q1_q2_q3": q123,
+        "s1_natural_products_n1": s1,
     }
     print(json.dumps(report, indent=2))
     if args.json_out is not None:
@@ -878,6 +1052,7 @@ def main() -> int:
         or not n2["all_ok"]
         or not p1["all_ok"]
         or not q123["all_ok"]
+        or not s1["all_ok"]
     )
     return 1 if failed else 0
 

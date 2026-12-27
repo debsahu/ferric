@@ -219,6 +219,8 @@ const MAX_SYMMETRY_AUTOMORPHISMS: usize = 128;
 
 #[derive(Clone, Debug)]
 struct ChiralConstraint {
+    /// Index of the central atom in 3D coordinates.
+    center: usize,
     /// Ordered 4 points `[p0, p1, p2, p3]` such that `sign * V(p0,p1,p2,p3) > 0`.
     /// For 3-coordinate pyramidal centers (sulfoxides, phosphines), `p3` is the center atom
     /// (since `V(p0,p1,p2,p_lp) == 4 * V(p0,p1,p2,p_c)` for `p_lp = 4*p_c - p0 - p1 - p2`).
@@ -226,6 +228,8 @@ struct ChiralConstraint {
     /// `+1.0` for CCW (`@` / `S`), `-1.0` for CW (`@@` / `R`).
     target_sign: f64,
     min_volume: f64,
+    /// `true` for 3-coordinate pyramidal centers (sulfoxides, phosphines) whose 4th point is the lone pair.
+    is_pyramidal: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -282,6 +286,8 @@ struct ExpandedMol {
     torsions: Vec<TorsionTerm>,
     impropers: Vec<ImproperTerm>,
     chirals: Vec<ChiralConstraint>,
+    /// All 4-coordinate sp3 centers `(center_3d, [nb0, nb1, nb2, nb3])`, stereocenter or not.
+    tet_sp3_centers: Vec<(usize, [usize; 4])>,
     ez_bonds: Vec<DoubleBondStereo>,
     stereo_expect: StereoExpectation3D,
     nb_pairs: Vec<NonBondedPair>,
@@ -451,7 +457,8 @@ pub fn generate_conformers(
         }
         candidates.push((is_converged, energy, coords3));
 
-        if n > 80 && converged_count >= cfg.n_conformers * 2 && attempt + 1 >= cfg.n_conformers {
+        let min_converged = (cfg.n_conformers * 2).max(8);
+        if n > 80 && converged_count >= min_converged && attempt + 1 >= cfg.n_conformers {
             break;
         }
     }
@@ -1305,9 +1312,11 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                         1.0
                     };
                     chirals.push(ChiralConstraint {
+                        center: h_pos,
                         nbs: [mapped[0], mapped[1], mapped[2], mapped[3]],
                         target_sign,
                         min_volume: 1.5,
+                        is_pyramidal: is_pyr,
                     });
                 } else {
                     return Err(ConformerShiftError::InvalidGeometry(format!(
@@ -1353,9 +1362,11 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
                 let is_r = atom.stereo_tag == AtomStereoTag::R;
                 // For CIP-ordered [0,1,2,3], R => V < 0, S => V > 0.
                 chirals.push(ChiralConstraint {
+                    center: h_pos,
                     nbs,
                     target_sign: if is_r { -1.0 } else { 1.0 },
                     min_volume: 1.5,
+                    is_pyramidal: is_pyr,
                 });
             }
         }
@@ -2057,6 +2068,11 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         })
         .collect();
 
+    let tet_sp3_centers: Vec<(usize, [usize; 4])> = (0..n_total)
+        .filter(|&i| hyb[i] == Hybridization::Sp3 && adj[i].len() == 4)
+        .map(|i| (i, [adj[i][0].0, adj[i][1].0, adj[i][2].0, adj[i][3].0]))
+        .collect();
+
     Ok(ExpandedMol {
         n_total,
         elements,
@@ -2067,6 +2083,7 @@ fn build_expanded_mol(mol: &AnalytMol) -> Result<ExpandedMol, ConformerShiftErro
         torsions,
         impropers,
         chirals,
+        tet_sp3_centers,
         ez_bonds,
         stereo_expect,
         nb_pairs,
@@ -3314,26 +3331,64 @@ fn accum_chiral_penalty(
     let ab = v3_cross(a, b);
     let vol = v3_dot(ab, d);
     let signed_v = ch.target_sign * vol;
-    if signed_v >= ch.min_volume {
-        return 0.0;
+    let mut energy = 0.0_f64;
+    if signed_v < ch.min_volume {
+        let diff = ch.min_volume - signed_v;
+        energy += weight * diff * diff;
+        let coeff = -2.0 * weight * diff * ch.target_sign;
+
+        // V = (a x b) . d where a = r2 - r1, b = r3 - r1, d = r0 - r1
+        let g0 = v3_scale(ab, coeff);
+        let g2 = v3_scale(v3_cross(b, d), coeff);
+        let g3 = v3_scale(v3_cross(d, a), coeff);
+        let g1 = v3_scale(v3_add(v3_add(g0, g2), g3), -1.0);
+
+        for k in 0..3 {
+            grad[stride * p0 + k] += g0[k];
+            grad[stride * p1 + k] += g1[k];
+            grad[stride * p2 + k] += g2[k];
+            grad[stride * p3 + k] += g3[k];
+        }
     }
 
-    let diff = ch.min_volume - signed_v;
-    let energy = weight * diff * diff;
-    let coeff = -2.0 * weight * diff * ch.target_sign;
-
-    // V = (a x b) . d where a = r2 - r1, b = r3 - r1, d = r0 - r1
-    let g0 = v3_scale(ab, coeff);
-    let g2 = v3_scale(v3_cross(b, d), coeff);
-    let g3 = v3_scale(v3_cross(d, a), coeff);
-    let g1 = v3_scale(v3_add(v3_add(g0, g2), g3), -1.0);
-
-    for k in 0..3 {
-        grad[stride * p0 + k] += g0[k];
-        grad[stride * p1 + k] += g1[k];
-        grad[stride * p2 + k] += g2[k];
-        grad[stride * p3 + k] += g3[k];
+    // Center-to-face triple-product penalties pull a squeezed central atom back
+    // inside its ligand tetrahedron (zero on normal tetrahedral geometries where t_k ~ 1.2-2.0).
+    if !ch.is_pyramidal {
+        const MIN_CENTER_TRIPLE: f64 = 0.15;
+        let pc_idx = ch.center;
+        let pc = [
+            c[stride * pc_idx],
+            c[stride * pc_idx + 1],
+            c[stride * pc_idx + 2],
+        ];
+        let pts = [r0, r1, r2, r3];
+        let idxs = [p0, p1, p2, p3];
+        let triples = [(1usize, 3usize, 2usize), (0, 2, 3), (0, 3, 1), (0, 1, 2)];
+        for (ia, ib, ic) in triples {
+            let va = v3_sub(pts[ia], pc);
+            let vb = v3_sub(pts[ib], pc);
+            let vc = v3_sub(pts[ic], pc);
+            let bc = v3_cross(vb, vc);
+            let t = v3_dot(va, bc);
+            let signed_t = ch.target_sign * t;
+            if signed_t < MIN_CENTER_TRIPLE {
+                let diff = MIN_CENTER_TRIPLE - signed_t;
+                energy += weight * diff * diff;
+                let coeff = -2.0 * weight * diff * ch.target_sign;
+                let ga = v3_scale(bc, coeff);
+                let gb = v3_scale(v3_cross(vc, va), coeff);
+                let gc = v3_scale(v3_cross(va, vb), coeff);
+                let g_center = v3_scale(v3_add(v3_add(ga, gb), gc), -1.0);
+                for k in 0..3 {
+                    grad[stride * idxs[ia] + k] += ga[k];
+                    grad[stride * idxs[ib] + k] += gb[k];
+                    grad[stride * idxs[ic] + k] += gc[k];
+                    grad[stride * pc_idx + k] += g_center[k];
+                }
+            }
+        }
     }
+
     energy
 }
 
@@ -3540,18 +3595,71 @@ where
 // 11. Stereochemical & Geometric Validation Helpers
 // ============================================================================
 
-/// Independently re-perceive 3D R/S (exact signed tetrahedral volume over CIP-ranked neighbors,
-/// constructing the lone pair opposite `p0 + p1 + p2 - 3*p_c` for 3-coord S/P centers) and 3D E/Z
+/// Minimum barycentric coordinate allowed for any 4-coordinate sp3 center.
+/// Real strained cages (e.g. quadricyclane ~ -0.11, prismane ~ -0.13) remain safely above -0.18,
+/// whereas umbrella-inverted centers lie around -0.5 to -1.5.
+const MAX_TET_BARYCENTRIC_OUTSIDE: f64 = -0.18;
+
+/// Compute the signed tetrahedron volume `V = (p2 - p1) x (p3 - p1) . (p0 - p1)`
+/// and the four center-to-neighbor triple products `[t0, t1, t2, t3]`, where
+/// `t_k = lambda_k * V` and `t0 + t1 + t2 + t3 == V` for barycentric coordinates `lambda_k`.
+#[inline]
+fn center_vector_triple_products(
+    pc: [f64; 3],
+    p0: [f64; 3],
+    p1: [f64; 3],
+    p2: [f64; 3],
+    p3: [f64; 3],
+) -> (f64, [f64; 4]) {
+    let v0 = v3_sub(p0, pc);
+    let v1 = v3_sub(p1, pc);
+    let v2 = v3_sub(p2, pc);
+    let v3 = v3_sub(p3, pc);
+    let vol = v3_dot(v3_cross(v3_sub(p2, p1), v3_sub(p3, p1)), v3_sub(p0, p1));
+    let t0 = v3_dot(v1, v3_cross(v3, v2));
+    let t1 = v3_dot(v0, v3_cross(v2, v3));
+    let t2 = v3_dot(v0, v3_cross(v3, v1));
+    let t3 = v3_dot(v0, v3_cross(v1, v2));
+    (vol, [t0, t1, t2, t3])
+}
+
+/// Reject any 4-coordinate sp3 center (stereocenter or not) squeezed clearly
+/// outside the tetrahedron of its four neighbors.
+fn verify_sp3_centers_inside_tetrahedra(em: &ExpandedMol, c: &[f64]) -> bool {
+    for &(center, nbs) in &em.tet_sp3_centers {
+        let pc = [c[3 * center], c[3 * center + 1], c[3 * center + 2]];
+        let p0 = [c[3 * nbs[0]], c[3 * nbs[0] + 1], c[3 * nbs[0] + 2]];
+        let p1 = [c[3 * nbs[1]], c[3 * nbs[1] + 1], c[3 * nbs[1] + 2]];
+        let p2 = [c[3 * nbs[2]], c[3 * nbs[2] + 1], c[3 * nbs[2] + 2]];
+        let p3 = [c[3 * nbs[3]], c[3 * nbs[3] + 1], c[3 * nbs[3] + 2]];
+        let (vol, ts) = center_vector_triple_products(pc, p0, p1, p2, p3);
+        if !vol.is_finite() || vol.abs() < 1e-4 {
+            return false;
+        }
+        for t in ts {
+            let lam = t / vol;
+            if !lam.is_finite() || lam < MAX_TET_BARYCENTRIC_OUTSIDE {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Independently re-perceive 3D R/S (exact signed tetrahedral volume over CIP-ranked neighbors
+/// plus center-to-neighbor triple-product sign checks, constructing the lone pair opposite
+/// `p0 + p1 + p2 - 3*p_c` for 3-coord S/P centers), verify all 4-coordinate sp3 centers lie
+/// inside (or within strained-cage tolerance of) their neighbor tetrahedra, and verify 3D E/Z
 /// (exact dihedral `|phi| < 90°` vs `> 90°` over CIP-top substituents) directly from 3D coordinates,
 /// comparing against `mol.perceive_cip_stereo()`.
 fn verify_output_stereo_3d(em: &ExpandedMol, c: &[f64]) -> bool {
-    for &(_center, nbs, is_r, is_pyramidal) in &em.stereo_expect.atom_checks {
+    for &(center, nbs, is_r, is_pyramidal) in &em.stereo_expect.atom_checks {
         let [p0i, p1i, p2i, p3i] = nbs;
+        let pc = [c[3 * center], c[3 * center + 1], c[3 * center + 2]];
         let p0 = [c[3 * p0i], c[3 * p0i + 1], c[3 * p0i + 2]];
         let p1 = [c[3 * p1i], c[3 * p1i + 1], c[3 * p1i + 2]];
         let p2 = [c[3 * p2i], c[3 * p2i + 1], c[3 * p2i + 2]];
         let p3 = if is_pyramidal {
-            let pc = [c[3 * p3i], c[3 * p3i + 1], c[3 * p3i + 2]];
             [
                 4.0 * pc[0] - p0[0] - p1[0] - p2[0],
                 4.0 * pc[1] - p0[1] - p1[1] - p2[1],
@@ -3560,17 +3668,24 @@ fn verify_output_stereo_3d(em: &ExpandedMol, c: &[f64]) -> bool {
         } else {
             [c[3 * p3i], c[3 * p3i + 1], c[3 * p3i + 2]]
         };
-        let vol = v3_dot(v3_cross(v3_sub(p2, p1), v3_sub(p3, p1)), v3_sub(p0, p1));
+        let (vol, ts) = center_vector_triple_products(pc, p0, p1, p2, p3);
         if !vol.is_finite() {
             return false;
         }
         // CIP-ordered [p0, p1, p2, p3]: R => vol < 0, S => vol > 0.
-        if is_r && vol >= -1e-4 {
+        let sign = if is_r { -1.0 } else { 1.0 };
+        if vol * sign <= 1e-4 {
             return false;
         }
-        if !is_r && vol <= 1e-4 {
-            return false;
+        for t in ts {
+            if !t.is_finite() || t * sign <= 0.0 {
+                return false;
+            }
         }
+    }
+
+    if !verify_sp3_centers_inside_tetrahedra(em, c) {
+        return false;
     }
 
     for &(u_ref, u, v, v_ref, is_cis) in &em.stereo_expect.bond_checks {
@@ -3593,13 +3708,27 @@ fn verify_output_stereo_3d(em: &ExpandedMol, c: &[f64]) -> bool {
 fn verify_chirality(em: &ExpandedMol, c: &[f64]) -> bool {
     for ch in &em.chirals {
         let [p0, p1, p2, p3] = ch.nbs;
+        let pc = [c[3 * ch.center], c[3 * ch.center + 1], c[3 * ch.center + 2]];
         let r0 = [c[3 * p0], c[3 * p0 + 1], c[3 * p0 + 2]];
         let r1 = [c[3 * p1], c[3 * p1 + 1], c[3 * p1 + 2]];
         let r2 = [c[3 * p2], c[3 * p2 + 1], c[3 * p2 + 2]];
-        let r3 = [c[3 * p3], c[3 * p3 + 1], c[3 * p3 + 2]];
-        let vol = v3_dot(v3_cross(v3_sub(r2, r1), v3_sub(r3, r1)), v3_sub(r0, r1));
+        let r3 = if ch.is_pyramidal {
+            [
+                4.0 * pc[0] - r0[0] - r1[0] - r2[0],
+                4.0 * pc[1] - r0[1] - r1[1] - r2[1],
+                4.0 * pc[2] - r0[2] - r1[2] - r2[2],
+            ]
+        } else {
+            [c[3 * p3], c[3 * p3 + 1], c[3 * p3 + 2]]
+        };
+        let (vol, ts) = center_vector_triple_products(pc, r0, r1, r2, r3);
         if !vol.is_finite() || vol * ch.target_sign <= 0.2 {
             return false;
+        }
+        for t in ts {
+            if !t.is_finite() || t * ch.target_sign <= 0.0 {
+                return false;
+            }
         }
     }
     true
@@ -6478,6 +6607,154 @@ mod tests {
         assert!(
             nvp_sum >= 350.0,
             "N-vinylpyrrolidine should stay planar: {nvp_sum:.1}°"
+        );
+    }
+
+    #[test]
+    fn s1_center_vector_chirality_natural_products_and_cages() {
+        // Independent center-to-neighbor triple-product verifier (does NOT reuse neighbor-only volume).
+        let check_conf_center_vectors = |mol: &AnalytMol, conf: &Conformer3D, label: &str| {
+            let em = build_expanded_mol(mol).unwrap();
+            let coords: Vec<f64> = conf.atoms.iter().flat_map(|a| a.coords_angstrom).collect();
+            for ch in &em.chirals {
+                let pc = [
+                    coords[3 * ch.center],
+                    coords[3 * ch.center + 1],
+                    coords[3 * ch.center + 2],
+                ];
+                let [p0, p1, p2, p3] = ch.nbs;
+                let r0 = [coords[3 * p0], coords[3 * p0 + 1], coords[3 * p0 + 2]];
+                let r1 = [coords[3 * p1], coords[3 * p1 + 1], coords[3 * p1 + 2]];
+                let r2 = [coords[3 * p2], coords[3 * p2 + 1], coords[3 * p2 + 2]];
+                let r3 = if ch.is_pyramidal {
+                    [
+                        4.0 * pc[0] - r0[0] - r1[0] - r2[0],
+                        4.0 * pc[1] - r0[1] - r1[1] - r2[1],
+                        4.0 * pc[2] - r0[2] - r1[2] - r2[2],
+                    ]
+                } else {
+                    [coords[3 * p3], coords[3 * p3 + 1], coords[3 * p3 + 2]]
+                };
+                let v0 = v3_sub(r0, pc);
+                let v1 = v3_sub(r1, pc);
+                let v2 = v3_sub(r2, pc);
+                let v3 = v3_sub(r3, pc);
+                let ts = [
+                    v3_dot(v1, v3_cross(v3, v2)),
+                    v3_dot(v0, v3_cross(v2, v3)),
+                    v3_dot(v0, v3_cross(v3, v1)),
+                    v3_dot(v0, v3_cross(v1, v2)),
+                ];
+                for (k, t) in ts.iter().enumerate() {
+                    assert!(
+                        t.is_finite() && t * ch.target_sign > 0.0,
+                        "S1 {label}: center {} triple t{k}={t:.4} disagrees with sign {}",
+                        ch.center,
+                        ch.target_sign
+                    );
+                }
+            }
+            for &(center, nbs) in &em.tet_sp3_centers {
+                let pc = [
+                    coords[3 * center],
+                    coords[3 * center + 1],
+                    coords[3 * center + 2],
+                ];
+                let pts =
+                    nbs.map(|idx| [coords[3 * idx], coords[3 * idx + 1], coords[3 * idx + 2]]);
+                let (vol, ts) = center_vector_triple_products(pc, pts[0], pts[1], pts[2], pts[3]);
+                assert!(
+                    vol.is_finite() && vol.abs() >= 1e-4,
+                    "S1 {label}: degenerate sp3 center {center}"
+                );
+                for (k, t) in ts.iter().enumerate() {
+                    let lam = t / vol;
+                    assert!(
+                        lam.is_finite() && lam >= MAX_TET_BARYCENTRIC_OUTSIDE,
+                        "S1 {label}: sp3 center {center} barycentric lam_{k}={lam:.3} < {MAX_TET_BARYCENTRIC_OUTSIDE}"
+                    );
+                }
+            }
+        };
+
+        let natural_products = [
+            ("oleanolic_acid", "C[C@]12CC[C@@H](C([C@@H]1CC[C@@]3([C@@H]2CC=C4[C@]3(CC[C@@]5([C@H]4CC(CC5)(C)C)C(=O)O)C)C)(C)C)O"),
+            ("ursolic_acid", "C[C@@H]1CC[C@@]2(CC[C@@]3(C(=CC[C@H]4[C@]3(CC[C@@H]5[C@@]4(CC[C@@H](C5(C)C)O)C)C)[C@@H]2[C@H]1C)C)C(=O)O"),
+            ("betulin", "CC(=C)[C@@H]1CC[C@]2([C@H]1[C@H]3CC[C@@H]4[C@]5(CC[C@@H](C([C@@H]5CC[C@]4([C@@]3(CC2)C)C)(C)C)O)C)CO"),
+            ("lupeol", "CC(=C)[C@@H]1CC[C@]2([C@H]1[C@H]3CC[C@@H]4[C@]5(CC[C@@H](C([C@@H]5CC[C@]4([C@@]3(CC2)C)C)(C)C)O)C)C"),
+            ("erythromycin", "CC[C@@H]1[C@@]([C@@H]([C@H](C(=O)[C@@H](C[C@@]([C@@H]([C@H]([C@@H]([C@H](C(=O)O1)C)O[C@H]2C[C@@]([C@H]([C@@H](O2)C)O)(C)OC)C)O[C@H]3[C@@H]([C@H](C[C@H](O3)C)N(C)C)O)(C)O)C)C)O)(C)O"),
+            ("reserpine", "CO[C@H]1[C@@H](C[C@@H]2CN3CCC4=C([C@H]3C[C@@H]2[C@@H]1C(=O)OC)NC5=C4C=CC(=C5)OC)OC(=O)C6=CC(=C(C(=C6)OC)OC)OC"),
+        ];
+        let seeds = [42u64, 1, 2, 3, 4, 5, 6, 7];
+        for (name, smi) in natural_products {
+            for seed in seeds {
+                let cfg = ConformerGenConfig {
+                    n_conformers: 1,
+                    seed,
+                    ..ConformerGenConfig::default()
+                };
+                let (mol, res) = generate_conformers_from_smiles(smi, &cfg)
+                    .unwrap_or_else(|e| panic!("S1 {name} seed={seed} failed: {e}"));
+                check_conf_center_vectors(
+                    &mol,
+                    &res.ensemble.conformers[0],
+                    &format!("{name}_s{seed}"),
+                );
+            }
+        }
+
+        // Smaller macrolactone at max_attempts = 8, n_conformers = 1.
+        let small_macrolactone =
+            "[C@H]1(C(=O)O[C@@H]2[C@]([C@H]1O)(C)O[C@H]([C@H](OC(/C=C/[C@H](CCCC)O)=O)[C@H]2C)C)C";
+        for seed in seeds {
+            let cfg = ConformerGenConfig {
+                n_conformers: 1,
+                max_attempts: 8,
+                seed,
+                ..ConformerGenConfig::default()
+            };
+            let (mol, res) = generate_conformers_from_smiles(small_macrolactone, &cfg)
+                .unwrap_or_else(|e| panic!("S1 small_macrolactone seed={seed} failed: {e}"));
+            check_conf_center_vectors(
+                &mol,
+                &res.ensemble.conformers[0],
+                &format!("small_macrolactone_s{seed}"),
+            );
+        }
+
+        // Strained cages (chiral and achiral).
+        for (name, smi) in [
+            ("quadricyclane", "C1C2C3C4C2C1C34"),
+            (
+                "methyl_quadricyclane",
+                "C[C@@]12[C@H]3[C@@H]4[C@H]2[C@H]1[C@@H]34",
+            ),
+            (
+                "quadricyclane_acid",
+                "O=C(O)[C@]12[C@@H]3C[C@H]4[C@@H]1[C@@H]3[C@H]24",
+            ),
+            ("cubane", "C12C3C4C1C5C2C3C45"),
+            ("prismane", "C12C3C1C4C2C34"),
+            ("camphor", "CC1(C)[C@@H]2CC[C@@]1(C)C(=O)C2"),
+        ] {
+            let cfg = ConformerGenConfig {
+                n_conformers: 1,
+                seed: 42,
+                ..ConformerGenConfig::default()
+            };
+            let (mol, res) = generate_conformers_from_smiles(smi, &cfg)
+                .unwrap_or_else(|e| panic!("S1 cage {name} failed: {e}"));
+            check_conf_center_vectors(&mol, &res.ensemble.conformers[0], name);
+        }
+
+        // Minor consistency check: conflicting ring-closure directional tags rejected by chem_mol too.
+        assert!(
+            crate::chem_mol::parse_smiles("C/1=C/CCCCCC/1").is_err(),
+            "chem_mol::parse_smiles should reject conflicting ring-closure tags C/1=C/CCCCCC/1"
+        );
+        assert!(
+            crate::chem_mol::parse_smiles(r"C/1=C/CCCCCC\1").is_ok(),
+            "chem_mol::parse_smiles should accept agreeing ring-closure tags C/1=C/CCCCCC\\1"
         );
     }
 }

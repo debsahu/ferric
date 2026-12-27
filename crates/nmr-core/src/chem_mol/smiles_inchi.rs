@@ -249,6 +249,15 @@ pub fn parse_smiles(smiles: &str) -> Result<Molecule, ChemError> {
                         (PendingBondKind::None, p) => (a, rc.atom, p),
                         (p, PendingBondKind::None) => (rc.atom, a, p),
                         (p1, p2) => {
+                            if matches!(
+                                (p1, p2),
+                                (PendingBondKind::Up, PendingBondKind::Up)
+                                    | (PendingBondKind::Down, PendingBondKind::Down)
+                            ) {
+                                return Err(ChemError::new(
+                                    "Conflicting ring-closure directional stereo tags in SMILES",
+                                ));
+                            }
                             if p1 != p2
                                 && !matches!(
                                     (p1, p2),
