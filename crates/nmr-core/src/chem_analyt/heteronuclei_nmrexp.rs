@@ -65,9 +65,9 @@ pub const NMREXP_RULE_SOURCE_TAG: &str = "literature-rule-v1";
 pub const NMREXP_GNN_SOURCE_TAG: &str = "nmrexp-gnn-v1";
 
 /// Honest calibrated uncertainty label emitted strictly for single-env GNN outputs.
-/// OOD chemistries (e.g. `CH3F`, `N-F`, `S-F`) are not auto-detected.
+/// Per-atom familiarity checking is active for supported heteronuclei.
 pub const NMREXP_CALIBRATED_UNCERTAINTY_LABEL: &str =
-    "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; uncalibrated for multi-env/OOD, OOD not auto-detected)";
+    "Student-t5 calibrated ±σ (single-env NMRexp GNN v1; per-atom familiarity checking active for supported heteronuclei; uncalibrated for multi-env/unfamiliar atoms)";
 
 /// Honest uncertainty label emitted for multi-environment GNN predictions.
 pub const NMREXP_MULTI_ENV_UNCERTAINTY_LABEL: &str =
@@ -148,9 +148,8 @@ fn is_exact_identity_inorganic_site(label: &str) -> bool {
 /// Assess honestly whether `uncertainty_calibrated` holds for `(mol, predictions)`.
 /// Returns `true` ONLY when `predictions` is non-empty, `bundle_calibrated` is `true`,
 /// every site came from the GNN (no rule fallback or exact-identity inorganic rule),
-/// and every predicted nucleus has at most one distinct topological symmetry environment.
-/// Note: checks single-environment + GNN provenance only; OOD chemistries (e.g. `CH3F`,
-/// Selectfluor `N-F`, `DAST` `S-F`) are NOT auto-detected.
+/// every predicted nucleus has at most one distinct topological symmetry environment,
+/// and no predicted atom is flagged unfamiliar or `insufficient_data`.
 pub fn assess_hetero_calibration(
     mol: &AnalytMol,
     predictions: &[HeteroShiftPrediction],
@@ -204,41 +203,43 @@ pub fn assess_hetero_calibration_with_warning(
     bundle_calibrated: bool,
 ) -> (bool, String) {
     let mut unfamiliar_msgs: Vec<String> = Vec::new();
-    let mut insuff_nuclei: std::collections::BTreeSet<&'static str> =
+    let mut any_widened = false;
+    let mut insuff_msgs: Vec<String> = Vec::new();
+    let mut seen_insuff: std::collections::BTreeSet<&'static str> =
         std::collections::BTreeSet::new();
     for p in predictions {
         if let Some(ref f) = p.familiarity {
-            if !f.is_familiar {
+            if f.insufficient_data {
+                if seen_insuff.insert(p.nucleus.as_str()) {
+                    let msg = f.reason.clone().unwrap_or_else(|| {
+                        format!("{} dataset too small for reliable calibration", p.nucleus)
+                    });
+                    insuff_msgs.push(msg);
+                }
+            } else if !f.is_familiar {
+                if f.sigma_multiplier > 1.0 {
+                    any_widened = true;
+                }
                 let idx_str = p
                     .atom_indices
                     .first()
                     .map_or_else(|| "?".to_string(), |i| i.to_string());
                 let reason = f.reason.as_deref().unwrap_or("unfamiliar environment");
                 unfamiliar_msgs.push(format!("{} atom {idx_str}: {reason}", p.nucleus));
-            } else if f.insufficient_data {
-                insuff_nuclei.insert(p.nucleus.as_str());
             }
         }
     }
     if !unfamiliar_msgs.is_empty() {
-        return (
-            false,
-            format!(
-                "unfamiliar chemistry warning (uncertainty widened, not calibrated): {}",
-                unfamiliar_msgs.join("; ")
-            ),
-        );
+        let prefix = if any_widened {
+            "unfamiliar chemistry warning (uncertainty widened, not calibrated)"
+        } else {
+            "unfamiliar chemistry warning (not calibrated)"
+        };
+        return (false, format!("{prefix}: {}", unfamiliar_msgs.join("; ")));
     }
     let (is_cal, base_lbl) = assess_hetero_calibration(mol, predictions, bundle_calibrated);
-    if !insuff_nuclei.is_empty() {
-        let nucs: Vec<&str> = insuff_nuclei.into_iter().collect();
-        return (
-            false,
-            format!(
-                "insufficient calibration data for {}: too little dev data to calibrate uncertainty reliably",
-                nucs.join(", ")
-            ),
-        );
+    if !insuff_msgs.is_empty() {
+        return (false, insuff_msgs.join("; "));
     }
     (is_cal, base_lbl.to_string())
 }

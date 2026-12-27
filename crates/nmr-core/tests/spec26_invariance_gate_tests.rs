@@ -31,10 +31,7 @@ impl From<&NmrSignal> for SignalSnapshot {
             atoms: s.atoms.clone(),
             shift_ppm: s.shift_ppm,
             nuclei: s.nuclei,
-            sd_ppm: match s.familiarity {
-                Some(ref f) if !f.is_familiar => s.sd_ppm / f.sigma_multiplier,
-                _ => s.sd_ppm,
-            },
+            sd_ppm: s.sd_ppm,
             sphere_level: s.sphere_level,
             source: s.source.as_str().to_string(),
             hose_hash: s.hose_hash.clone(),

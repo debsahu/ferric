@@ -2485,36 +2485,17 @@ fn build_signals(
         let mol_atoms: Vec<usize> = atom_group.iter().map(|&i| env.from_mol[i]).collect();
 
         // P2-15 sanity clamps (even when a custom ONMR table supplies out-of-range values).
-        let (shift_ppm, mut sd_ppm) = match nucleus {
+        let (shift_ppm, sd_ppm) = match nucleus {
             NmrNucleus::C13 => (shift_ppm.clamp(-100.0, 300.0), sd_ppm.clamp(0.10, 25.0)),
             NmrNucleus::H1 => (shift_ppm.clamp(-20.0, 25.0), sd_ppm.clamp(0.02, 5.0)),
         };
 
-        // Per-atom familiarity check (never alters shift_ppm; only widens sd_ppm & records warning).
-        let fam_nuc =
-            crate::chem_analyt::familiarity::FamiliarityNucleus::from_nmr_nucleus(nucleus);
-        let familiarity =
-            crate::chem_analyt::familiarity::embedded_familiarity_table().and_then(|tbl| {
-                let rep_mol_idx = *mol_atoms.first()?;
-                let ep = gnn_hit.map(|gh| gh.epistemic_sd);
-                let al = gnn_hit.map(|gh| gh.aleatoric_sd);
-                let af = crate::chem_analyt::familiarity::assess_atom_familiarity_with_table(
-                    _mol,
-                    rep_mol_idx,
-                    fam_nuc,
-                    tbl,
-                    ep,
-                    al,
-                )?;
-                let max_sd = tbl.for_nucleus(fam_nuc).map_or_else(
-                    || fam_nuc.default_max_sigma_ppm(),
-                    |nt| f64::from(nt.max_sigma_ppm),
-                );
-                sd_ppm = crate::chem_analyt::familiarity::widen_sd_ppm(sd_ppm, &af, max_sd);
-                Some(crate::chem_analyt::familiarity::SignalFamiliarity::from(
-                    &af,
-                ))
-            });
+        // 1H/13C per-atom familiarity widening is intentionally disabled: on zero-leakage
+        // dev_unseen_v2 (521 mols), neither environment support nor ensemble disagreement
+        // reliably beats chance for under-covered errors (|y - mu| > 2*sd), and fine-grained
+        // r1 support falsely flags common molecules (ethanol, methanol, alanine, omeprazole)
+        // even against the 304k v0.24.1 2D training corpus.
+        let familiarity = None;
 
         signals.push(NmrSignal {
             atoms: mol_atoms,
@@ -2536,29 +2517,11 @@ fn build_signals(
 
     // Sort signals descending (standard NMR downfield -> upfield convention).
     signals.sort_by(|a, b| b.shift_ppm.total_cmp(&a.shift_ppm));
-    let mut warnings: Vec<String> = Vec::new();
-    let fam_nuc = crate::chem_analyt::familiarity::FamiliarityNucleus::from_nmr_nucleus(nucleus);
-    for s in &signals {
-        if let Some(ref f) = s.familiarity {
-            if !f.is_familiar {
-                let reason = f.reason.as_deref().unwrap_or("unfamiliar environment");
-                warnings.push(format!("{} ({fam_nuc}): {reason}", s.group_label));
-            }
-        }
-    }
-    let uncertainty_warning = if warnings.is_empty() {
-        None
-    } else {
-        Some(format!(
-            "unfamiliar chemistry warning (uncertainty widened, not calibrated): {}",
-            warnings.join("; ")
-        ))
-    };
     Ok(NmrPrediction {
         nucleus,
         signals,
         solvent: solvent.to_string(),
-        uncertainty_warning,
+        uncertainty_warning: None,
     })
 }
 

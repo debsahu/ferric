@@ -901,27 +901,33 @@ fn assess_env_atom_with_table(
     let support_r0 = table.r0.lookup(h.r0);
     let support_r1 = table.r1.lookup(h.r1);
     let support_r2 = table.r2.lookup(h.r2);
-    let score = support_to_score(support_r0, support_r1, support_r2);
-
     let min_r0 = u32::from(table.min_support_r0);
     let min_r1 = u32::from(table.min_support_r1);
     let min_r2 = u32::from(table.min_support_r2);
+    let support_enabled = min_r0 > 0 || min_r1 > 0 || min_r2 > 0;
+    let score = if support_enabled {
+        support_to_score(support_r0, support_r1, support_r2)
+    } else {
+        1.0
+    };
 
     let mut unfamiliar_reasons: Vec<String> = Vec::new();
     let desc = describe_bond_environment(env, heavy_idx);
 
-    if support_r0 < min_r0 {
-        unfamiliar_reasons.push(format!(
-            "{desc} ({support_r0} training examples for bond environment, need >= {min_r0})"
-        ));
-    } else if support_r1 < min_r1 {
-        unfamiliar_reasons.push(format!(
-            "{desc} ({support_r1} training examples at radius 1, need >= {min_r1})"
-        ));
-    } else if min_r2 > 0 && support_r2 < min_r2 {
-        unfamiliar_reasons.push(format!(
-            "{desc} ({support_r2} training examples at radius 2, need >= {min_r2})"
-        ));
+    if support_enabled {
+        if support_r0 < min_r0 {
+            unfamiliar_reasons.push(format!(
+                "{desc} ({support_r0} training examples for bond environment, need >= {min_r0})"
+            ));
+        } else if support_r1 < min_r1 {
+            unfamiliar_reasons.push(format!(
+                "{desc} ({support_r1} training examples at radius 1, need >= {min_r1})"
+            ));
+        } else if min_r2 > 0 && support_r2 < min_r2 {
+            unfamiliar_reasons.push(format!(
+                "{desc} ({support_r2} training examples at radius 2, need >= {min_r2})"
+            ));
+        }
     }
 
     // Optional ensemble epistemic disagreement gate (Lakshminarayanan et al. 2017).
@@ -945,20 +951,25 @@ fn assess_env_atom_with_table(
     }
 
     let is_familiar = unfamiliar_reasons.is_empty();
-    let (sigma_multiplier, reason) = if !is_familiar {
-        let mut msg = unfamiliar_reasons.join("; ");
-        if table.insufficient_data {
-            msg.push_str(&format!(
-                "; {nucleus} dataset too small for reliable calibration"
-            ));
-        }
-        (f64::from(table.unfamiliar_sigma_mult), Some(msg))
-    } else if table.insufficient_data {
+    let (sigma_multiplier, reason) = if table.insufficient_data {
+        let msg = if unfamiliar_reasons.is_empty() {
+            format!("{nucleus} dataset too small for reliable calibration")
+        } else {
+            format!(
+                "{nucleus} dataset too small for reliable calibration; {}",
+                unfamiliar_reasons.join("; ")
+            )
+        };
+        let mult = if !is_familiar {
+            f64::from(table.unfamiliar_sigma_mult)
+        } else {
+            1.0
+        };
+        (mult, Some(msg))
+    } else if !is_familiar {
         (
-            1.0,
-            Some(format!(
-                "{nucleus} dataset too small to reliably calibrate uncertainty"
-            )),
+            f64::from(table.unfamiliar_sigma_mult),
+            Some(unfamiliar_reasons.join("; ")),
         )
     } else {
         (1.0, None)
@@ -1145,7 +1156,25 @@ mod tests {
         let sz = embedded_familiarity_table_bytes_len();
         assert!(sz > 0 && sz <= 300 * 1024, "table size {sz} out of budget");
         let tbl = try_embedded_familiarity_table().expect("decode embedded table");
-        assert_eq!(tbl.nuclei.len(), 6);
+        assert_eq!(tbl.nuclei.len(), 4);
+        assert!(
+            tbl.for_nucleus(FamiliarityNucleus::H1).is_none(),
+            "1H must be disabled in shipped table"
+        );
+        assert!(
+            tbl.for_nucleus(FamiliarityNucleus::C13).is_none(),
+            "13C must be disabled in shipped table"
+        );
+        let f19 = tbl.for_nucleus(FamiliarityNucleus::F19).expect("19F entry");
+        assert!(!f19.insufficient_data);
+        assert!(f19.min_support_r1 >= 1 && f19.unfamiliar_sigma_mult > 1.0);
+        let p31 = tbl.for_nucleus(FamiliarityNucleus::P31).expect("31P entry");
+        assert!(!p31.insufficient_data);
+        assert_eq!(p31.min_support_r1, 0);
+        assert!(p31.epistemic_abs_thresh > 0.0 && p31.unfamiliar_sigma_mult > 1.0);
+        let b11 = tbl.for_nucleus(FamiliarityNucleus::B11).expect("11B entry");
+        assert!(!b11.insufficient_data);
+        assert_eq!(b11.unfamiliar_sigma_mult, 1.0);
         let si = tbl
             .for_nucleus(FamiliarityNucleus::Si29)
             .expect("29Si entry");
@@ -1153,18 +1182,42 @@ mod tests {
             si.insufficient_data,
             "29Si must be honestly flagged insufficient_data"
         );
-        for nuc in [
-            FamiliarityNucleus::H1,
-            FamiliarityNucleus::C13,
-            FamiliarityNucleus::F19,
-            FamiliarityNucleus::P31,
-            FamiliarityNucleus::B11,
-        ] {
-            assert!(
-                !tbl.for_nucleus(nuc).unwrap().insufficient_data,
-                "{nuc} should be calibrated"
-            );
-        }
+        assert_eq!(
+            si.unfamiliar_sigma_mult, 1.0,
+            "29Si must not widen sd_ppm when raw 2-sigma coverage >= 95%"
+        );
+    }
+
+    #[cfg(feature = "embedded-models")]
+    #[test]
+    fn tms_29si_leads_with_insufficient_data_notice() {
+        let tms = AnalytMol::from_smiles("C[Si](C)(C)C").expect("parse TMS");
+        let preds = predict_heteronucleus_shifts_with_mode(
+            &tms,
+            HeteroNucleus::Si29,
+            Some("CDCl3"),
+            HeteroPredictorMode::Gnn,
+        )
+        .expect("predict 29Si");
+        assert!(!preds.is_empty());
+        let fam = preds[0].familiarity.as_ref().expect("29Si familiarity");
+        assert!(fam.insufficient_data);
+        assert_eq!(fam.sigma_multiplier, 1.0);
+        let reason = fam.reason.as_deref().expect("29Si reason");
+        assert!(
+            reason.starts_with("29Si dataset too small for reliable calibration"),
+            "TMS 29Si reason should lead with dataset-size notice, got '{reason}'"
+        );
+        assert!(
+            !reason.contains("0 training examples"),
+            "TMS 29Si reason must not lead with confusing 0-count message, got '{reason}'"
+        );
+        let (is_cal, warn) = assess_hetero_calibration_with_warning(&tms, &preds, true);
+        assert!(!is_cal);
+        assert!(
+            warn.starts_with("29Si dataset too small for reliable calibration"),
+            "TMS 29Si calibration warning should lead with dataset-size notice, got '{warn}'"
+        );
     }
 
     #[cfg(feature = "embedded-models")]
@@ -1264,7 +1317,7 @@ mod tests {
             }
         }
 
-        // Ordinary phenyl C and H stay familiar.
+        // 1H/13C familiarity widening is disabled in nmr_predict.rs (dev_unseen_v2 AUROC <= 0.50).
         let tol = AnalytMol::from_smiles("Cc1ccccc1").unwrap();
         let opts = NmrPredictOptions {
             mode: NmrPredictorMode::Ensemble,
@@ -1279,11 +1332,9 @@ mod tests {
                 pred.uncertainty_warning
             );
             for s in &pred.signals {
-                let fam = s.familiarity.as_ref().expect("signal familiarity");
                 assert!(
-                    fam.is_familiar,
-                    "toluene signal {} should be familiar",
-                    s.group_label
+                    s.familiarity.is_none(),
+                    "1H/13C familiarity must be disabled (None)"
                 );
             }
         }
@@ -1307,57 +1358,35 @@ mod tests {
             "N-F fluorine must be flagged unfamiliar"
         );
 
-        // Ordinary phenyl C and H on the same molecule MUST remain familiar.
-        let c_fam = assess_molecule_familiarity(&mol, FamiliarityNucleus::C13);
-        let h_fam = assess_molecule_familiarity(&mol, FamiliarityNucleus::H1);
-        let phenyl_c_fam = c_fam
-            .iter()
-            .filter(|af| mol.atoms[af.mol_atom_idx].element == "C" && af.is_familiar)
-            .count();
-        let phenyl_h_fam = h_fam.iter().filter(|af| af.is_familiar).count();
-        assert!(
-            phenyl_c_fam >= 4,
-            "ordinary phenyl carbons must stay familiar (got {phenyl_c_fam} familiar out of {})",
-            c_fam.len()
-        );
-        assert!(
-            phenyl_h_fam >= 3,
-            "ordinary phenyl/ring hydrogens must stay familiar (got {phenyl_h_fam} familiar out of {})",
-            h_fam.len()
-        );
+        // 1H/13C familiarity is disabled, so phenyl C and H are never flagged.
+        assert!(assess_molecule_familiarity(&mol, FamiliarityNucleus::C13).is_empty());
+        assert!(assess_molecule_familiarity(&mol, FamiliarityNucleus::H1).is_empty());
     }
 
     #[cfg(feature = "embedded-models")]
     #[test]
-    fn common_acyclic_and_aromatic_familiar_vs_exotic_19f_unfamiliar() {
-        let etoh = AnalytMol::from_smiles("CCO").expect("parse ethanol");
-        let etoh_c = assess_molecule_familiarity(&etoh, FamiliarityNucleus::C13);
-        assert!(!etoh_c.is_empty());
-        assert!(
-            etoh_c.iter().all(|af| af.is_familiar),
-            "ethanol 13C must have zero unfamiliar atoms, got: {:?}",
-            etoh_c
-                .iter()
-                .filter(|af| !af.is_familiar)
-                .collect::<Vec<_>>()
-        );
-        // After fixing the ACYCLIC split, ethanol 1H CH2 has genuine training support (>= 1)
-        // even though the dev-val-selected 1H min_r1 threshold is 5.
-        let etoh_h = assess_molecule_familiarity(&etoh, FamiliarityNucleus::H1);
-        assert!(
-            etoh_h.iter().all(|af| af.support_r1 >= 1),
-            "ethanol 1H atoms must have real r1 support after ACYCLIC split fix, got: {etoh_h:?}"
-        );
-
-        let tol = AnalytMol::from_smiles("Cc1ccccc1").expect("parse toluene");
-        for nuc in [FamiliarityNucleus::C13, FamiliarityNucleus::H1] {
-            let res = assess_molecule_familiarity(&tol, nuc);
-            assert!(!res.is_empty(), "toluene {nuc} familiarity list non-empty");
-            assert!(
-                res.iter().all(|af| af.is_familiar),
-                "toluene {nuc} must have zero unfamiliar atoms, got: {:?}",
-                res.iter().filter(|af| !af.is_familiar).collect::<Vec<_>>()
-            );
+    fn exotic_19f_unfamiliar_and_common_1h_13c_never_flagged() {
+        let opts = NmrPredictOptions {
+            mode: NmrPredictorMode::Ensemble,
+            custom_hose: None,
+            custom_gnn: None,
+        };
+        for (name, smi) in [
+            ("ethanol", "CCO"),
+            ("methanol", "CO"),
+            ("alanine", "CC(N)C(=O)O"),
+            ("toluene", "Cc1ccccc1"),
+            ("fluconazole", "OC(Cn1cncn1)(Cn1cncn1)c1ccc(F)cc1F"),
+            ("omeprazole", "COc1ccc2[nH]c(S(=O)Cc3ncc(C)c(OC)c3C)nc2c1"),
+        ] {
+            let mol = AnalytMol::from_smiles(smi).expect("parse common molecule");
+            for nuc in [NmrNucleus::C13, NmrNucleus::H1] {
+                let pred = predict_nmr_with_options(&mol, nuc, Some("CDCl3"), &opts);
+                assert!(
+                    pred.uncertainty_warning.is_none(),
+                    "{name} ({nuc:?}) must not be falsely flagged"
+                );
+            }
         }
         for (name, smi) in [
             ("CH3F", "CF"),
