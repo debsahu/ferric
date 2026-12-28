@@ -1800,9 +1800,9 @@ fn render_loop_tab(
             while idx < n_sugg {
                 let row_n = (n_sugg - idx).min(2);
                 ui.columns(row_n, |cols| {
-                    for k in 0..row_n {
+                    for (k, col) in cols.iter_mut().enumerate().take(row_n) {
                         let s_idx = idx + k;
-                        cols[k].with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        col.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
                             render_card(ui, s_idx, &res.suggestions[s_idx], min_card_h);
                         });
                     }

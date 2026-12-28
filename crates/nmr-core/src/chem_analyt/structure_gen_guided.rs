@@ -482,12 +482,12 @@ fn compute_general_strain(
     // Build adjacency list once (`deg <= 4` per heavy atom) so 4-ring and 6-ring scans
     // stay `O(n * deg^k)` instead of `O(n^4)` / `O(n^6)` on large formulas like `C60H90O6`.
     let mut nbrs: Vec<Vec<(usize, u8)>> = vec![Vec::with_capacity(4); n];
-    for i in 0..n {
+    for (i, nbrs_i) in nbrs.iter_mut().enumerate() {
         let row = i * n;
         for j in 0..n {
             let o = adj[row + j];
             if o > 0 {
-                nbrs[i].push((j, o));
+                nbrs_i.push((j, o));
             }
         }
     }
