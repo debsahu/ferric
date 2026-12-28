@@ -66,6 +66,8 @@ pub struct ZzExchangePanelState {
     pub eta_ratio: f64,
     pub eta_ratio_sd: f64,
     pub per_state_trosy: bool,
+    /// Miloushev `X(T)` y-axis scale override (`None` = auto log10 when positive points span >1 decade).
+    pub miloushev_log_y: Option<bool>,
     pub datasets: Vec<ZzResidueDataset>,
     pub selected_idx: usize,
     pub links: Vec<ZzPeakLink>,
@@ -106,6 +108,7 @@ impl ZzExchangePanelState {
             eta_ratio: 1.0,
             eta_ratio_sd: 0.0,
             per_state_trosy: false,
+            miloushev_log_y: None,
             datasets: Vec::new(),
             selected_idx: 0,
             links: Vec::new(),
@@ -776,7 +779,7 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
         ));
         let d_text = if m.d_at_lower_bound {
             format!(
-                "D >= {} s^-1 (lower bound 2*sqrt(P); unconstrained above by X(T))",
+                "D >= {} s^-1 (lower bound 2*sqrt(P_lo95); unconstrained above by X(T))",
                 fmt_sig(m.effective_d_s_inv.ci95_lo)
             )
         } else if let (Some(se), Some(hi)) =
@@ -791,7 +794,7 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
             )
         } else {
             format!(
-                "D >= {} s^-1 (lower bound 2*sqrt(P); unconstrained above)",
+                "D >= {} s^-1 (lower bound 2*sqrt(P_lo95); unconstrained above)",
                 fmt_sig(m.effective_d_s_inv.ci95_lo)
             )
         };
@@ -817,8 +820,14 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
             m.dof,
             m.converged
         ));
-        // W3: Render Miloushev X(T) vs T plot with error bars and residuals.
-        draw_miloushev_plot(ui, m);
+        // W3 / V4: Render Miloushev X(T) vs T plot with Auto/Log10/Linear y-axis toggle.
+        ui.horizontal_wrapped(|ui| {
+            ui.small("X(T) y-axis:");
+            ui.selectable_value(&mut state.miloushev_log_y, None, "Auto");
+            ui.selectable_value(&mut state.miloushev_log_y, Some(true), "Log10");
+            ui.selectable_value(&mut state.miloushev_log_y, Some(false), "Linear");
+        });
+        draw_miloushev_plot(ui, m, state.miloushev_log_y);
         for w in &m.warnings {
             ui.colored_label(
                 egui::Color32::from_rgb(255, 200, 120),
@@ -1258,7 +1267,7 @@ fn draw_trosy_buildup_and_residuals(
 
 /// Draw Miloushev (2008) composite ratio `X(T)` vs `T` with error bars, fitted curve, and
 /// normalized residuals (`W3`).
-fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult) {
+fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult, log_y_pref: Option<bool>) {
     let accepted: Vec<(f64, f64, f64)> = m
         .points
         .iter()
@@ -1271,6 +1280,20 @@ fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult) {
     let t_max = accepted.iter().map(|&(t, _, _)| t).fold(0.05_f64, f64::max);
     let prod = m.product_rate_s2.value;
     let d = m.effective_d_s_inv.value;
+    let has_non_pos = accepted.iter().any(|&(_, x, _)| !x.is_finite() || x <= 0.0);
+    let pos_min = accepted
+        .iter()
+        .filter_map(|&(_, x, _)| (x.is_finite() && x > 0.0).then_some(x))
+        .fold(f64::INFINITY, f64::min);
+    let pos_max = accepted
+        .iter()
+        .filter_map(|&(_, x, _)| (x.is_finite() && x > 0.0).then_some(x))
+        .fold(0.0_f64, f64::max);
+    let spans_decade = pos_min.is_finite() && pos_max > 10.0 * pos_min;
+    let use_log = !has_non_pos && log_y_pref.unwrap_or(spans_decade);
+    if log_y_pref == Some(true) && has_non_pos {
+        ui.small("Non-positive X(T) point(s) present — falling back to linear scale.");
+    }
     let y_max = accepted
         .iter()
         .map(|&(t, x, e)| {
@@ -1280,6 +1303,12 @@ fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult) {
         })
         .fold(0.05_f64, f64::max)
         * 1.15;
+    let log_lo = if pos_min.is_finite() && pos_min > 0.0 {
+        pos_min.max(1.0e-12).log10().floor()
+    } else {
+        -4.0
+    };
+    let log_hi = (y_max.max(1.0e-10)).log10().ceil().max(log_lo + 1.0);
     let curve_col = egui::Color32::from_rgb(100, 210, 255);
     let left_pad = 58.0_f32;
     let right_pad = 14.0_f32;
@@ -1297,7 +1326,12 @@ fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult) {
     let y0 = rect.bottom() - bot_pad;
     let map = |t: f64, y: f64| -> egui::Pos2 {
         let nx = (t / t_max).clamp(0.0, 1.0) as f32;
-        let ny = (y / y_max).clamp(0.0, 1.0) as f32;
+        let ny = if use_log {
+            let ly = y.max(10.0_f64.powf(log_lo)).log10();
+            ((ly - log_lo) / (log_hi - log_lo)).clamp(0.0, 1.0) as f32
+        } else {
+            (y / y_max).clamp(0.0, 1.0) as f32
+        };
         egui::pos2(x0 + nx * plot_w, y0 - ny * plot_h)
     };
     let axis_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(110));
@@ -1320,14 +1354,35 @@ fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult) {
             font.clone(),
             tick_color,
         );
-        let ty = y0 - frac * plot_h;
-        painter.text(
-            egui::pos2(x0 - 5.0, ty),
-            egui::Align2::RIGHT_CENTER,
-            fmt_sig(y_max * frac as f64),
-            font.clone(),
-            tick_color,
-        );
+    }
+    if use_log {
+        let lo_i = log_lo as i32;
+        let hi_i = log_hi as i32;
+        let step = ((hi_i - lo_i) / 4).max(1);
+        let mut exp = lo_i;
+        while exp <= hi_i {
+            let v = 10.0_f64.powi(exp);
+            let py = map(0.0, v).y;
+            painter.text(
+                egui::pos2(x0 - 5.0, py),
+                egui::Align2::RIGHT_CENTER,
+                format!("1e{exp}"),
+                font.clone(),
+                tick_color,
+            );
+            exp += step;
+        }
+    } else {
+        for frac in [0.0_f32, 0.5, 1.0] {
+            let ty = y0 - frac * plot_h;
+            painter.text(
+                egui::pos2(x0 - 5.0, ty),
+                egui::Align2::RIGHT_CENTER,
+                fmt_sig(y_max * frac as f64),
+                font.clone(),
+                tick_color,
+            );
+        }
     }
     painter.text(
         egui::pos2(x0 + plot_w * 0.5, rect.bottom() - 2.0),
@@ -1339,19 +1394,35 @@ fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult) {
     painter.text(
         egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
         egui::Align2::LEFT_TOP,
-        "Miloushev X(T)",
+        if use_log {
+            "log10 X(T)"
+        } else {
+            "Miloushev X(T)"
+        },
         font.clone(),
         tick_color,
     );
     let pts: Vec<egui::Pos2> = (0..=48)
-        .map(|s| {
+        .filter_map(|s| {
             let t = t_max * s as f64 / 48.0;
-            map(t, miloushev_x_from_product_and_d(prod, d, t))
+            let val = miloushev_x_from_product_and_d(prod, d, t);
+            if use_log && val < 10.0_f64.powf(log_lo) {
+                None
+            } else {
+                Some(map(t, val))
+            }
         })
         .collect();
-    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6, curve_col)));
+    if pts.len() >= 2 {
+        painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6, curve_col)));
+    }
     for &(t, x_obs, x_err) in &accepted {
-        let p_lo = map(t, (x_obs - x_err).max(0.0));
+        let lo_val = if use_log {
+            (x_obs - x_err).max(10.0_f64.powf(log_lo))
+        } else {
+            (x_obs - x_err).max(0.0)
+        };
+        let p_lo = map(t, lo_val);
         let p_hi = map(t, x_obs + x_err);
         painter.line_segment([p_lo, p_hi], egui::Stroke::new(1.1, egui::Color32::WHITE));
         painter.circle_filled(map(t, x_obs), 3.0, curve_col);

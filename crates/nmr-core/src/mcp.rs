@@ -7791,6 +7791,7 @@ impl McpServer {
                             "product_rate_s2": r.product_rate_s2,
                             "chi2_red": r.chi2_red,
                             "ci_reliable": r.ci_reliable,
+                            "warnings": r.warnings,
                             "result": r,
                         });
                         results.push(summary);
@@ -7809,6 +7810,7 @@ impl McpServer {
                                 "product_rate_s2": r.product_rate_s2,
                                 "chi2_red": r.chi2_red,
                                 "ci_reliable": r.ci_reliable,
+                                "warnings": r.warnings,
                                 "result": r,
                             }));
                         }
@@ -7829,6 +7831,7 @@ impl McpServer {
                             "d_at_lower_bound": r.d_at_lower_bound,
                             "d_upper_95_s_inv": r.d_upper_95_s_inv,
                             "effective_d_s_inv": r.effective_d_s_inv,
+                            "warnings": r.warnings,
                             "result": r,
                         })),
                         Err(e) => errors.push(json!({ "residue": ds.residue, "error": e })),
@@ -15398,5 +15401,54 @@ L10,1.30,0.05,0.02,0.042,0.040,0.002
             json!({ "table_text": multi_table, "residue": "G1,NOPE,L10" }),
         );
         assert_eq!(g_miss["result"]["isError"], true);
+    }
+
+    #[test]
+    fn test_zz_exchange_mcp_v3_miloushev_warnings_mirror() {
+        use crate::zz_exchange::{predict_four_curve, TwoStateZzParams};
+        let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+        // Symmetric degenerate case matching z7_miloushev_boundary_d hits the lower bound.
+        let p = TwoStateZzParams {
+            k_ab: 1.0,
+            k_ba: 1.0,
+            r1_a: 1.4,
+            r1_b: 1.4,
+            m_a0: 0.5,
+            m_b0: 0.5,
+            eta_a: 1.0,
+            eta_b: 1.0,
+        };
+        let mut rows = vec!["residue,t_mix_s,I_AA,I_BB,I_AB,I_BA,sigma".to_string()];
+        for &t in &[0.04, 0.08, 0.14, 0.22, 0.34, 0.50, 0.72, 1.0] {
+            let v = predict_four_curve(&p, t);
+            rows.push(format!(
+                "SYM,{t:.3},{:.6},{:.6},{:.6},{:.6},0.002",
+                v[0], v[1], v[2], v[3]
+            ));
+        }
+        let res = call_tool(
+            &mut server,
+            "zz_exchange_fit",
+            json!({
+                "table_text": rows.join("\n"),
+                "model": "miloushev",
+                "mc_replicates": 0
+            }),
+        );
+        assert_ne!(res["result"]["isError"], true, "{res}");
+        let item = &res["result"]["structuredContent"]["results"][0];
+        assert_eq!(item["d_at_lower_bound"], true, "{item}");
+        assert!(item["d_upper_95_s_inv"].is_null());
+        let top_w = item["warnings"]
+            .as_array()
+            .expect("V3: results[0].warnings");
+        let inner_w = item["result"]["warnings"].as_array().unwrap();
+        assert_eq!(top_w, inner_w);
+        assert!(
+            top_w
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("2*sqrt(P_lo95)")),
+            "V2/V3: expected lower-bound 2*sqrt(P_lo95) warning, got {top_w:?}"
+        );
     }
 }

@@ -368,7 +368,7 @@ fn render_miloushev_text(
     )];
     let d_str = if r.d_at_lower_bound {
         format!(
-            "D >= {} s^-1 (lower bound 2*sqrt(P); unconstrained above by X(T) when R1_A != R1_B)",
+            "D >= {} s^-1 (lower bound 2*sqrt(P_lo95); unconstrained above by X(T) when R1_A != R1_B)",
             fmt_sig(r.effective_d_s_inv.ci95_lo)
         )
     } else if let (Some(se), Some(hi)) = (r.effective_d_s_inv.std_err, r.effective_d_s_inv.ci95_hi)
@@ -382,7 +382,7 @@ fn render_miloushev_text(
         )
     } else {
         format!(
-            "D >= {} s^-1 (lower bound 2*sqrt(P); upper value unconstrained)",
+            "D >= {} s^-1 (lower bound 2*sqrt(P_lo95); upper value unconstrained)",
             fmt_sig(r.effective_d_s_inv.ci95_lo)
         )
     };

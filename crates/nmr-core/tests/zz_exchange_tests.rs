@@ -1542,3 +1542,131 @@ fn y1_miloushev_profile_upper_limit_covers_true_d_above_bound() {
         );
     }
 }
+
+#[test]
+fn v1_v2_miloushev_d_ci_respects_physical_bound_and_degenerate_coverage() {
+    use nmr_core::zz_exchange::{predict_four_curve, TwoStateZzParams};
+    let cases = [
+        (
+            "0.8_2.4/1.1_1.8",
+            0.8_f64,
+            2.4_f64,
+            1.1_f64,
+            1.8_f64,
+            0.75_f64,
+            0.25_f64,
+        ),
+        (
+            "0.3_1.5/1.0_1.9",
+            0.3_f64,
+            1.5_f64,
+            1.0_f64,
+            1.9_f64,
+            0.83_f64,
+            0.17_f64,
+        ),
+        (
+            "degen_2.0_2.0/1.2_1.2",
+            2.0_f64,
+            2.0_f64,
+            1.2_f64,
+            1.2_f64,
+            0.50_f64,
+            0.50_f64,
+        ),
+    ];
+    let delays = [0.02, 0.05, 0.10, 0.18, 0.30, 0.45, 0.70, 1.0];
+    let noise = 0.003_f64;
+    let n_runs = 60usize;
+
+    for (label, k_ab, k_ba, r1_a, r1_b, m_a0, m_b0) in cases {
+        let p = TwoStateZzParams {
+            k_ab,
+            k_ba,
+            r1_a,
+            r1_b,
+            m_a0,
+            m_b0,
+            eta_a: 1.0,
+            eta_b: 0.9,
+        };
+        let prod_true = k_ab * k_ba;
+        let d_true = ((r1_a - r1_b + k_ab - k_ba).powi(2) + 4.0 * prod_true).sqrt();
+        let mut rng = Rng::new(0x5631_5632_u64 ^ ((k_ab * 1000.0) as u64));
+        let mut accepted = 0usize;
+        let mut bound_hits = 0usize;
+        let mut bound_covered = 0usize;
+        let mut prod_covered = 0usize;
+        let mut zero_lo_count = 0usize;
+        let mut below_phys_count = 0usize;
+
+        for _ in 0..n_runs {
+            let mut obs = Vec::new();
+            for &t in &delays {
+                let v = predict_four_curve(&p, t);
+                for (ki, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+                    obs.push(ZzObservation {
+                        t_mix_s: t,
+                        kind,
+                        intensity: v[ki] + rng.normal(0.0, noise),
+                        sigma: noise,
+                        status: PeakObservationStatus::Observed,
+                    });
+                }
+            }
+            let ds = ZzResidueDataset {
+                residue: label.to_string(),
+                pulse_sequence: ZzPulseSequence::Conventional15N,
+                timings: ZzTransferTimings::default(),
+                observations: obs,
+            };
+            let Ok(m) = fit_miloushev_composite_ratio(&ds, None, 250) else {
+                continue;
+            };
+            accepted += 1;
+            let phys_lo = 2.0 * m.product_rate_s2.ci95_lo.max(0.0).sqrt();
+            if m.effective_d_s_inv.ci95_lo < phys_lo - 1.0e-12 {
+                below_phys_count += 1;
+            }
+            if m.product_rate_s2.ci95_lo > 0.0 && m.effective_d_s_inv.ci95_lo <= 0.0 {
+                zero_lo_count += 1;
+            }
+            assert!(
+                m.effective_d_s_inv.ci95_lo <= m.effective_d_s_inv.value + 1.0e-12,
+                "V1 {label}: ci95_lo ({}) > d_est ({})",
+                m.effective_d_s_inv.ci95_lo,
+                m.effective_d_s_inv.value
+            );
+            if let Some(d_hi) = m.effective_d_s_inv.ci95_hi {
+                assert!(
+                    d_hi >= m.effective_d_s_inv.value - 1.0e-12,
+                    "V1 {label}: ci95_hi ({d_hi}) < d_est ({})",
+                    m.effective_d_s_inv.value
+                );
+            }
+            if m.product_rate_s2.ci95_lo <= prod_true && prod_true <= m.product_rate_s2.ci95_hi {
+                prod_covered += 1;
+            }
+            if m.d_at_lower_bound {
+                bound_hits += 1;
+                if d_true >= m.effective_d_s_inv.ci95_lo - 1.0e-12 {
+                    bound_covered += 1;
+                }
+            }
+        }
+        println!(
+            "V1/V2 {label}: accepted={accepted}/{n_runs}, prod_cov={prod_covered}/{accepted}, bound_hits={bound_hits}/{accepted}, bound_cov={bound_covered}/{bound_hits}, below_phys={below_phys_count}, zero_lo={zero_lo_count}"
+        );
+        assert_eq!(
+            below_phys_count, 0,
+            "V1 {label}: ci95_lo below 2*sqrt(P_lo95)"
+        );
+        assert_eq!(zero_lo_count, 0, "V1 {label}: ci95_lo <= 0 for positive P");
+        if label.starts_with("degen") && bound_hits > 0 {
+            assert!(
+                bound_covered * 10 >= bound_hits * 9,
+                "V2 degenerate: expected >=90% coverage of D >= 2*sqrt(P_lo95), got {bound_covered}/{bound_hits}"
+            );
+        }
+    }
+}

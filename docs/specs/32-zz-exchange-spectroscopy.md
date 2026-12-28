@@ -77,7 +77,8 @@ Enforces $\text{denom}(T) > 3\,\sigma_{\text{denom}}(T)$ and reports `product_ra
 
 **Boundary behavior at $D = 2\sqrt{k_{AB} k_{BA}}$ (`1A`):** When the optimizer lands on the physical lower bound `d_at_lower_bound = true` (or the 2×2 covariance fails), `X(T)` does **not** constrain $D$ from above when $R_{1A} \neq R_{1B}$. Therefore:
 - `d_upper_95_s_inv = None`, `effective_d_s_inv.std_err = None`, and `effective_d_s_inv.ci95_hi = None` (never `± 0` or a spurious finite upper bound, and zero `NaN` in JSON).
-- All interfaces report $D \ge 2\sqrt{P}$ (the identifiable lower bound `ci95_lo`) with an explicit warning.
+- All interfaces report $D \ge 2\sqrt{P_{\text{lo95}}}$ (the genuine one-sided 95% lower bound from the profile CI on $P$) with an explicit warning.
+- On the interior path, `effective_d_s_inv.ci95_lo` is clamped to `>= 2 * sqrt(P_lo95)` so the reported lower confidence bound never drops below the physical bound (or hits `0.0` for positive $P$).
 - `product_rate_s2` retains its 2D profile-likelihood 95% confidence interval ($\Delta\chi^2 = 3.8415$).
 
 ---

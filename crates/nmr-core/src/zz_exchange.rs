@@ -2321,28 +2321,36 @@ pub fn fit_miloushev_composite_ratio(
             (v.is_finite() && v > 0.0).then(|| v.sqrt())
         })
         .unwrap_or(f64::NAN);
-    let mut prod_ci_lo = (prod - Z95 * se_prod).max(0.0);
-    let mut prod_ci_hi = prod + Z95 * se_prod;
+    let (p_lo, p_hi) = miloushev_profile_product_ci(&accepted_pts, prod, chi2);
+    let mut prod_ci_lo = p_lo.max(0.0);
+    let mut prod_ci_hi = p_hi.max(prod);
+    let d_phys_lo = 2.0 * prod_ci_lo.sqrt();
     let mut d_se_opt = Some(se_d);
-    let mut d_ci_lo = (d - Z95 * se_d).max(0.0);
-    let mut d_ci_hi_opt = Some(d + Z95 * se_d);
+    let mut d_ci_lo = (d - Z95 * se_d).max(d_phys_lo).min(d);
+    let mut d_ci_hi_opt = Some((d + Z95 * se_d).max(d));
     let mut d_at_lower_bound = false;
     let d_upper_95_s_inv = None;
 
-    // Decision 1A (Y1 / W2): When D hits its lower bound 2*sqrt(prod) or 2x2 covariance fails,
-    // do NOT report a numeric upper limit or ±SE on D; report D >= 2*sqrt(P) while keeping the
-    // 2D profile-likelihood 95% interval for product_rate_s2.
+    // Decision 1A (Y1 / W2 / V2): When D hits its lower bound 2*sqrt(prod) or 2x2 covariance fails,
+    // do NOT report a numeric upper limit or ±SE on D; report D >= 2*sqrt(P_lo95) (genuine one-sided
+    // 95% lower bound from the profile CI on P) while keeping the 2D profile-likelihood 95% interval
+    // for product_rate_s2.
     if !se_prod.is_finite() || !se_d.is_finite() || extra <= 1.0e-2 {
         d_at_lower_bound = true;
-        let (p_lo, p_hi) = miloushev_profile_product_ci(&accepted_pts, prod, chi2);
-        prod_ci_lo = p_lo;
-        prod_ci_hi = p_hi;
-        se_prod = ((p_hi - p_lo) / (2.0 * Z95)).max(1.0e-12);
-        d_ci_lo = 2.0 * prod.sqrt();
+        prod_ci_lo = p_lo.max(0.0);
+        prod_ci_hi = p_hi.max(prod);
+        se_prod = ((prod_ci_hi - prod_ci_lo) / (2.0 * Z95)).max(1.0e-12);
+        d_ci_lo = (2.0 * prod_ci_lo.sqrt()).min(d);
         d_se_opt = None;
         d_ci_hi_opt = None;
         warnings.push(format!(
-            "Boundary constraint: D reached lower bound D >= 2*sqrt(k_AB*k_BA) = {:.4} s^-1; X(T) does not constrain D from above when R1_A != R1_B (no SE or upper limit reported for D; product CI computed from (P, D) profile, Δchi2 = 3.841)",
+            "Boundary constraint: D reached lower bound D >= 2*sqrt(P_lo95) = {:.4} s^-1 (from lower 95% profile bound on k_AB*k_BA); X(T) does not constrain D from above when R1_A != R1_B (no SE or upper limit reported for D; product CI computed from (P, D) profile, Δchi2 = 3.841)",
+            d_ci_lo
+        ));
+    } else if d - Z95 * se_d < d_phys_lo {
+        // V1: Interior Gaussian lower bound crossed below physical bound 2*sqrt(P_lo95).
+        warnings.push(format!(
+            "Lower 95% CI bound on D clamped to physical bound 2*sqrt(P_lo95) = {:.4} s^-1",
             d_ci_lo
         ));
     }
