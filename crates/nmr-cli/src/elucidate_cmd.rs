@@ -13,7 +13,7 @@
 //! - Shannon, C. E., *Bell Syst. Tech. J.* **1948**, 27, 379–423; Lindley, D. V.,
 //!   *Ann. Math. Stat.* **1956**, 27, 986–1005 (expected mutual information gain in bits).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
@@ -176,13 +176,23 @@ struct ElucidateGenerationSummary {
     status: SearchStatus,
     used_guided_search: bool,
     generated_count: usize,
+    /// Total raw user-supplied candidates in input JSON before dedup/capping (AA1/N5).
+    supplied_count: usize,
+    /// User-supplied candidates dropped because supplied inputs alone exceeded 512 (AA1/N5).
+    supplied_dropped: usize,
     passed_to_ranking: usize,
-    /// Generated candidates kept after NMR-evidence selection (excludes user-supplied inputs; Z1).
+    /// Generated candidates placed into the ranking pool (excludes duplicates of supplied; AA1).
     #[serde(skip)]
     generated_kept: usize,
-    /// Unique user-supplied candidates appended after generated candidates (Z1).
+    /// Generated candidates already matched by a user-supplied candidate (AA1).
     #[serde(skip)]
-    supplied_merged: usize,
+    generated_matched_supplied: usize,
+    /// Unique user-supplied candidates kept in the ranking pool (AA1).
+    #[serde(skip)]
+    supplied_kept: usize,
+    /// Duplicate user-supplied candidates deduplicated against earlier supplied entries (AA1).
+    #[serde(skip)]
+    supplied_dups: usize,
     violations_are_upper_bounds: bool,
     nodes_explored: u64,
     elapsed_ms: f64,
@@ -450,25 +460,48 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         if let Some(msg) = trunc_msg {
             let _ = writeln!(out, "  WARNING (cap):    {msg}");
         }
-        // Z1: track generated candidates kept separately from user-supplied candidates
-        // so set-aside / scored / filtered arithmetic never mixes the two sets.
+        if gen.supplied_dropped > 0 {
+            let _ = writeln!(
+                out,
+                "  WARNING (cap):    {} user-supplied candidate(s) exceeded the {MAX_ELUCIDATE_CANDIDATES}-candidate ranking pool and were dropped",
+                gen.supplied_dropped
+            );
+        }
+        // AA1/Z1/N5: track user-supplied and generated candidates separately and always
+        // emit NOTE whenever supplied candidates, set-aside generated candidates, dropped
+        // supplied candidates, or filtered candidates are present.
         let ranked_len = s.ranked_candidates.len();
-        let set_aside = gen.generated_count.saturating_sub(gen.generated_kept);
+        let set_aside = gen
+            .generated_count
+            .saturating_sub(gen.generated_kept + gen.generated_matched_supplied);
         let filtered = gen.passed_to_ranking.saturating_sub(ranked_len);
-        if set_aside > 0 || filtered > 0 {
-            if gen.supplied_merged > 0 {
+        if gen.supplied_count > 0 || set_aside > 0 || filtered > 0 || gen.supplied_dropped > 0 {
+            let dup_note = if gen.generated_matched_supplied > 0 {
+                format!(", {} already supplied", gen.generated_matched_supplied)
+            } else {
+                String::new()
+            };
+            if gen.supplied_count > 0 {
+                let mut sup_parts = vec![format!("{} kept", gen.supplied_kept)];
+                if gen.supplied_dups > 0 {
+                    sup_parts.push(format!("{} dup", gen.supplied_dups));
+                }
+                if gen.supplied_dropped > 0 {
+                    sup_parts.push(format!("{} dropped", gen.supplied_dropped));
+                }
                 let _ = writeln!(
                     out,
-                    "  NOTE:             {} generated ({} kept, {set_aside} set aside) + {} supplied = {} scored, {ranked_len} ranked ({filtered} filtered).",
+                    "  NOTE:             {} generated ({} kept, {set_aside} set aside{dup_note}) + {} supplied ({}) = {} scored, {ranked_len} ranked ({filtered} filtered).",
                     gen.generated_count,
                     gen.generated_kept,
-                    gen.supplied_merged,
+                    gen.supplied_count,
+                    sup_parts.join(", "),
                     gen.passed_to_ranking
                 );
             } else {
                 let _ = writeln!(
                     out,
-                    "  NOTE:             {} generated ({} kept, {set_aside} set aside), {ranked_len} ranked ({filtered} filtered).",
+                    "  NOTE:             {} generated ({} kept, {set_aside} set aside{dup_note}), {ranked_len} ranked ({filtered} filtered).",
                     gen.generated_count, gen.generated_kept
                 );
             }
@@ -849,11 +882,45 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         )
         .map_err(|e| format!("de novo generation failed: {e}"))?;
         let generated_count = gen_res.structures.len();
+        let mut gen_warnings = gen_res.warnings;
+        // AA1/N5: prioritize user-supplied candidates FIRST into the 512-candidate ranking
+        // pool (deduplicating by canonical SMILES when valid), then fill remaining slots
+        // from NMR-evidence-selected generated candidates (skipping duplicates of supplied).
+        let dedup_key = |raw: &str| -> String {
+            validate_candidate_smiles(raw, None)
+                .map(|v| v.canonical_smiles)
+                .unwrap_or_else(|_| raw.trim().to_string())
+        };
+        let supplied_count = payload.candidates.len();
+        let mut merged: Vec<String> = Vec::with_capacity(MAX_ELUCIDATE_CANDIDATES);
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+        let mut supplied_kept = 0usize;
+        let mut supplied_dups = 0usize;
+        let mut supplied_dropped = 0usize;
+        for c in payload.candidates {
+            let key = dedup_key(&c);
+            if !seen_keys.insert(key) {
+                supplied_dups += 1;
+                continue;
+            }
+            if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
+                supplied_dropped += 1;
+                continue;
+            }
+            merged.push(c);
+            supplied_kept += 1;
+        }
+        if supplied_dropped > 0 {
+            gen_warnings.push(format!(
+                "{supplied_dropped} user-supplied candidate(s) exceeded the {MAX_ELUCIDATE_CANDIDATES}-candidate ranking pool and were dropped"
+            ));
+        }
+
         // U1: score ALL generated candidates by actual Phase 38 NMR evidence before
-        // capping to `rank_cap` so raising `--gen-max-candidates` (e.g. 500 -> 5000) never
-        // drops a better-fitting candidate behind an earlier canonical-key label.
+        // filling remaining slots so raising `--gen-max-candidates` (e.g. 500 -> 5000)
+        // never drops a better-fitting candidate behind an earlier canonical-key label.
         let rank_cap = MAX_ELUCIDATE_CANDIDATES.min(DEFAULT_INTERACTIVE_MAX_CANDIDATES);
-        let mut merged = select_top_candidates_by_nmr(
+        let selected_gen = select_top_candidates_by_nmr(
             &gen_res.structures,
             rank_cap,
             &observed,
@@ -861,30 +928,39 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             &sim_cfg,
             &score_cfg,
         );
-        let generated_kept = merged.len();
-        for c in payload.candidates {
+        let mut generated_kept = 0usize;
+        let mut generated_matched_supplied = 0usize;
+        for g in selected_gen {
+            let key = dedup_key(&g);
+            if seen_keys.contains(&key) {
+                generated_matched_supplied += 1;
+                continue;
+            }
             if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
                 break;
             }
-            if !merged.contains(&c) {
-                merged.push(c);
-            }
+            seen_keys.insert(key);
+            merged.push(g);
+            generated_kept += 1;
         }
         let passed_to_ranking = merged.len();
-        let supplied_merged = passed_to_ranking.saturating_sub(generated_kept);
         payload.candidates = merged;
         generation = Some(ElucidateGenerationSummary {
             formula: gen_res.formula,
             status: gen_res.status,
             used_guided_search: used_guided,
             generated_count,
+            supplied_count,
+            supplied_dropped,
             passed_to_ranking,
             generated_kept,
-            supplied_merged,
+            generated_matched_supplied,
+            supplied_kept,
+            supplied_dups,
             violations_are_upper_bounds: gen_res.violations_are_upper_bounds,
             nodes_explored: gen_res.nodes_explored,
             elapsed_ms: gen_res.elapsed_ms,
-            warnings: gen_res.warnings,
+            warnings: gen_warnings,
         });
     }
 

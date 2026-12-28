@@ -263,8 +263,8 @@ impl ElucidationPanelState {
 
     /// Load a built-in synthetic demo preset for Tab 1 and immediately run the CASE loop.
     pub fn load_elucidation_preset(&mut self, preset: ElucidationPreset) {
-        // Z2: cancel any in-flight frame-sliced run so it cannot overwrite the preset later.
-        self.loop_session = None;
+        // Z2/N6: cancel any in-flight frame-sliced run so it cannot overwrite the preset later.
+        let cancelled_inflight = self.loop_session.take().is_some();
         self.loop_launch_snapshot = None;
         self.active_preset_label = preset.label().to_string();
         match preset {
@@ -285,6 +285,10 @@ impl ElucidationPanelState {
             self.c13_shifts_text.clone(),
         ));
         self.run_loop();
+        if cancelled_inflight {
+            self.status_message
+                .push_str(" (cancelled previous in-flight run)");
+        }
     }
 
     /// Starts an incremental frame-sliced Tab 1 ranking session (U2) so scoring 200–500
@@ -1123,8 +1127,8 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
                     .button("Send All Candidates (up to 500) to Elucidation Loop")
                     .clicked()
             {
-                // Z2: cancel any in-flight Tab 1 frame-sliced run before loading new candidates.
-                state.loop_session = None;
+                // Z2/N6: cancel any in-flight Tab 1 frame-sliced run before loading new candidates.
+                let cancelled_inflight = state.loop_session.take().is_some();
                 state.loop_launch_snapshot = None;
                 // V3/V7: send the full pool (up to 500) so Phase 38 ranks by data before cutting.
                 let smiles: Vec<String> = res
@@ -1136,8 +1140,13 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
                 state.candidates_text = smiles.join("\n");
                 state.active_tab = ElucidationTab::Loop;
                 state.status_message = format!(
-                    "Loaded {} generated candidate(s) into Tab 1 for evidence ranking.",
-                    smiles.len()
+                    "Loaded {} generated candidate(s) into Tab 1 for evidence ranking.{}",
+                    smiles.len(),
+                    if cancelled_inflight {
+                        " (cancelled previous in-flight run)"
+                    } else {
+                        ""
+                    }
                 );
             }
         }
@@ -3152,6 +3161,13 @@ mod tests {
             "Z2: load_elucidation_preset must clear in-flight loop_session"
         );
         assert!(state.loop_launch_snapshot.is_none());
+        assert!(
+            state
+                .status_message
+                .contains("(cancelled previous in-flight run)"),
+            "N6: expected cancellation notice in status_message, got: {}",
+            state.status_message
+        );
         assert!(!state.is_loop_ranking_stale());
         let expected_top = state.session_result.as_ref().unwrap().ranked_candidates[0]
             .canonical_smiles

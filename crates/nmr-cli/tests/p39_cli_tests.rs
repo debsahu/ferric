@@ -371,7 +371,7 @@ fn z1_elucidate_note_separates_supplied_from_generated_counts() {
     let txt1 = String::from_utf8_lossy(&out1.stdout);
     assert!(
         txt1.contains(
-            "550 generated (500 kept, 50 set aside) + 3 supplied = 503 scored, 500 ranked (3 filtered)."
+            "550 generated (500 kept, 50 set aside) + 3 supplied (3 kept) = 503 scored, 500 ranked (3 filtered)."
         ),
         "unexpected Z1 case 1 NOTE:\n{}",
         &txt1[..txt1.len().min(900)]
@@ -404,10 +404,147 @@ fn z1_elucidate_note_separates_supplied_from_generated_counts() {
     let txt2 = String::from_utf8_lossy(&out2.stdout);
     assert!(
         txt2.contains(
-            "500 generated (500 kept, 0 set aside) + 1 supplied = 501 scored, 500 ranked (1 filtered)."
+            "500 generated (500 kept, 0 set aside) + 1 supplied (1 kept) = 501 scored, 500 ranked (1 filtered)."
         ),
         "unexpected Z1 case 2 NOTE:\n{}",
         &txt2[..txt2.len().min(900)]
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
+}
+
+#[test]
+fn aa1_n5_supplied_priority_duplicate_and_over_512_drop() {
+    let bin = env!("CARGO_BIN_EXE_ferric");
+    let ws = std::env::temp_dir().join(format!("ferric_aa1_n5_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // 1. 15 genuine C8H10O supplied isomers + --generate default 500:
+    // ALL 15 supplied kept (supplied_dropped == 0) and NOTE printed even with filtered == 0.
+    let fifteen = [
+        "CCOc1ccccc1",
+        "COc1ccccc1C",
+        "COc1cccc(C)c1",
+        "COc1ccc(C)cc1",
+        "Oc1ccccc1CC",
+        "Oc1cccc(CC)c1",
+        "Oc1ccc(CC)cc1",
+        "CC(O)c1ccccc1",
+        "OCCc1ccccc1",
+        "Cc1ccc(O)cc1C",
+        "Cc1cc(C)cc(O)c1",
+        "Cc1ccc(CO)cc1",
+        "Cc1ccc(C)c(O)c1",
+        "Cc1ccccc1CO",
+        "Cc1cccc(CO)c1",
+    ];
+    let p1 = ws.join("fifteen.json");
+    std::fs::write(
+        &p1,
+        serde_json::json!({
+            "candidates": fifteen,
+            "formula": "C8H10O"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out1 = std::process::Command::new(bin)
+        .args(["elucidate", "--input", p1.to_str().unwrap(), "--generate"])
+        .output()
+        .expect("run aa1 fifteen");
+    assert!(out1.status.success());
+    let txt1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        txt1.contains("NOTE:") && txt1.contains("15 supplied (15 kept)"),
+        "expected NOTE with 15 supplied kept even when filtered == 0:\n{}",
+        &txt1[..txt1.len().min(1000)]
+    );
+
+    // 2. Duplicate supplied structure (CCOc1ccccc1) acknowledged as supplied_count == 1.
+    let p2 = ws.join("dup.json");
+    std::fs::write(
+        &p2,
+        serde_json::json!({
+            "candidates": ["CCOc1ccccc1"],
+            "formula": "C8H10O"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "elucidate",
+            "--input",
+            p2.to_str().unwrap(),
+            "--generate",
+            "--json",
+        ])
+        .output()
+        .expect("run aa1 dup");
+    assert!(out2.status.success());
+    let j2: Value = serde_json::from_slice(&out2.stdout).unwrap();
+    assert_eq!(j2["generation"]["supplied_count"], 1);
+    assert_eq!(j2["generation"]["supplied_dropped"], 0);
+
+    // 3. > 512 supplied candidates (520 invalid distinct strings) -> supplied_dropped == 8,
+    // explicit WARNING (cap): in text output and generation.warnings[].
+    let many: Vec<String> = (0..520).map(|i| format!("BAD_SUPPLIED_{i}")).collect();
+    let p3 = ws.join("over512.json");
+    std::fs::write(
+        &p3,
+        serde_json::json!({
+            "candidates": many,
+            "formula": "C4H8O"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out3 = std::process::Command::new(bin)
+        .args([
+            "elucidate",
+            "--input",
+            p3.to_str().unwrap(),
+            "--generate",
+            "--gen-max-candidates",
+            "10",
+            "--json",
+        ])
+        .output()
+        .expect("run aa1 over512 json");
+    // All 512 kept supplied candidates are invalid, so ranked_candidates is empty (rc=1),
+    // yet JSON stdout still contains the full generation summary with supplied_dropped == 8!
+    let j3: Value = serde_json::from_slice(&out3.stdout).unwrap();
+    assert_eq!(j3["generation"]["supplied_count"], 520);
+    assert_eq!(j3["generation"]["supplied_dropped"], 8);
+    assert!(
+        j3["generation"]["warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w
+                .as_str()
+                .unwrap_or("")
+                .contains("8 user-supplied candidate(s) exceeded")),
+        "expected drop warning in generation.warnings: {:?}",
+        j3["generation"]["warnings"]
+    );
+    let out3_txt = std::process::Command::new(bin)
+        .args([
+            "elucidate",
+            "--input",
+            p3.to_str().unwrap(),
+            "--generate",
+            "--gen-max-candidates",
+            "10",
+        ])
+        .output()
+        .expect("run aa1 over512 text");
+    let txt3 = String::from_utf8_lossy(&out3_txt.stdout);
+    assert!(
+        txt3.contains("WARNING (cap):    8 user-supplied candidate(s) exceeded"),
+        "expected WARNING (cap) in text output:\n{}",
+        &txt3[..txt3.len().min(1000)]
     );
 
     let _ = std::fs::remove_dir_all(&ws);
