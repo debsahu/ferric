@@ -314,7 +314,7 @@ pub fn convert_zz_exchange_kon(
             ligand_conc_err_m,
         )
         .map_err(PyValueError::new_err)?;
-        serde_json::to_value(&est).map_err(|e| PyValueError::new_err(e.to_string()))
+        serde_json::to_value(est).map_err(|e| PyValueError::new_err(e.to_string()))
     })?;
     json_to_py(py, &val)
 }
