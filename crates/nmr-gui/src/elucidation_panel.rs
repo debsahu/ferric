@@ -49,9 +49,7 @@ use nmr_core::chem_analyt::structure_gen::{
     generate_structures, parse_molecular_formula, SearchStatus, StructureGenConfig,
     StructureGenConstraints, StructureGenResult,
 };
-use nmr_core::chem_analyt::structure_gen_guided::{
-    generate_structures_auto, generate_structures_guided, GuidedSearchConfig,
-};
+use nmr_core::chem_analyt::structure_gen_guided::{GuidedSearchConfig, GuidedSearchSession};
 use nmr_core::chem_analyt::AnalytMol;
 use nmr_core::evidence_graph::EvidenceGraph;
 use nmr_core::lazy_model_loader::LazyModelState;
@@ -191,6 +189,8 @@ pub struct ElucidationPanelState {
     pub gen_result: Option<StructureGenResult>,
     pub gen_error: Option<String>,
     pub gen_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    pub gen_snapshot: Option<String>,
+    pub gen_session: Option<std::sync::Arc<std::sync::Mutex<GuidedSearchSession>>>,
     pub status_message: String,
 }
 
@@ -241,6 +241,8 @@ impl ElucidationPanelState {
             gen_result: None,
             gen_error: None,
             gen_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gen_snapshot: None,
+            gen_session: None,
             status_message: "Elucidation Studio ready (synthetic demos loaded).".to_string(),
         };
         st.load_elucidation_preset(ElucidationPreset::ConstitutionalIsomers);
@@ -630,13 +632,168 @@ pub fn render_elucidation_panel(
     actions
 }
 
+fn current_gen_snapshot(state: &ElucidationPanelState) -> String {
+    format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        state.gen_formula.trim(),
+        state.gen_mode,
+        state.gen_seed,
+        state.gen_max_candidates,
+        state.gen_max_nodes,
+        state.gen_max_hmbc_violations,
+        state.gen_max_cosy_violations,
+        state.gen_exclude_strained_cages,
+        state.gen_constraints_json.trim()
+    )
+}
+
+const EXAMPLE_CONSTRAINTS_JSON: &str = r#"{
+  "atom_constraints": [
+    { "id": 0, "element": "C", "carbon_multiplicity": "CH3", "exact_h_count": null, "h_count_range": null, "exchangeable": false, "label": "Me1" },
+    { "id": 1, "element": "C", "carbon_multiplicity": "C",   "exact_h_count": null, "h_count_range": null, "exchangeable": false, "label": "C=O" },
+    { "id": 2, "element": "O", "carbon_multiplicity": null,  "exact_h_count": null, "h_count_range": null, "exchangeable": false, "label": "O" },
+    { "id": 3, "element": "C", "carbon_multiplicity": "CH2", "exact_h_count": null, "h_count_range": null, "exchangeable": false, "label": "CH2" },
+    { "id": 4, "element": "C", "carbon_multiplicity": "CH3", "exact_h_count": null, "h_count_range": null, "exchangeable": false, "label": "Me2" }
+  ],
+  "correlations": [
+    { "kind": "Hmbc", "from_nodes": [0], "to_nodes": [1], "allow_long_range": false, "label": "2J Me1->CO" },
+    { "kind": "Cosy", "from_nodes": [3], "to_nodes": [4], "allow_long_range": false, "label": "3J CH2-Me2" }
+  ],
+  "required_fragments": [],
+  "forbidden_fragments": []
+}"#;
+
+fn draw_mol_thumbnail(ui: &mut egui::Ui, smiles: &str) {
+    let size = egui::vec2(104.0, 56.0);
+    let (rect, _resp) = ui.allocate_exact_size(size, egui::Sense::hover());
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(248, 250, 252));
+    painter.rect_stroke(
+        rect,
+        4.0,
+        egui::Stroke::new(0.75, egui::Color32::from_gray(215)),
+        egui::StrokeKind::Inside,
+    );
+    let Ok(mut mol) = AnalytMol::from_smiles(smiles) else {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            "?",
+            egui::FontId::monospace(11.0),
+            egui::Color32::from_gray(130),
+        );
+        return;
+    };
+    if mol.atoms.is_empty() {
+        return;
+    }
+    mol.generate_2d_coords_if_missing();
+    let (mut min_x, mut max_x) = (f64::INFINITY, f64::NEG_INFINITY);
+    let (mut min_y, mut max_y) = (f64::INFINITY, f64::NEG_INFINITY);
+    for a in &mol.atoms {
+        min_x = min_x.min(a.x);
+        max_x = max_x.max(a.x);
+        min_y = min_y.min(a.y);
+        max_y = max_y.max(a.y);
+    }
+    let span_x = (max_x - min_x).max(1.0);
+    let span_y = (max_y - min_y).max(1.0);
+    let pad = 9.0f32;
+    let draw_w = (rect.width() - 2.0 * pad).max(10.0);
+    let draw_h = (rect.height() - 2.0 * pad).max(10.0);
+    let scale = (draw_w as f64 / span_x).min(draw_h as f64 / span_y);
+    let cx = 0.5 * (min_x + max_x);
+    let cy = 0.5 * (min_y + max_y);
+    let to_pt = |x: f64, y: f64| -> egui::Pos2 {
+        egui::pos2(
+            rect.center().x + ((x - cx) * scale) as f32,
+            rect.center().y - ((y - cy) * scale) as f32,
+        )
+    };
+    let bond_col = egui::Color32::from_gray(45);
+    for b in &mol.bonds {
+        let p1 = to_pt(mol.atoms[b.a].x, mol.atoms[b.a].y);
+        let p2 = to_pt(mol.atoms[b.b].x, mol.atoms[b.b].y);
+        let d = p2 - p1;
+        let len = d.length().max(1e-3);
+        let perp = egui::vec2(-d.y / len, d.x / len) * 2.1;
+        if b.order == 2 {
+            painter.line_segment([p1 + perp, p2 + perp], egui::Stroke::new(1.1, bond_col));
+            painter.line_segment([p1 - perp, p2 - perp], egui::Stroke::new(1.1, bond_col));
+        } else if b.order == 3 {
+            painter.line_segment([p1, p2], egui::Stroke::new(1.1, bond_col));
+            painter.line_segment(
+                [p1 + perp * 1.4, p2 + perp * 1.4],
+                egui::Stroke::new(1.0, bond_col),
+            );
+            painter.line_segment(
+                [p1 - perp * 1.4, p2 - perp * 1.4],
+                egui::Stroke::new(1.0, bond_col),
+            );
+        } else {
+            painter.line_segment([p1, p2], egui::Stroke::new(1.2, bond_col));
+        }
+    }
+    for a in &mol.atoms {
+        if a.element == "C" {
+            continue;
+        }
+        let pt = to_pt(a.x, a.y);
+        let col = match a.element.as_str() {
+            "O" => egui::Color32::from_rgb(185, 28, 28),
+            "N" => egui::Color32::from_rgb(29, 78, 216),
+            "S" => egui::Color32::from_rgb(161, 98, 7),
+            "F" | "Cl" => egui::Color32::from_rgb(21, 128, 61),
+            "Br" | "I" => egui::Color32::from_rgb(126, 34, 206),
+            _ => egui::Color32::from_gray(55),
+        };
+        painter.circle_filled(pt, 5.2, egui::Color32::from_rgb(248, 250, 252));
+        painter.text(
+            pt,
+            egui::Align2::CENTER_CENTER,
+            &a.element,
+            egui::FontId::proportional(9.5),
+            col,
+        );
+    }
+}
+
 fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
+    // Advance any active frame-sliced Stage 3 guided search (keeps UI 60 fps & Cancel instant
+    // on both native desktop and wasm32-unknown-unknown!).
+    let mut active_progress: Option<(usize, usize, usize, u64)> = None;
+    if let Some(sess_arc) = state.gen_session.clone() {
+        let mut finished = false;
+        let mut snapshot: Option<StructureGenResult> = None;
+        if let Ok(mut sess) = sess_arc.lock() {
+            finished = sess.step_restarts(1);
+            active_progress = Some(sess.progress());
+            snapshot = Some(sess.finish());
+        }
+        if let Some(res) = snapshot {
+            state.gen_result = Some(res);
+        }
+        if finished {
+            state.gen_session = None;
+            if let Some(ref res) = state.gen_result {
+                state.status_message = format!(
+                    "Generated {} structure(s) for {} ({:?}).",
+                    res.structures.len(),
+                    res.formula,
+                    res.status
+                );
+            }
+        } else {
+            ui.ctx().request_repaint();
+        }
+    }
+
     ui.heading(
         egui::RichText::new("De Novo Constitutional Structure Generator").size(TYPE_HEADER_PX),
     );
     ui.label(
         egui::RichText::new(
-            "Clean-room Stage 1 exhaustive, Stage 2 constraint-propagating, and Stage 3 Faulon (1996) guided search. Always enforces honest completeness reporting and node caps for responsive desktop & WASM execution.",
+            "Clean-room Stage 1 exhaustive, Stage 2 constraint-propagating, and Stage 3 Faulon (1996) frame-sliced guided search. Always enforces honest completeness reporting and node caps for responsive desktop & WASM execution.",
         )
         .size(TYPE_CAPTION_PX)
         .color(egui::Color32::from_gray(95)),
@@ -673,9 +830,25 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
     });
 
     ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.label(
+            egui::RichText::new("Optional Constraints JSON (DEPT/HSQC/COSY/HMBC/fragments):")
+                .size(TYPE_CAPTION_PX),
+        );
+        if ui.small_button("Insert Example (2-butanone)").clicked() {
+            state.gen_formula = "C4H8O".to_string();
+            state.gen_constraints_json = EXAMPLE_CONSTRAINTS_JSON.to_string();
+        }
+        if ui.small_button("Clear").clicked() {
+            state.gen_constraints_json.clear();
+        }
+    });
     ui.label(
-        egui::RichText::new("Optional Constraints JSON (DEPT/HSQC/COSY/HMBC/fragments):")
-            .size(TYPE_CAPTION_PX),
+        egui::RichText::new(
+            "Schema: {\"atom_constraints\":[{\"id\":0,\"element\":\"C\",\"carbon_multiplicity\":\"CH3\"}], \"correlations\":[{\"kind\":\"Hmbc\",\"from_nodes\":[0],\"to_nodes\":[1],\"allow_long_range\":false}], \"required_fragments\":[], \"forbidden_fragments\":[]}",
+        )
+        .size(TYPE_CAPTION_PX - 1.0)
+        .color(egui::Color32::from_gray(115)),
     );
     ui.add(
         egui::TextEdit::multiline(&mut state.gen_constraints_json)
@@ -685,14 +858,18 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
     );
 
     ui.add_space(6.0);
+    let is_running = state.gen_session.is_some();
     ui.horizontal(|ui| {
-        if ui.button("Generate Structures").clicked() {
+        if ui
+            .add_enabled(!is_running, egui::Button::new("Generate Structures"))
+            .clicked()
+        {
             state
                 .gen_cancel
                 .store(false, std::sync::atomic::Ordering::Relaxed);
             state.gen_error = None;
-            let parsed_formula = parse_molecular_formula(&state.gen_formula);
-            match parsed_formula {
+            state.gen_session = None;
+            match parse_molecular_formula(&state.gen_formula) {
                 Err(e) => state.gen_error = Some(e.to_string()),
                 Ok(formula) => {
                     let parsed_constraints = if state.gen_constraints_json.trim().is_empty() {
@@ -704,6 +881,7 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
                     match parsed_constraints {
                         Err(e) => state.gen_error = Some(e),
                         Ok(constraints) => {
+                            state.gen_snapshot = Some(current_gen_snapshot(state));
                             let cfg = StructureGenConfig {
                                 seed: state.gen_seed,
                                 max_candidates: state.gen_max_candidates,
@@ -715,61 +893,110 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
                                 cancel: Some(std::sync::Arc::clone(&state.gen_cancel)),
                                 ..Default::default()
                             };
-                            let gcfg = GuidedSearchConfig::default();
-                            let outcome = match state.gen_mode.as_str() {
-                                "exhaustive" => generate_structures(&formula, &constraints, &cfg)
-                                    .map(|r| (r, false)),
-                                "guided" => {
-                                    generate_structures_guided(&formula, &constraints, &cfg, &gcfg)
-                                        .map(|r| (r, true))
+                            let over_cap = cfg
+                                .max_exhaustive_heavy_atoms
+                                .is_some_and(|cap| formula.heavy_atom_count() > cap);
+                            let use_guided = state.gen_mode == "guided"
+                                || (state.gen_mode == "auto" && over_cap);
+                            if use_guided {
+                                match GuidedSearchSession::new(
+                                    &formula,
+                                    &constraints,
+                                    &cfg,
+                                    &GuidedSearchConfig::default(),
+                                ) {
+                                    Ok(sess) => {
+                                        state.gen_used_guided = true;
+                                        state.gen_session =
+                                            Some(std::sync::Arc::new(std::sync::Mutex::new(sess)));
+                                        state.status_message =
+                                            "Running frame-sliced Stage 3 guided search..."
+                                                .to_string();
+                                        ui.ctx().request_repaint();
+                                    }
+                                    Err(e) => state.gen_error = Some(e.to_string()),
                                 }
-                                _ => generate_structures_auto(&formula, &constraints, &cfg, &gcfg),
-                            };
-                            match outcome {
-                                Ok((res, used_guided)) => {
-                                    state.gen_used_guided = used_guided;
-                                    state.status_message = format!(
-                                        "Generated {} structure(s) for {} ({:?}).",
-                                        res.structures.len(),
-                                        res.formula,
-                                        res.status
-                                    );
-                                    state.gen_result = Some(res);
+                            } else {
+                                match generate_structures(&formula, &constraints, &cfg) {
+                                    Ok(res) => {
+                                        state.gen_used_guided = false;
+                                        state.status_message = format!(
+                                            "Generated {} structure(s) for {} ({:?}).",
+                                            res.structures.len(),
+                                            res.formula,
+                                            res.status
+                                        );
+                                        state.gen_result = Some(res);
+                                    }
+                                    Err(e) => state.gen_error = Some(e.to_string()),
                                 }
-                                Err(e) => state.gen_error = Some(e.to_string()),
                             }
                         }
                     }
                 }
             }
         }
-        if ui.button("Cancel").clicked() {
+        if ui
+            .add_enabled(is_running, egui::Button::new("Cancel"))
+            .clicked()
+        {
             state
                 .gen_cancel
                 .store(true, std::sync::atomic::Ordering::Relaxed);
-            state.status_message = "Cancellation requested.".to_string();
+            if let Some(sess_arc) = &state.gen_session {
+                if let Ok(mut sess) = sess_arc.lock() {
+                    sess.request_cancel();
+                    state.gen_result = Some(sess.finish());
+                }
+            }
+            state.gen_session = None;
+            state.status_message = "Search cancelled.".to_string();
         }
         if let Some(ref res) = state.gen_result {
             if !res.structures.is_empty()
                 && ui
-                    .button("Send Top Candidates to Elucidation Loop")
+                    .button("Send All Candidates (up to 500) to Elucidation Loop")
                     .clicked()
             {
-                let top_smiles: Vec<String> = res
+                // V3/V7: send the full pool (up to 500) so Phase 38 ranks by data before cutting.
+                let smiles: Vec<String> = res
                     .structures
                     .iter()
-                    .take(32)
+                    .take(500)
                     .map(|s| s.smiles.clone())
                     .collect();
-                state.candidates_text = top_smiles.join("\n");
+                state.candidates_text = smiles.join("\n");
                 state.active_tab = ElucidationTab::Loop;
                 state.status_message = format!(
-                    "Loaded {} generated candidate(s) into Tab 1.",
-                    top_smiles.len()
+                    "Loaded {} generated candidate(s) into Tab 1 for evidence ranking.",
+                    smiles.len()
                 );
             }
         }
     });
+
+    if let Some((done, total, found, nodes)) = active_progress {
+        let frac = if total > 0 {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ui.add_space(4.0);
+        ui.add(egui::ProgressBar::new(frac).show_percentage().text(format!(
+            "Restart {done}/{total} | {found} unique | {nodes} steps"
+        )));
+    }
+
+    if let Some(ref snap) = state.gen_snapshot {
+        if state.gen_result.is_some() && *snap != current_gen_snapshot(state) {
+            ui.add_space(4.0);
+            render_amber_banner(
+                ui,
+                "Results Out of Date",
+                "Inputs changed since the last run. Click 'Generate Structures' to refresh.",
+            );
+        }
+    }
 
     if let Some(ref err) = state.gen_error {
         ui.add_space(4.0);
@@ -814,15 +1041,17 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
         ui.add_space(4.0);
         egui::Grid::new("p39_gen_results_grid")
             .striped(true)
-            .num_columns(4)
+            .num_columns(5)
             .show(ui, |ui| {
                 ui.strong("#");
+                ui.strong("Structure");
                 ui.strong("SMILES");
                 ui.strong("HMBC v");
                 ui.strong("COSY v");
                 ui.end_row();
                 for (idx, s) in res.structures.iter().take(100).enumerate() {
                     ui.label(format!("{}", idx + 1));
+                    draw_mol_thumbnail(ui, &s.smiles);
                     ui.label(egui::RichText::new(&s.smiles).monospace());
                     ui.label(format!("{}", s.hmbc_violations));
                     ui.label(format!("{}", s.cosy_violations));

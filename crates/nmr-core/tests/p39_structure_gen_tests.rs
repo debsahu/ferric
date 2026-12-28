@@ -294,6 +294,78 @@ fn stage4_de_novo_elucidation_loop_integration() {
 }
 
 #[test]
+fn v2_absurd_large_formula_rejected_cleanly() {
+    for bad in ["C99999999H4", "C300H602", "C1000000000000000H2"] {
+        assert!(
+            parse_molecular_formula(bad).is_err(),
+            "expected clean error for {bad}"
+        );
+    }
+}
+
+#[test]
+fn v4_default_regioisomer_expansion_keeps_true_structure() {
+    // Default DeNovoElucidationConfig has run_regioisomer_expansion = true.
+    let smi = "CC(=O)CC";
+    let (formula, constraints) = constraints_from_smiles_ex(smi, true);
+    let val_cand = validate_candidate_smiles(smi, None).unwrap();
+    let sim =
+        simulate_candidate_spectra(&val_cand, &ForwardSimulationConfig::default(), None).unwrap();
+    let obs = ObservedSpectra {
+        h1_ppm: Some(sim.h1_peaks.iter().map(|s| s.shift_ppm).collect()),
+        c13_ppm: Some(sim.c13_peaks.iter().map(|s| s.shift_ppm).collect()),
+        h1_peaks: None,
+        c13_peaks: None,
+        hsqc: None,
+        hmbc: None,
+        cosy: None,
+        noesy: None,
+        roesy: None,
+    };
+    let default_cfg = DeNovoElucidationConfig::default();
+    assert!(default_cfg.run_regioisomer_expansion);
+    let res = run_de_novo_elucidation(
+        &formula,
+        &constraints,
+        &StructureGenConfig::default(),
+        &obs,
+        Some("CDCl3"),
+        &default_cfg,
+    )
+    .unwrap();
+    assert!(res.expansion.is_some());
+    let top = &res.elucidation.ranked_candidates[0];
+    let top_mol = AnalytMol::from_smiles(&top.smiles).unwrap();
+    let true_mol = AnalytMol::from_smiles(smi).unwrap();
+    assert_eq!(
+        top_mol.to_smiles(),
+        true_mol.to_smiles(),
+        "default expansion lost true rank-1 structure (got {})",
+        top.smiles
+    );
+}
+
+#[test]
+fn v8_guided_search_reports_search_budget_completed() {
+    let (formula, constraints) = constraints_from_smiles_ex("CCCC", true);
+    let cfg = StructureGenConfig {
+        seed: 42,
+        max_candidates: 500,
+        max_nodes: None,
+        max_time_ms: None,
+        max_exhaustive_heavy_atoms: None,
+        ..Default::default()
+    };
+    let gcfg = GuidedSearchConfig {
+        num_restarts: 2,
+        steps_per_restart: 50,
+        ..Default::default()
+    };
+    let res = generate_structures_guided(&formula, &constraints, &cfg, &gcfg).unwrap();
+    assert_eq!(res.status, SearchStatus::SearchBudgetCompleted);
+}
+
+#[test]
 #[ignore = "slow Stage 3 recovery & W2 panel sweep; run with -- --ignored --nocapture"]
 fn stage3_w2_panel_and_open_hetero_h_recovery() {
     let panel = [

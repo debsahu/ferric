@@ -42,6 +42,7 @@ All algorithms in `crates/nmr-core/src/chem_analyt/structure_gen.rs` are clean-r
 Every run reports exactly how termination occurred:
 
 - `Exhaustive` — search tree completed without hitting any cap or cancellation.
+- `SearchBudgetCompleted` — guided stochastic search finished all configured restarts without hitting a user `max_nodes`, `max_time_ms`, `max_candidates`, or cancel limit (not exhaustive).
 - `StoppedAtCandidateLimit` — stopped after collecting `max_candidates` unique canonical isomers.
 - `StoppedAtTimeLimit` — stopped after exceeding `max_time_ms`.
 - `StoppedAtNodeLimit` — stopped after exploring `max_nodes` search nodes.

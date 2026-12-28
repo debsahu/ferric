@@ -26,7 +26,7 @@ use crate::chem_analyt::elucidation::{
     ForwardSimulationConfig, ObservedSpectra, ScoringConfig, SuggestionConfig,
 };
 use crate::chem_analyt::isomer_search::{
-    diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
+    diagnose_elucidation_residuals, enumerate_regioisomers, IsomerExpansionConfig,
     IsomerExpansionResult, ResidualCritique,
 };
 use crate::chem_analyt::structure_gen::{
@@ -213,6 +213,7 @@ fn evaluate_full_graph(
     links: &[CompiledLink],
     compiled: &CompiledStage2,
     exclude_strained_cages: bool,
+    relax_budget: Option<(usize, usize)>,
     collect_warnings: bool,
 ) -> GraphEval {
     let dist = all_pairs_dist_pub(n, adj, n);
@@ -351,12 +352,44 @@ fn evaluate_full_graph(
 
     let strain = compute_general_strain(n, colors, adj, &dist, exclude_strained_cages);
 
-    let energy = 18.0 * cosy_viol as f64
-        + 15.0 * hmbc_viol as f64
+    // Budget-aware hinge energy (V5): on relaxed restarts, violations within the caller's
+    // allowed budget (`max_hmbc_violations`, `max_cosy_violations`) incur only a gentle
+    // penalty so 1-violation 4J HMBC solutions are explored freely rather than trapped in
+    // 0-violation dead ends. Violations beyond the budget still pay the full penalty.
+    let (hmbc_cost, cosy_cost, dist_cost) = if let Some((max_h, max_c)) = relax_budget {
+        let h_in = hmbc_viol.min(max_h);
+        let h_ex = hmbc_viol.saturating_sub(max_h);
+        let c_in = cosy_viol.min(max_c);
+        let c_ex = cosy_viol.saturating_sub(max_c);
+        let within = h_ex == 0 && c_ex == 0 && hsqc_fail_cnt == 0 && frag_fail == 0;
+        let dc = if within { 0.0 } else { 3.0 * dist_excess };
+        (
+            1.5 * h_in as f64 + 15.0 * h_ex as f64,
+            1.5 * c_in as f64 + 18.0 * c_ex as f64,
+            dc,
+        )
+    } else {
+        (
+            15.0 * hmbc_viol as f64,
+            18.0 * cosy_viol as f64,
+            3.0 * dist_excess,
+        )
+    };
+
+    let energy = hmbc_cost
+        + cosy_cost
         + 35.0 * hsqc_fail_cnt as f64
         + 25.0 * frag_fail as f64
-        + 3.0 * dist_excess
+        + dist_cost
         + strain;
+
+    // On relaxed restarts, once within the allowed violation budget, stop steering Move A
+    // aggressively against the allowed violation(s) so SA explores the entire feasible basin.
+    if let Some((max_h, max_c)) = relax_budget {
+        if hmbc_viol <= max_h && cosy_viol <= max_c && hsqc_fail_cnt == 0 && frag_fail == 0 {
+            violated_links.clear();
+        }
+    }
 
     GraphEval {
         energy,
@@ -939,459 +972,540 @@ fn graph_has_strained_cage(n: usize, adj: &[u8]) -> bool {
     false
 }
 
+/// Stateful incremental Stage 3 Faulon (1996) guided SA session supporting
+/// non-blocking frame-sliced execution (e.g., `step_restarts(1)` per frame in `nmr-gui`
+/// and `wasm32-unknown-unknown`) with immediate cooperative cancellation and live progress.
+pub struct GuidedSearchSession {
+    formula_str: String,
+    n: usize,
+    total_bos: usize,
+    compiled: CompiledStage2,
+    slot_colors: Vec<u8>,
+    has_open_degree: bool,
+    link_bonus: Vec<f64>,
+    has_violation_budget: bool,
+    cfg: StructureGenConfig,
+    guided_cfg: GuidedSearchConfig,
+    timer: GuidedTimer,
+    rng: Rng,
+    seen: BTreeMap<Vec<u8>, usize>,
+    structures: Vec<GeneratedStructure>,
+    strains: Vec<f64>,
+    evicted_any: bool,
+    worst_cached: Option<(usize, usize, usize, usize, f64)>,
+    nodes_explored: u64,
+    nodes_pruned: u64,
+    duplicates_rejected: u64,
+    next_restart: usize,
+    total_restarts: usize,
+    finished: bool,
+    status: SearchStatus,
+    violations_are_upper_bounds: bool,
+    warnings: Vec<String>,
+}
+
+impl std::fmt::Debug for GuidedSearchSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GuidedSearchSession")
+            .field("formula", &self.formula_str)
+            .field("restart", &(self.next_restart, self.total_restarts))
+            .field("found", &self.structures.len())
+            .field("nodes", &self.nodes_explored)
+            .field("status", &self.status)
+            .finish()
+    }
+}
+
+impl GuidedSearchSession {
+    /// Initializes a deterministic Stage 3 guided simulated annealing session.
+    pub fn new(
+        formula: &Formula,
+        constraints: &StructureGenConstraints,
+        cfg: &StructureGenConfig,
+        guided_cfg: &GuidedSearchConfig,
+    ) -> Result<Self, StructureGenError> {
+        let total_bos = validate_formula_feasibility(formula)?;
+        let n = formula.heavy_atom_count();
+        let timer = GuidedTimer::start(cfg.max_time_ms);
+
+        let mut warnings = vec![
+            "Stage 3 guided stochastic search used; result is not guaranteed exhaustive"
+                .to_string(),
+        ];
+        if cfg.exclude_strained_cages {
+            warnings.push(
+                "exclude_strained_cages is enabled; strained small-ring cages (unsaturated 3-membered rings and edge-sharing fused 3-membered rings) are excluded"
+                    .to_string(),
+            );
+        }
+        #[cfg(target_arch = "wasm32")]
+        if cfg.max_time_ms.is_some() && cfg.max_nodes.is_none() {
+            warnings.push(
+                "max_time_ms is a no-op on wasm32-unknown-unknown; set max_nodes or max_candidates to bound execution"
+                    .to_string(),
+            );
+        }
+
+        let violations_are_upper_bounds = !constraints.correlations.is_empty();
+        if violations_are_upper_bounds {
+            warnings.push(
+                "search is non-exhaustive; reported hmbc_violations and cosy_violations are upper bounds (a better-fitting assignment may not have been explored)"
+                    .to_string(),
+            );
+        }
+
+        let compiled = compile_constraints_pub(formula, constraints)?;
+        let slot_colors: Vec<u8> = compiled.slots.iter().map(|s| s.element).collect();
+        let has_open_degree = compiled.slots.iter().any(|s| s.min_bos < s.max_bos);
+        let link_bonus = build_link_bonus_matrix(n, &compiled.links);
+
+        // V5: When the caller permits >= 1 HMBC or COSY violation, alternate strict
+        // restarts (prioritizing 0-violation solutions) with budget-aware hinge restarts
+        // (exploring the entire `<= max_violations` feasible basin without needing to guess
+        // which correlation link is a 4J artefact).
+        let has_violation_budget = cfg.max_hmbc_violations >= 1 || cfg.max_cosy_violations >= 1;
+
+        let total_restarts = guided_cfg.num_restarts.max(1);
+        let mut finished = false;
+        let mut status = SearchStatus::SearchBudgetCompleted;
+        if cfg.max_candidates == 0 {
+            finished = true;
+            status = SearchStatus::StoppedAtCandidateLimit;
+        } else if cfg
+            .cancel
+            .as_ref()
+            .is_some_and(|flag| flag.load(Ordering::Relaxed))
+        {
+            warnings.push("search cancelled before start".to_string());
+            finished = true;
+            status = SearchStatus::Cancelled;
+        }
+
+        let mut session = Self {
+            formula_str: formula.to_hill_string(),
+            n,
+            total_bos,
+            compiled,
+            slot_colors,
+            has_open_degree,
+            link_bonus,
+            has_violation_budget,
+            cfg: cfg.clone(),
+            guided_cfg: guided_cfg.clone(),
+            timer,
+            rng: Rng::new(cfg.seed),
+            seen: BTreeMap::new(),
+            structures: Vec::new(),
+            strains: Vec::new(),
+            evicted_any: false,
+            worst_cached: None,
+            nodes_explored: 0,
+            nodes_pruned: 0,
+            duplicates_rejected: 0,
+            next_restart: 0,
+            total_restarts,
+            finished,
+            status,
+            violations_are_upper_bounds,
+            warnings,
+        };
+
+        // Handle single-atom formula immediately (e.g. CH4).
+        if !session.finished && n == 1 {
+            let adj = vec![0u8];
+            let bos = vec![0u8];
+            let ev = evaluate_full_graph(
+                1,
+                &session.slot_colors,
+                &adj,
+                &bos,
+                &session.compiled.slots,
+                &session.compiled.links,
+                &session.compiled,
+                session.cfg.exclude_strained_cages,
+                None,
+                true,
+            );
+            if !ev.hsqc_fail
+                && ev.frag_fail == 0
+                && ev.hmbc_viol <= session.cfg.max_hmbc_violations
+                && ev.cosy_viol <= session.cfg.max_cosy_violations
+            {
+                let (mol, arom_code) = build_mol_and_arom_key_pub(&session.slot_colors, &adj);
+                session.structures.push(build_generated_structure_pub(
+                    mol,
+                    &arom_code,
+                    ev.hmbc_viol,
+                    ev.cosy_viol,
+                    ev.warnings,
+                ));
+            }
+            session.nodes_explored = 1;
+            session.next_restart = session.total_restarts;
+            session.status = SearchStatus::SearchBudgetCompleted;
+            session.finished = true;
+        }
+
+        Ok(session)
+    }
+
+    /// Returns `(restarts_done, total_restarts, unique_candidates_found, nodes_explored)`.
+    pub fn progress(&self) -> (usize, usize, usize, u64) {
+        (
+            self.next_restart,
+            self.total_restarts,
+            self.structures.len(),
+            self.nodes_explored,
+        )
+    }
+
+    /// Requests cooperative cancellation at the next step.
+    pub fn request_cancel(&mut self) {
+        if let Some(flag) = &self.cfg.cancel {
+            flag.store(true, Ordering::Relaxed);
+        }
+        if !self.finished {
+            self.status = SearchStatus::Cancelled;
+            self.finished = true;
+        }
+    }
+
+    /// Advances the search by at most `max_restarts_this_slice` restarts.
+    /// Returns `true` when the session is complete or stopped at a limit/cancellation.
+    pub fn step_restarts(&mut self, max_restarts_this_slice: usize) -> bool {
+        if self.finished {
+            return true;
+        }
+        let n = self.n;
+        let steps = self.guided_cfg.steps_per_restart.max(1);
+        let t_start = self.guided_cfg.initial_temp.max(0.01);
+        let t_end = self.guided_cfg.final_temp.max(0.005).min(t_start);
+        let cool_ratio = (t_end / t_start).powf(1.0 / (steps as f64));
+        let mut ran = 0usize;
+
+        while self.next_restart < self.total_restarts && ran < max_restarts_this_slice {
+            let restart = self.next_restart;
+            self.next_restart += 1;
+            ran += 1;
+
+            // Alternate strict restarts with budget-aware hinge restarts when violation
+            // budgets allow >= 1 violation (V5).
+            let relax_budget = if self.has_violation_budget && restart % 2 == 1 {
+                Some((self.cfg.max_hmbc_violations, self.cfg.max_cosy_violations))
+            } else {
+                None
+            };
+
+            let Some((mut adj, mut bos)) = build_initial_graph(
+                n,
+                self.total_bos,
+                &self.compiled.slots,
+                &self.link_bonus,
+                &mut self.rng,
+            ) else {
+                self.nodes_pruned += 1;
+                continue;
+            };
+
+            let mut cur_eval = evaluate_full_graph(
+                n,
+                &self.slot_colors,
+                &adj,
+                &bos,
+                &self.compiled.slots,
+                &self.compiled.links,
+                &self.compiled,
+                self.cfg.exclude_strained_cages,
+                relax_budget,
+                false,
+            );
+            let mut best_energy = cur_eval.energy;
+            let mut stall = 0usize;
+            let mut temp = t_start;
+
+            for _step in 0..steps {
+                if let Some(flag) = &self.cfg.cancel {
+                    if flag.load(Ordering::Relaxed) {
+                        self.status = SearchStatus::Cancelled;
+                        self.finished = true;
+                        return true;
+                    }
+                }
+                if self.timer.is_expired() {
+                    self.status = SearchStatus::StoppedAtTimeLimit;
+                    self.finished = true;
+                    return true;
+                }
+                if let Some(max_n) = self.cfg.max_nodes {
+                    if self.nodes_explored >= max_n {
+                        self.status = SearchStatus::StoppedAtNodeLimit;
+                        self.finished = true;
+                        return true;
+                    }
+                }
+
+                self.nodes_explored += 1;
+
+                // Always evaluate true unrelaxed violation counts when recording into the pool.
+                let feasible = !cur_eval.hsqc_fail
+                    && cur_eval.frag_fail == 0
+                    && cur_eval.hmbc_viol <= self.cfg.max_hmbc_violations
+                    && cur_eval.cosy_viol <= self.cfg.max_cosy_violations
+                    && (!self.cfg.exclude_strained_cages || !graph_has_strained_cage(n, &adj));
+                if feasible {
+                    self.record_candidate(&adj, &bos, &cur_eval);
+                }
+
+                let Some(deltas) = propose_move(
+                    n,
+                    &mut adj,
+                    &mut bos,
+                    &self.compiled.slots,
+                    &self.compiled.links,
+                    &cur_eval.violated_links,
+                    self.has_open_degree,
+                    &mut self.rng,
+                ) else {
+                    temp *= cool_ratio;
+                    continue;
+                };
+
+                let next_eval = evaluate_full_graph(
+                    n,
+                    &self.slot_colors,
+                    &adj,
+                    &bos,
+                    &self.compiled.slots,
+                    &self.compiled.links,
+                    &self.compiled,
+                    self.cfg.exclude_strained_cages,
+                    relax_budget,
+                    false,
+                );
+                let de = next_eval.energy - cur_eval.energy;
+                if de <= 0.0 || self.rng.next_f64() < (-de / temp).exp() {
+                    if next_eval.energy + 1e-9 < best_energy {
+                        best_energy = next_eval.energy;
+                        stall = 0;
+                    } else {
+                        stall += 1;
+                    }
+                    cur_eval = next_eval;
+                } else {
+                    revert_deltas(n, &mut adj, &mut bos, &deltas);
+                    stall += 1;
+                    self.nodes_pruned += 1;
+                }
+
+                temp *= cool_ratio;
+                if stall >= self.guided_cfg.stall_limit {
+                    break;
+                }
+            }
+        }
+
+        if self.next_restart >= self.total_restarts {
+            if self.evicted_any && self.status == SearchStatus::SearchBudgetCompleted {
+                self.status = SearchStatus::StoppedAtCandidateLimit;
+            }
+            self.finished = true;
+            return true;
+        }
+        false
+    }
+
+    fn record_candidate(&mut self, adj: &[u8], bos: &[u8], cur_eval: &GraphEval) {
+        let cand_tot = cur_eval.hmbc_viol + cur_eval.cosy_viol;
+        let cand_strain = cur_eval.strain;
+        if self.structures.len() >= self.cfg.max_candidates {
+            let is_better_than_worst = if let Some((_, wt, wh, wc, ws)) = self.worst_cached {
+                cand_tot < wt
+                    || (cand_tot == wt && cur_eval.hmbc_viol < wh)
+                    || (cand_tot == wt && cur_eval.hmbc_viol == wh && cur_eval.cosy_viol < wc)
+                    || (cand_tot == wt
+                        && cur_eval.hmbc_viol == wh
+                        && cur_eval.cosy_viol == wc
+                        && cand_strain < ws)
+            } else {
+                true
+            };
+            if !is_better_than_worst {
+                self.evicted_any = true;
+                self.status = SearchStatus::StoppedAtCandidateLimit;
+                return;
+            }
+        }
+
+        let (mol, arom_code) = build_mol_and_arom_key_pub(&self.slot_colors, adj);
+        let full_ev = evaluate_full_graph(
+            self.n,
+            &self.slot_colors,
+            adj,
+            bos,
+            &self.compiled.slots,
+            &self.compiled.links,
+            &self.compiled,
+            self.cfg.exclude_strained_cages,
+            None,
+            true,
+        );
+        let mut sorted_warnings = full_ev.warnings;
+        sorted_warnings.sort_unstable();
+
+        if let Some(&idx) = self.seen.get(&arom_code) {
+            self.duplicates_rejected += 1;
+            let existing = &mut self.structures[idx];
+            let new_rank = (
+                full_ev.hmbc_viol + full_ev.cosy_viol,
+                full_ev.hmbc_viol,
+                full_ev.cosy_viol,
+                sorted_warnings.as_slice(),
+            );
+            let old_rank = (
+                existing.hmbc_violations + existing.cosy_violations,
+                existing.hmbc_violations,
+                existing.cosy_violations,
+                existing.warnings.as_slice(),
+            );
+            if new_rank < old_rank {
+                existing.hmbc_violations = full_ev.hmbc_viol;
+                existing.cosy_violations = full_ev.cosy_viol;
+                existing.warnings = sorted_warnings;
+                self.strains[idx] = cand_strain;
+                self.worst_cached = None;
+            } else if new_rank.0 == old_rank.0
+                && new_rank.1 == old_rank.1
+                && new_rank.2 == old_rank.2
+                && cand_strain < self.strains[idx]
+            {
+                self.strains[idx] = cand_strain;
+                self.worst_cached = None;
+            }
+        } else if self.structures.len() < self.cfg.max_candidates {
+            let idx = self.structures.len();
+            let gs = build_generated_structure_pub(
+                mol,
+                &arom_code,
+                full_ev.hmbc_viol,
+                full_ev.cosy_viol,
+                sorted_warnings,
+            );
+            self.seen.insert(arom_code, idx);
+            self.structures.push(gs);
+            self.strains.push(cand_strain);
+            self.worst_cached = None;
+        } else {
+            self.evicted_any = true;
+            self.status = SearchStatus::StoppedAtCandidateLimit;
+            let (worst_idx, wt, wh, wc, ws) = if let Some(cached) = self.worst_cached {
+                cached
+            } else {
+                let mut wi = 0usize;
+                let mut wk = (
+                    self.structures[0].hmbc_violations + self.structures[0].cosy_violations,
+                    self.structures[0].hmbc_violations,
+                    self.structures[0].cosy_violations,
+                    self.strains[0],
+                );
+                for (i, s) in self.structures.iter().enumerate().skip(1) {
+                    let k = (
+                        s.hmbc_violations + s.cosy_violations,
+                        s.hmbc_violations,
+                        s.cosy_violations,
+                        self.strains[i],
+                    );
+                    if k.0 > wk.0
+                        || (k.0 == wk.0 && k.1 > wk.1)
+                        || (k.0 == wk.0 && k.1 == wk.1 && k.2 > wk.2)
+                        || (k.0 == wk.0 && k.1 == wk.1 && k.2 == wk.2 && k.3 > wk.3)
+                    {
+                        wi = i;
+                        wk = k;
+                    }
+                }
+                let c = (wi, wk.0, wk.1, wk.2, wk.3);
+                self.worst_cached = Some(c);
+                c
+            };
+            let new_tot = full_ev.hmbc_viol + full_ev.cosy_viol;
+            let better = new_tot < wt
+                || (new_tot == wt && full_ev.hmbc_viol < wh)
+                || (new_tot == wt && full_ev.hmbc_viol == wh && full_ev.cosy_viol < wc)
+                || (new_tot == wt
+                    && full_ev.hmbc_viol == wh
+                    && full_ev.cosy_viol == wc
+                    && cand_strain < ws);
+            if better {
+                if let Some(old_key) = self
+                    .seen
+                    .iter()
+                    .find(|(_, &vi)| vi == worst_idx)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.seen.remove(&old_key);
+                }
+                let gs = build_generated_structure_pub(
+                    mol,
+                    &arom_code,
+                    full_ev.hmbc_viol,
+                    full_ev.cosy_viol,
+                    sorted_warnings,
+                );
+                self.seen.insert(arom_code, worst_idx);
+                self.structures[worst_idx] = gs;
+                self.strains[worst_idx] = cand_strain;
+                self.worst_cached = None;
+            }
+        }
+    }
+
+    /// Materializes the current snapshot / final result with deterministic ordering.
+    pub fn finish(&self) -> StructureGenResult {
+        let mut structures = self.structures.clone();
+        structures.sort_by(|a, b| {
+            (
+                a.hmbc_violations + a.cosy_violations,
+                a.hmbc_violations,
+                a.cosy_violations,
+                &a.canonical_key,
+            )
+                .cmp(&(
+                    b.hmbc_violations + b.cosy_violations,
+                    b.hmbc_violations,
+                    b.cosy_violations,
+                    &b.canonical_key,
+                ))
+        });
+        StructureGenResult {
+            formula: self.formula_str.clone(),
+            status: self.status,
+            structures,
+            nodes_explored: self.nodes_explored,
+            nodes_pruned: self.nodes_pruned,
+            duplicates_rejected: self.duplicates_rejected,
+            elapsed_ms: self.timer.elapsed_ms(),
+            violations_are_upper_bounds: self.violations_are_upper_bounds,
+            warnings: self.warnings.clone(),
+        }
+    }
+}
+
 /// Runs **Stage 3** clean-room Faulon (1996) guided simulated annealing isomer search.
 ///
 /// Deterministically seeded via `cfg.seed`, enforces `max_candidates`, `max_nodes`,
 /// `max_time_ms` (native only; no-op on `wasm32`), and cooperative `cancel` flag.
-/// Never claims [`SearchStatus::Exhaustive`], and sets `violations_are_upper_bounds = true`
-/// whenever correlation links are active.
+/// Never claims [`SearchStatus::Exhaustive`] (returns [`SearchStatus::SearchBudgetCompleted`]
+/// when all restarts finish without hitting a user limit), and sets
+/// `violations_are_upper_bounds = true` whenever correlation links are active.
 pub fn generate_structures_guided(
     formula: &Formula,
     constraints: &StructureGenConstraints,
     cfg: &StructureGenConfig,
     guided_cfg: &GuidedSearchConfig,
 ) -> Result<StructureGenResult, StructureGenError> {
-    let total_bos = validate_formula_feasibility(formula)?;
-    let n = formula.heavy_atom_count();
-    let timer = GuidedTimer::start(cfg.max_time_ms);
-
-    let mut warnings = vec![
-        "Stage 3 guided stochastic search used; result is not guaranteed exhaustive".to_string(),
-    ];
-    if cfg.exclude_strained_cages {
-        warnings.push(
-            "exclude_strained_cages is enabled; strained small-ring cages (unsaturated 3-membered rings and edge-sharing fused 3-membered rings) are excluded"
-                .to_string(),
-        );
-    }
-    #[cfg(target_arch = "wasm32")]
-    if cfg.max_time_ms.is_some() && cfg.max_nodes.is_none() {
-        warnings.push(
-            "max_time_ms is a no-op on wasm32-unknown-unknown; set max_nodes or max_candidates to bound execution"
-                .to_string(),
-        );
-    }
-
-    let violations_are_upper_bounds = !constraints.correlations.is_empty();
-    if violations_are_upper_bounds {
-        warnings.push(
-            "search is non-exhaustive; reported hmbc_violations and cosy_violations are upper bounds (a better-fitting assignment may not have been explored)"
-                .to_string(),
-        );
-    }
-
-    if cfg.max_candidates == 0 {
-        return Ok(StructureGenResult {
-            formula: formula.to_hill_string(),
-            status: SearchStatus::StoppedAtCandidateLimit,
-            structures: Vec::new(),
-            nodes_explored: 0,
-            nodes_pruned: 0,
-            duplicates_rejected: 0,
-            elapsed_ms: timer.elapsed_ms(),
-            violations_are_upper_bounds,
-            warnings,
-        });
-    }
-
-    if let Some(flag) = &cfg.cancel {
-        if flag.load(Ordering::Relaxed) {
-            warnings.push("search cancelled before start".to_string());
-            return Ok(StructureGenResult {
-                formula: formula.to_hill_string(),
-                status: SearchStatus::Cancelled,
-                structures: Vec::new(),
-                nodes_explored: 0,
-                nodes_pruned: 0,
-                duplicates_rejected: 0,
-                elapsed_ms: timer.elapsed_ms(),
-                violations_are_upper_bounds,
-                warnings,
-            });
-        }
-    }
-
-    let compiled = compile_constraints_pub(formula, constraints)?;
-    let slot_colors: Vec<u8> = compiled.slots.iter().map(|s| s.element).collect();
-    let has_open_degree = compiled.slots.iter().any(|s| s.min_bos < s.max_bos);
-    let link_bonus = build_link_bonus_matrix(n, &compiled.links);
-
-    let mut rng = Rng::new(cfg.seed);
-    let mut seen: BTreeMap<Vec<u8>, usize> = BTreeMap::new();
-    let mut structures: Vec<GeneratedStructure> = Vec::new();
-    let mut strains: Vec<f64> = Vec::new();
-    let mut evicted_any = false;
-    let mut worst_cached: Option<(usize, usize, usize, usize, f64)> = None;
-    let mut nodes_explored = 0u64;
-    let mut nodes_pruned = 0u64;
-    let mut duplicates_rejected = 0u64;
-    let mut status = SearchStatus::StoppedAtNodeLimit;
-
-    // Single-atom formula (e.g. CH4).
-    if n == 1 {
-        let adj = vec![0u8];
-        let bos = vec![0u8];
-        let ev = evaluate_full_graph(
-            1,
-            &slot_colors,
-            &adj,
-            &bos,
-            &compiled.slots,
-            &compiled.links,
-            &compiled,
-            cfg.exclude_strained_cages,
-            true,
-        );
-        if !ev.hsqc_fail
-            && ev.frag_fail == 0
-            && ev.hmbc_viol <= cfg.max_hmbc_violations
-            && ev.cosy_viol <= cfg.max_cosy_violations
-        {
-            let (mol, arom_code) = build_mol_and_arom_key_pub(&slot_colors, &adj);
-            structures.push(build_generated_structure_pub(
-                mol,
-                &arom_code,
-                ev.hmbc_viol,
-                ev.cosy_viol,
-                ev.warnings,
-            ));
-        }
-        return Ok(StructureGenResult {
-            formula: formula.to_hill_string(),
-            status: SearchStatus::StoppedAtNodeLimit,
-            structures,
-            nodes_explored: 1,
-            nodes_pruned: 0,
-            duplicates_rejected: 0,
-            elapsed_ms: timer.elapsed_ms(),
-            violations_are_upper_bounds,
-            warnings,
-        });
-    }
-
-    let restarts = guided_cfg.num_restarts.max(1);
-    let steps = guided_cfg.steps_per_restart.max(1);
-    let t_start = guided_cfg.initial_temp.max(0.01);
-    let t_end = guided_cfg.final_temp.max(0.005).min(t_start);
-    let cool_ratio = (t_end / t_start).powf(1.0 / (steps as f64));
-
-    'restarts: for _restart in 0..restarts {
-        let Some((mut adj, mut bos)) =
-            build_initial_graph(n, total_bos, &compiled.slots, &link_bonus, &mut rng)
-        else {
-            nodes_pruned += 1;
-            continue;
-        };
-
-        let mut cur_eval = evaluate_full_graph(
-            n,
-            &slot_colors,
-            &adj,
-            &bos,
-            &compiled.slots,
-            &compiled.links,
-            &compiled,
-            cfg.exclude_strained_cages,
-            false,
-        );
-        let mut best_energy = cur_eval.energy;
-        let mut stall = 0usize;
-        let mut temp = t_start;
-
-        for _step in 0..steps {
-            if let Some(flag) = &cfg.cancel {
-                if flag.load(Ordering::Relaxed) {
-                    status = SearchStatus::Cancelled;
-                    break 'restarts;
-                }
-            }
-            if timer.is_expired() {
-                status = SearchStatus::StoppedAtTimeLimit;
-                break 'restarts;
-            }
-            if let Some(max_n) = cfg.max_nodes {
-                if nodes_explored >= max_n {
-                    status = SearchStatus::StoppedAtNodeLimit;
-                    break 'restarts;
-                }
-            }
-
-            nodes_explored += 1;
-
-            // Check feasibility & record unique canonical structure into a bounded
-            // quality-evicting pool ordered by (total_violations, hmbc_v, cosy_v, strain).
-            // This prevents 1-violation high-strain intermediates from filling `max_candidates`
-            // and cutting off search before 0-violation aromatic/carbonyl solutions are reached.
-            let feasible = !cur_eval.hsqc_fail
-                && cur_eval.frag_fail == 0
-                && cur_eval.hmbc_viol <= cfg.max_hmbc_violations
-                && cur_eval.cosy_viol <= cfg.max_cosy_violations
-                && (!cfg.exclude_strained_cages || !graph_has_strained_cage(n, &adj));
-            if feasible {
-                let cand_tot = cur_eval.hmbc_viol + cur_eval.cosy_viol;
-                let cand_strain = cur_eval.strain;
-                // Fast reject before canonical labeling if pool is full and candidate is worse than cached worst.
-                if structures.len() >= cfg.max_candidates {
-                    let is_better_than_worst = if let Some((_, wt, wh, wc, ws)) = worst_cached {
-                        cand_tot < wt
-                            || (cand_tot == wt && cur_eval.hmbc_viol < wh)
-                            || (cand_tot == wt
-                                && cur_eval.hmbc_viol == wh
-                                && cur_eval.cosy_viol < wc)
-                            || (cand_tot == wt
-                                && cur_eval.hmbc_viol == wh
-                                && cur_eval.cosy_viol == wc
-                                && cand_strain < ws)
-                    } else {
-                        true
-                    };
-                    if !is_better_than_worst {
-                        evicted_any = true;
-                        status = SearchStatus::StoppedAtCandidateLimit;
-                        // Still allow SA to keep exploring!
-                        let Some(deltas) = propose_move(
-                            n,
-                            &mut adj,
-                            &mut bos,
-                            &compiled.slots,
-                            &compiled.links,
-                            &cur_eval.violated_links,
-                            has_open_degree,
-                            &mut rng,
-                        ) else {
-                            temp *= cool_ratio;
-                            continue;
-                        };
-                        let next_eval = evaluate_full_graph(
-                            n,
-                            &slot_colors,
-                            &adj,
-                            &bos,
-                            &compiled.slots,
-                            &compiled.links,
-                            &compiled,
-                            cfg.exclude_strained_cages,
-                            false,
-                        );
-                        let de = next_eval.energy - cur_eval.energy;
-                        if de <= 0.0 || rng.next_f64() < (-de / temp).exp() {
-                            if next_eval.energy + 1e-9 < best_energy {
-                                best_energy = next_eval.energy;
-                                stall = 0;
-                            } else {
-                                stall += 1;
-                            }
-                            cur_eval = next_eval;
-                        } else {
-                            revert_deltas(n, &mut adj, &mut bos, &deltas);
-                            stall += 1;
-                            nodes_pruned += 1;
-                        }
-                        temp *= cool_ratio;
-                        if stall >= guided_cfg.stall_limit {
-                            break;
-                        }
-                        continue;
-                    }
-                }
-                let (mol, arom_code) = build_mol_and_arom_key_pub(&slot_colors, &adj);
-                let full_ev = evaluate_full_graph(
-                    n,
-                    &slot_colors,
-                    &adj,
-                    &bos,
-                    &compiled.slots,
-                    &compiled.links,
-                    &compiled,
-                    cfg.exclude_strained_cages,
-                    true,
-                );
-                let mut sorted_warnings = full_ev.warnings;
-                sorted_warnings.sort_unstable();
-                if let Some(&idx) = seen.get(&arom_code) {
-                    duplicates_rejected += 1;
-                    let existing = &mut structures[idx];
-                    let new_rank = (
-                        full_ev.hmbc_viol + full_ev.cosy_viol,
-                        full_ev.hmbc_viol,
-                        full_ev.cosy_viol,
-                        sorted_warnings.as_slice(),
-                    );
-                    let old_rank = (
-                        existing.hmbc_violations + existing.cosy_violations,
-                        existing.hmbc_violations,
-                        existing.cosy_violations,
-                        existing.warnings.as_slice(),
-                    );
-                    if new_rank < old_rank {
-                        existing.hmbc_violations = full_ev.hmbc_viol;
-                        existing.cosy_violations = full_ev.cosy_viol;
-                        existing.warnings = sorted_warnings;
-                        strains[idx] = cand_strain;
-                        worst_cached = None;
-                    } else if new_rank.0 == old_rank.0
-                        && new_rank.1 == old_rank.1
-                        && new_rank.2 == old_rank.2
-                        && cand_strain < strains[idx]
-                    {
-                        strains[idx] = cand_strain;
-                        worst_cached = None;
-                    }
-                } else if structures.len() < cfg.max_candidates {
-                    let idx = structures.len();
-                    let gs = build_generated_structure_pub(
-                        mol,
-                        &arom_code,
-                        full_ev.hmbc_viol,
-                        full_ev.cosy_viol,
-                        sorted_warnings,
-                    );
-                    seen.insert(arom_code, idx);
-                    structures.push(gs);
-                    strains.push(cand_strain);
-                    worst_cached = None;
-                } else {
-                    evicted_any = true;
-                    status = SearchStatus::StoppedAtCandidateLimit;
-                    let (worst_idx, wt, wh, wc, ws) = if let Some(cached) = worst_cached {
-                        cached
-                    } else {
-                        let mut wi = 0usize;
-                        let mut wk = (
-                            structures[0].hmbc_violations + structures[0].cosy_violations,
-                            structures[0].hmbc_violations,
-                            structures[0].cosy_violations,
-                            strains[0],
-                        );
-                        for (i, s) in structures.iter().enumerate().skip(1) {
-                            let k = (
-                                s.hmbc_violations + s.cosy_violations,
-                                s.hmbc_violations,
-                                s.cosy_violations,
-                                strains[i],
-                            );
-                            if k.0 > wk.0
-                                || (k.0 == wk.0 && k.1 > wk.1)
-                                || (k.0 == wk.0 && k.1 == wk.1 && k.2 > wk.2)
-                                || (k.0 == wk.0 && k.1 == wk.1 && k.2 == wk.2 && k.3 > wk.3)
-                            {
-                                wi = i;
-                                wk = k;
-                            }
-                        }
-                        let c = (wi, wk.0, wk.1, wk.2, wk.3);
-                        worst_cached = Some(c);
-                        c
-                    };
-                    let new_tot = full_ev.hmbc_viol + full_ev.cosy_viol;
-                    let better = new_tot < wt
-                        || (new_tot == wt && full_ev.hmbc_viol < wh)
-                        || (new_tot == wt && full_ev.hmbc_viol == wh && full_ev.cosy_viol < wc)
-                        || (new_tot == wt
-                            && full_ev.hmbc_viol == wh
-                            && full_ev.cosy_viol == wc
-                            && cand_strain < ws);
-                    if better {
-                        if let Some(old_key) = seen
-                            .iter()
-                            .find(|(_, &vi)| vi == worst_idx)
-                            .map(|(k, _)| k.clone())
-                        {
-                            seen.remove(&old_key);
-                        }
-                        let gs = build_generated_structure_pub(
-                            mol,
-                            &arom_code,
-                            full_ev.hmbc_viol,
-                            full_ev.cosy_viol,
-                            sorted_warnings,
-                        );
-                        seen.insert(arom_code, worst_idx);
-                        structures[worst_idx] = gs;
-                        strains[worst_idx] = cand_strain;
-                        worst_cached = None;
-                    }
-                }
-            }
-
-            let Some(deltas) = propose_move(
-                n,
-                &mut adj,
-                &mut bos,
-                &compiled.slots,
-                &compiled.links,
-                &cur_eval.violated_links,
-                has_open_degree,
-                &mut rng,
-            ) else {
-                temp *= cool_ratio;
-                continue;
-            };
-
-            let next_eval = evaluate_full_graph(
-                n,
-                &slot_colors,
-                &adj,
-                &bos,
-                &compiled.slots,
-                &compiled.links,
-                &compiled,
-                cfg.exclude_strained_cages,
-                false,
-            );
-            let de = next_eval.energy - cur_eval.energy;
-            let accept = de <= 0.0 || rng.next_f64() < (-de / temp).exp();
-            if accept {
-                if next_eval.energy + 1e-9 < best_energy {
-                    best_energy = next_eval.energy;
-                    stall = 0;
-                } else {
-                    stall += 1;
-                }
-                cur_eval = next_eval;
-            } else {
-                revert_deltas(n, &mut adj, &mut bos, &deltas);
-                stall += 1;
-                nodes_pruned += 1;
-            }
-
-            temp *= cool_ratio;
-            if stall >= guided_cfg.stall_limit {
-                break;
-            }
-        }
-    }
-
-    // Sort deterministically by (total_violations, hmbc_violations, cosy_violations, canonical_key).
-    if evicted_any && status == SearchStatus::StoppedAtNodeLimit {
-        status = SearchStatus::StoppedAtCandidateLimit;
-    }
-    structures.sort_by(|a, b| {
-        (
-            a.hmbc_violations + a.cosy_violations,
-            a.hmbc_violations,
-            a.cosy_violations,
-            &a.canonical_key,
-        )
-            .cmp(&(
-                b.hmbc_violations + b.cosy_violations,
-                b.hmbc_violations,
-                b.cosy_violations,
-                &b.canonical_key,
-            ))
-    });
-
-    Ok(StructureGenResult {
-        formula: formula.to_hill_string(),
-        status,
-        structures,
-        nodes_explored,
-        nodes_pruned,
-        duplicates_rejected,
-        elapsed_ms: timer.elapsed_ms(),
-        violations_are_upper_bounds,
-        warnings,
-    })
+    let mut session = GuidedSearchSession::new(formula, constraints, cfg, guided_cfg)?;
+    while !session.step_restarts(usize::MAX) {}
+    Ok(session.finish())
 }
 
 /// Unified entry point: runs Stage 1/2 exhaustive search when `heavy_atoms <= cap`,
@@ -1556,38 +1670,41 @@ pub fn run_de_novo_elucidation(
 
     let expansion =
         if de_novo_cfg.run_regioisomer_expansion && !elucidation.ranked_candidates.is_empty() {
-            let mut seed_smiles: Vec<String> = candidate_smiles.clone();
-            // Ensure top Phase 38 ranked candidates appear first as expansion seeds.
-            let top_seeds: Vec<String> = elucidation
+            // V4: seed regioisomer expansion from the TOP-RANKED Phase 38 candidates
+            // (never canonical-key label order), and MERGE expanded regioisomers back
+            // into the original candidate pool instead of replacing it.
+            let exp_seeds: Vec<String> = elucidation
                 .ranked_candidates
                 .iter()
                 .take(4)
                 .map(|c| c.smiles.clone())
                 .collect();
-            for s in top_seeds.into_iter().rev() {
-                if !seed_smiles.contains(&s) {
-                    seed_smiles.insert(0, s);
+            let exp_res =
+                enumerate_regioisomers(&exp_seeds, Some(&val_spec), &de_novo_cfg.expansion_config);
+            let mut merged_smiles: Vec<String> = candidate_smiles.clone();
+            let mut seen_smi: std::collections::BTreeSet<String> =
+                candidate_smiles.iter().cloned().collect();
+            for c in &exp_res.candidates {
+                if seen_smi.insert(c.smiles.clone()) {
+                    merged_smiles.push(c.smiles.clone());
                 }
             }
-            let exp_seeds: Vec<String> = seed_smiles.into_iter().take(4).collect();
-            match expand_and_rank_regioisomers(
-                &exp_seeds,
-                observed,
-                Some(&val_spec),
-                &de_novo_cfg.expansion_config,
-                &sim_cfg,
-                &score_cfg,
-                &sug_cfg,
-                None,
-            ) {
-                Ok((exp_res, exp_eluc)) => {
-                    if !exp_eluc.ranked_candidates.is_empty() {
-                        elucidation = exp_eluc;
+            if merged_smiles.len() > candidate_smiles.len() {
+                if let Ok(merged_eluc) = run_elucidation_loop(
+                    &merged_smiles,
+                    observed,
+                    Some(&val_spec),
+                    &sim_cfg,
+                    &score_cfg,
+                    &sug_cfg,
+                    None,
+                ) {
+                    if !merged_eluc.ranked_candidates.is_empty() {
+                        elucidation = merged_eluc;
                     }
-                    Some(exp_res)
                 }
-                Err(_) => None,
             }
+            Some(exp_res)
         } else {
             None
         };

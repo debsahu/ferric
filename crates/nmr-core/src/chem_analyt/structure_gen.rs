@@ -74,6 +74,13 @@ const SUPPORTED_ELEMENTS: &[(&str, u8, u8)] = &[
     ("I", 1, 10),
 ];
 
+/// Hard upper bound on heavy atoms accepted by [`parse_molecular_formula`] and all
+/// structure-generation entry points to prevent OOM / abort on absurd inputs such as `C99999999H4`.
+pub const MAX_FORMULA_HEAVY_ATOMS: usize = 200;
+
+/// Hard upper bound on hydrogen atoms accepted by [`parse_molecular_formula`].
+pub const MAX_FORMULA_H_ATOMS: usize = 800;
+
 const NUM_HEAVY_ELEMENTS: usize = SUPPORTED_ELEMENTS.len();
 
 /// Element index (color rank) and standard neutral valence for supported heavy atoms.
@@ -241,6 +248,17 @@ impl Formula {
                 "formula must contain at least one heavy atom".to_string(),
             ));
         }
+        if n > MAX_FORMULA_HEAVY_ATOMS {
+            return Err(StructureGenError::InfeasibleFormula(format!(
+                "formula has {n} heavy atoms, exceeding maximum allowed limit ({MAX_FORMULA_HEAVY_ATOMS})"
+            )));
+        }
+        if self.h_count > MAX_FORMULA_H_ATOMS {
+            return Err(StructureGenError::InfeasibleFormula(format!(
+                "formula has {} hydrogens, exceeding maximum allowed limit ({MAX_FORMULA_H_ATOMS})",
+                self.h_count
+            )));
+        }
         let total_v = self.total_heavy_valence();
         if total_v < self.h_count {
             return Err(StructureGenError::InfeasibleFormula(format!(
@@ -276,11 +294,29 @@ pub fn parse_molecular_formula(hill: &str) -> Result<Formula, StructureGenError>
     let counts = parse_formula_counts(hill).map_err(StructureGenError::InvalidFormula)?;
     let mut heavy_counts = [0usize; NUM_HEAVY_ELEMENTS];
     let mut h_count = 0usize;
+    let mut heavy_total = 0usize;
     for (el, cnt) in counts {
         if el == "H" {
-            h_count = h_count.saturating_add(cnt);
+            h_count = h_count.checked_add(cnt).ok_or_else(|| {
+                StructureGenError::InvalidFormula("hydrogen count overflow".to_string())
+            })?;
+            if h_count > MAX_FORMULA_H_ATOMS {
+                return Err(StructureGenError::InfeasibleFormula(format!(
+                    "formula has > {MAX_FORMULA_H_ATOMS} hydrogens (exceeds safe limit)"
+                )));
+            }
         } else if let Some((idx, _)) = element_info(&el) {
-            heavy_counts[idx] = heavy_counts[idx].saturating_add(cnt);
+            heavy_counts[idx] = heavy_counts[idx].checked_add(cnt).ok_or_else(|| {
+                StructureGenError::InvalidFormula(format!("element '{el}' count overflow"))
+            })?;
+            heavy_total = heavy_total.checked_add(cnt).ok_or_else(|| {
+                StructureGenError::InvalidFormula("heavy-atom count overflow".to_string())
+            })?;
+            if heavy_total > MAX_FORMULA_HEAVY_ATOMS {
+                return Err(StructureGenError::InfeasibleFormula(format!(
+                    "formula has > {MAX_FORMULA_HEAVY_ATOMS} heavy atoms (exceeds safe limit)"
+                )));
+            }
         } else {
             return Err(StructureGenError::UnsupportedElement(el));
         }
@@ -302,6 +338,10 @@ pub fn parse_molecular_formula(hill: &str) -> Result<Formula, StructureGenError>
 pub enum SearchStatus {
     /// Complete search finished without hitting any limit or cancellation.
     Exhaustive,
+    /// Guided stochastic search finished all configured restarts without hitting
+    /// a user `max_nodes`, `max_time_ms`, `max_candidates`, or cancel limit.
+    /// Not exhaustive.
+    SearchBudgetCompleted,
     /// Stopped after reaching `max_candidates` unique isomers.
     StoppedAtCandidateLimit,
     /// Stopped after exceeding `max_time_ms`.

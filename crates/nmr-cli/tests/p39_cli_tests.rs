@@ -110,3 +110,53 @@ fn mcp_generate_structures_tool_works_read_only() {
     assert_eq!(payload["structures"].as_array().unwrap().len(), 3);
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn mcp_v2_v6_absurd_formula_c60h60_and_strict_validation() {
+    let ws = std::env::temp_dir().join(format!("ferric_p39_mcp_v6_{}", std::process::id()));
+    std::fs::create_dir_all(&ws).unwrap();
+    let policy = McpSecurityPolicy::read_only([&ws]).unwrap();
+    let mut server = McpServer::new(policy);
+
+    let call = |srv: &mut McpServer, args: Value| -> Value {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": { "name": "generate_structures", "arguments": args }
+        });
+        let raw = handle_mcp_json_request(srv, &req.to_string()).unwrap();
+        serde_json::from_str(&raw).unwrap()
+    };
+
+    // V2: absurd large formula returns error instead of aborting.
+    let r_big = call(&mut server, json!({ "formula": "C99999999H4" }));
+    assert_eq!(r_big["result"]["isError"], true);
+
+    // V6: C60H60 returns promptly under default max_nodes/max_time_ms limits.
+    let t0 = std::time::Instant::now();
+    let r_c60 = call(&mut server, json!({ "formula": "C60H60" }));
+    assert!(
+        t0.elapsed().as_secs_f64() < 10.0,
+        "C60H60 blocked too long: {:.2}s",
+        t0.elapsed().as_secs_f64()
+    );
+    assert_eq!(r_c60["result"]["isError"], false);
+
+    // V6: strict type, range, and unknown-key rejection.
+    for bad in [
+        json!({ "formula": "C4H8O", "max_candidates": "3" }),
+        json!({ "formula": "C4H8O", "mode": 7 }),
+        json!({ "formula": "C4H8O", "seed": -1 }),
+        json!({ "formula": "C4H8O", "max_hmbc_violations": -1 }),
+        json!({ "formula": "C4H8O", "unknown_field": true }),
+    ] {
+        let r_bad = call(&mut server, bad.clone());
+        assert_eq!(
+            r_bad["result"]["isError"], true,
+            "expected invalid_arguments for {bad}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

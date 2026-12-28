@@ -39,8 +39,8 @@ use nmr_core::chem_analyt::structure_gen_guided::{generate_structures_auto, Guid
 /// Maximum JSON input size accepted by `ferric elucidate --input` (`16 MiB`).
 const MAX_ELUCIDATE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Maximum candidate SMILES accepted in a single CLI session.
-const MAX_ELUCIDATE_CANDIDATES: usize = 256;
+/// Maximum candidate SMILES accepted in a single CLI session (raised for `--generate`).
+const MAX_ELUCIDATE_CANDIDATES: usize = 512;
 
 /// Maximum observed peaks accepted per spectrum (mirrors MCP cap).
 const MAX_ELUCIDATE_PEAKS_PER_SPECTRUM: usize = 1_024;
@@ -581,7 +581,10 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     let mut no_linker_reversals = false;
     let mut no_fg_swaps = false;
     let mut do_generate = false;
-    let mut gen_cfg = StructureGenConfig::default();
+    let mut gen_cfg = StructureGenConfig {
+        max_candidates: 500,
+        ..Default::default()
+    };
 
     let mut i = 0usize;
     while i < args.len() {
@@ -752,7 +755,9 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
                 ))
         });
         let generated_count = sorted.len();
-        let rank_cap = MAX_ELUCIDATE_CANDIDATES.min(64);
+        // V3: rank ALL generated candidates (up to MAX_ELUCIDATE_CANDIDATES = 512, never
+        // slicing at 64 in arbitrary canonical-key label order before Phase 38 scoring).
+        let rank_cap = MAX_ELUCIDATE_CANDIDATES.min(500);
         let mut merged = sorted
             .into_iter()
             .take(rank_cap)

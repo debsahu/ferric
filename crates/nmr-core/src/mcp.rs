@@ -10043,6 +10043,27 @@ impl McpServer {
         if let Some(net_err) = Self::reject_network_or_fetch_args(args) {
             return net_err;
         }
+        // V6: strictly reject unknown keys before parsing.
+        const ALLOWED_KEYS: &[&str] = &[
+            "formula",
+            "constraints",
+            "mode",
+            "seed",
+            "max_candidates",
+            "max_nodes",
+            "max_time_ms",
+            "max_hmbc_violations",
+            "max_cosy_violations",
+            "exclude_strained_cages",
+        ];
+        for key in args.keys() {
+            if !ALLOWED_KEYS.contains(&key.as_str()) {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("unknown argument '{key}'"),
+                );
+            }
+        }
         use crate::chem_analyt::structure_gen::{
             generate_structures, parse_molecular_formula, StructureGenConfig,
             StructureGenConstraints,
@@ -10062,42 +10083,107 @@ impl McpServer {
         };
         let constraints = match args.get("constraints") {
             None | Some(Value::Null) => StructureGenConstraints::default(),
-            Some(val) => match serde_json::from_value::<StructureGenConstraints>(val.clone()) {
-                Ok(c) => c,
-                Err(e) => {
+            Some(val) if val.is_object() => {
+                match serde_json::from_value::<StructureGenConstraints>(val.clone()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("invalid 'constraints': {e}"),
+                        );
+                    }
+                }
+            }
+            Some(_) => {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "'constraints' must be a JSON object",
+                );
+            }
+        };
+        let mode = match args.get("mode") {
+            None | Some(Value::Null) => "auto".to_string(),
+            Some(v) => match v.as_str() {
+                Some(s) => s.trim().to_ascii_lowercase(),
+                None => {
                     return McpCallToolResult::domain_error(
                         "invalid_arguments",
-                        format!("invalid 'constraints': {e}"),
+                        "'mode' must be a string (auto|exhaustive|guided)",
                     );
                 }
             },
         };
-        let mode = args
-            .get("mode")
-            .and_then(Value::as_str)
-            .unwrap_or("auto")
-            .trim()
-            .to_ascii_lowercase();
-        let max_candidates = args
-            .get("max_candidates")
-            .and_then(Value::as_u64)
-            .unwrap_or(500)
-            .clamp(1, 5_000) as usize;
-        let max_nodes = args.get("max_nodes").and_then(Value::as_u64);
-        let max_time_ms = args.get("max_time_ms").and_then(Value::as_u64);
-        let seed = args.get("seed").and_then(Value::as_u64).unwrap_or(42);
-        let max_hmbc_violations = args
-            .get("max_hmbc_violations")
-            .and_then(Value::as_u64)
-            .unwrap_or(1) as usize;
-        let max_cosy_violations = args
-            .get("max_cosy_violations")
-            .and_then(Value::as_u64)
-            .unwrap_or(0) as usize;
-        let exclude_strained_cages = args
-            .get("exclude_strained_cages")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        if !matches!(mode.as_str(), "auto" | "exhaustive" | "guided") {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                format!("invalid mode '{mode}' (expected auto|exhaustive|guided)"),
+            );
+        }
+        let parse_u64_arg = |name: &str,
+                             min: u64,
+                             max: u64,
+                             default: Option<u64>|
+         -> Result<Option<u64>, McpCallToolResult> {
+            match args.get(name) {
+                None | Some(Value::Null) => Ok(default),
+                Some(v) => {
+                    let Some(n) = v.as_u64() else {
+                        return Err(McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("'{name}' must be a non-negative integer"),
+                        ));
+                    };
+                    if n < min || n > max {
+                        return Err(McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("'{name}' ({n}) must be in {min}..={max}"),
+                        ));
+                    }
+                    Ok(Some(n))
+                }
+            }
+        };
+        let max_candidates = match parse_u64_arg("max_candidates", 1, 5_000, Some(500)) {
+            Ok(Some(n)) => n as usize,
+            Ok(None) => 500,
+            Err(e) => return e,
+        };
+        // V6: safe non-blocking default limits so large formulas (e.g. C60H60) return promptly.
+        let max_nodes = match parse_u64_arg("max_nodes", 1, 2_000_000, Some(50_000)) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let max_time_ms = match parse_u64_arg("max_time_ms", 1, 60_000, Some(5_000)) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let seed = match parse_u64_arg("seed", 0, u64::MAX, Some(42)) {
+            Ok(Some(n)) => n,
+            Ok(None) => 42,
+            Err(e) => return e,
+        };
+        let max_hmbc_violations = match parse_u64_arg("max_hmbc_violations", 0, 64, Some(1)) {
+            Ok(Some(n)) => n as usize,
+            Ok(None) => 1,
+            Err(e) => return e,
+        };
+        let max_cosy_violations = match parse_u64_arg("max_cosy_violations", 0, 64, Some(0)) {
+            Ok(Some(n)) => n as usize,
+            Ok(None) => 0,
+            Err(e) => return e,
+        };
+        let exclude_strained_cages = match args.get("exclude_strained_cages") {
+            None | Some(Value::Null) => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "'exclude_strained_cages' must be a boolean",
+                    );
+                }
+            },
+        };
 
         let cfg = StructureGenConfig {
             seed,
