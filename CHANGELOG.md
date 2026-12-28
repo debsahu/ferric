@@ -4,6 +4,35 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.26.0]: 2026-12-27
+
+### Closed-Loop Structure Elucidation & First-Principles 1D NMR Physics (Phase 38 + `p38_1d_nmr_physics`)
+
+- **Closed-Loop Structure Elucidation (`phase38_elucidation`, `73f3235`, R3 `commit=GO, release=GO`):**
+  - Added clean-room Murcko scaffold residual critique and regioisomer expansion (`crates/nmr-core/src/chem_analyt/isomer_search.rs`), wired across CLI (`ferric elucidate`), MCP, Python (`ferric-nmr`), and GUI (`crates/nmr-gui/src/elucidation_panel.rs`).
+  - Added Gaussian NLL-aligned 1D Hungarian matching (`0.5 * z^2`), soft `1H` integration/multiplicity/`J`-coupling evidence, DEPT-135 / edited-HSQC phase-aware carbon-type penalties (with anti-double-counting), terminal alkene `=CH2` splitting, calibrated pool-relative posteriors (`beta = 0.47`, weights `0.5/0.6/0.6/0.7` fitted on scaffold-split `dev_unseen_v2.jsonl`), and the monotone logistic `"none of these fit"` gate (`scaffold_restart_required`).
+  - Resolved all R1/R2 review items: stereoisomer deduplication (`0/124` stereo duplicates while preserving user-supplied stereoisomers), backward-compatible legacy unknown-field warnings (strict `deny_unknown_fields` on `h1_peaks`/`c13_peaks`), bidirectional amide swap expansion, manual JSON documentation, and GUI candidate cards.
+- **First-Principles 1D NMR Physics (`p38_1d_nmr_physics`, `2e94554`, R2 `commit=GO, release=GO`):**
+  - **Diastereotopic `CH2` geminal-proton splitting:** uses `chem_mol::symmetry::build_symmetry_constraint_map` to flag symmetry-nonequivalent `CH2` groups (chiral neighbors, stereogenic ring faces, rigid cages) with optional zero-missing-penalty partner slots (`sigma_diast = hypot(sigma, 0.35 ppm)`, `0.50` nat split prior), propagating `1H` integration, `+d` multiplicity, and `2J_gem ≈ 12.5 Hz`.
+  - **Overlap-aware, order-independent 1D matching:** applies smooth bounded overlap penalties for coincident `13C`/`1H` lines (globally sorted by `(distance, obs_ppm, pred_ppm)` so `0/400` molecules depend on input list order, and `0/250` under tied rounded peaks with shuffled `1H`, `13C`, and candidate orders). Equivalent carbons cannot physically split into two `13C` lines; the multi-carbon extra-peak tolerance absorbs minor prediction, conformational, or impurity discrepancies.
+  - Added ACS multiplicity aliases `p`, `pent`, `pentet`, `quint`, and `quintet` to `parse_h1_multiplicity` and updated Manual Ch. 14 (`docs/manual/14-structure-elucidation-and-heteronuclei.md`).
+- **Independent Real `NMRexp` Benchmark (`n = 398` fresh molecules ranked against positional isomers):**
+  - Truth ranked first (shifts only): **`337 → 352`** (`+19 / -4`).
+  - Truth ranked first (with multiplicity & integrals): **`345 → 355`** (`+13 / -3`); Top-5 **`395/398`**.
+  - False `"none of these fit"` alarms: **`25 → 10`**.
+  - Equal-false-alarm `"none of these fit"` AUC: **`0.801 → 0.826`**.
+  - **Conservative-threshold caveat:** retaining the unchanged `"none of these fit"` threshold (no `N3` refit) lowers omitted-truth detection from **`124 (31%)` to `68 (17%)`** on close positional isomers. Treat `"none of these fit"` as a low-false-alarm check for gross scaffold mismatch rather than a sensitive detector of missing close positional isomers.
+- **Dev-Val (`dev_unseen_v2.jsonl`, `n = 75` present / `112` total, constants unchanged):**
+  - `plus1` (shifts-only): Top-1 `72/75 (96.0%)`, Top-5 `75/75 (100.0%)`, NLL `0.1029`; `plus3` (synthetic rich annotations): Top-1 `74/75 (98.7%)`, NLL `0.0684`; `"none of these fit"`: `93.8%` precision (`15/16`) / `40.5%` recall (`15/37`) / `79.5%` accuracy (`89/112`, `1/75` false alarm).
+- **Review & Verified Release Gates:**
+  - `docs/specs/03-assignment.md`: **`0`-byte diff**.
+  - Release `--workspace` + isolated `nmr-gpu`: **`168 suites, 1,959 passed, 0 failed, 9 ignored`**.
+  - `fmt`, native/`wasm32` (default & `--no-default-features`) `clippy -D warnings`, manual (`16` pages, `251` sections, `437` links, `sha256=6ebd921737bce54e`), and CLI flags (`1,684` mentions, `62` constants, `48` docs, `53` subcommands) all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4%`, `rec=70.2%`, `HC_prec=95.8% (181/189)`, `8.421 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed (raw Bruker FIDs): `standard` WebGPU `58.8% (94/160)` (`rec=36.9%`, `HC_prec=96.6% [57/59]`, `5.6 s`), `standard` CPU `62.5% (100/160)` (`rec=39.2%`, `HC_prec=92.9% [52/56]`, `4.0 s`), `evo-graph` CPU `64.4% (103/160)` (`rec=40.4%`, `HC_prec=100.0% [59/59]`, `6.4 s`).
+
+---
+
 ## [0.25.0]: 2026-12-27
 
 ### Pure-Rust 3D Conformer Generator & Per-Atom Unfamiliar-Chemistry Check (Phase 37 Option 1)

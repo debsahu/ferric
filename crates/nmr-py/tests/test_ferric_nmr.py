@@ -1472,3 +1472,121 @@ def test_r7_varian_vendor_si_caps_infer_and_cas(tmp_path: Path):
             ],
         )
 
+
+def test_elucidate_structure_rich_evidence():
+    res = ferric_nmr.elucidate_structure(
+        ["CCOC(=O)C", "CCC(=O)OC"],
+        {
+            "h1_peaks": [
+                {"shift_ppm": 4.12, "integral": 2.0, "multiplicity": "q", "j_hz": [7.0]},
+                {"shift_ppm": 2.04, "integral": 3.0, "multiplicity": "s"},
+                {"shift_ppm": 1.26, "integral": 3.0, "multiplicity": "t", "j_hz": [7.0]},
+            ],
+            "c13_peaks": [
+                {"shift_ppm": 171.1, "carbon_type": "C"},
+                {"shift_ppm": 60.4, "carbon_type": "CH2"},
+                {"shift_ppm": 21.0, "carbon_type": "CH3"},
+                {"shift_ppm": 14.2, "carbon_type": "CH3"},
+            ],
+            "hsqc": [{"f2_ppm": 4.12, "f1_ppm": 60.4, "carbon_type": "CH2"}],
+        },
+        formula="C4H8O2",
+    )
+    top = res["ranked_candidates"][0]
+    assert top["canonical_smiles"] == "CCOC(C)=O"
+    ev_types = {e["evidence_type"] for e in top["evidence_breakdown"]}
+    assert {"h1_integration", "h1_multiplicity", "h1_j_coupling", "carbon_type"} <= ev_types
+    assert "relative to the supplied candidate pool" in res["probability_scope_note"]
+    assert res["none_of_these_fit"] is False
+    assert res["verdict"] in ("converged", "refine_connectivity")
+
+    nof = ferric_nmr.elucidate_structure(
+        ["CCCC", "CC(C)C"],
+        {
+            "h1_ppm": [7.85, 7.62, 7.48, 7.41, 10.02],
+            "c13_ppm": [192.4, 136.2, 134.5, 129.8, 129.1],
+        },
+    )
+    assert nof["none_of_these_fit"] is True
+    assert nof["verdict"] == "scaffold_restart_required"
+    assert nof["critique"]["banned_scaffold_signature"] == "ACYCLIC"
+
+    # T38.3: expand_isomers, enumerate_regioisomers, extract_murcko_scaffold
+    exp = ferric_nmr.elucidate_structure(
+        ["Cc1ccc(O)cc1"],
+        {"h1_ppm": [7.01, 6.72, 2.26], "c13_ppm": [153.4, 130.1, 130.0, 115.2, 20.5]},
+        expand_isomers=True,
+        max_expanded=16,
+        max_steps=1,
+    )
+    assert exp["expansion"]["generated_count"] >= 3
+    assert "provenance" in exp["expansion"]
+    assert "verdict" in exp["critique"]
+
+    enum_res = ferric_nmr.enumerate_regioisomers(["Cc1ccc(O)cc1"], max_candidates=16, max_steps=1)
+    assert len(enum_res["candidates"]) >= 3
+    assert ferric_nmr.extract_murcko_scaffold("CCC(=O)OCC") == "ACYCLIC"
+    assert ferric_nmr.extract_murcko_scaffold("Cc1ccccc1") == "c1ccccc1"
+
+    with pytest.raises(ValueError):
+        ferric_nmr.elucidate_structure(
+            ["CCOC(=O)C"],
+            {"hsqc": [{"f2_ppm": 4.12, "f1_ppm": 171.1, "carbon_type": "C"}]},
+        )
+
+    # Phase 38 R2 A1: formula constraint and rejected seeds preserved under expand_isomers=True.
+    a1 = ferric_nmr.elucidate_structure(
+        ["CCOC(C)=O", "CCCCO", "NOT_VALID!!!"],
+        {"h1_ppm": [4.12, 2.04, 1.26], "c13_ppm": [171.1, 60.4, 21.0, 14.2]},
+        formula="C4H8O2",
+        expand_isomers=True,
+    )
+    assert a1["expansion"]["rejected_seed_count"] == 2
+    assert len(a1["rejected_candidates"]) == 2
+    assert all(c["formula"] == "C4H8O2" for c in a1["ranked_candidates"])
+
+    # Phase 38 R2 A2: 5 valid seeds with max_expanded=4 keeps all 5 and sets truncated=True.
+    a2 = ferric_nmr.elucidate_structure(
+        ["CCC(=O)OC", "CCCC(=O)O", "CC(C)C(=O)O", "C1COCCO1", "CCOC(=O)C"],
+        {"h1_ppm": [4.12, 2.04, 1.26], "c13_ppm": [171.1, 60.4, 21.0, 14.2]},
+        formula="C4H8O2",
+        expand_isomers=True,
+        max_expanded=4,
+    )
+    assert a2["expansion"]["truncated"] is True
+    assert len(a2["ranked_candidates"]) == 5
+    assert a2["ranked_candidates"][0]["canonical_smiles"] == "CCOC(C)=O"
+
+    # Phase 38 R2 B4: unknown field 'integration' on new h1_peaks raises ValueError.
+    with pytest.raises(ValueError):
+        ferric_nmr.elucidate_structure(
+            ["CCOC(=O)C"],
+            {"h1_peaks": [{"shift_ppm": 4.12, "integration": 2.0}]},
+        )
+
+    # Phase 38 R3 C2: legacy unknown fields in observed and 2D peaks warn instead of failing.
+    c2 = ferric_nmr.elucidate_structure(
+        ["CCOC(=O)C", "CCC(=O)OC"],
+        {
+            "solvent": "CDCl3",
+            "h1_ppm": [4.12, 2.04, 1.26],
+            "hsqc": [{"f2_ppm": 4.12, "f1_ppm": 60.4, "intensity": 99.0}],
+        },
+    )
+    wjoined = " | ".join(c2["warnings"])
+    assert "solvent" in wjoined and "intensity" in wjoined
+
+    # Phase 38 R3 C1: chiral seed does not duplicate as flat constitution; pair preserved.
+    c1_single = ferric_nmr.enumerate_regioisomers(["C[C@@H](O)c1ccccc1"], max_candidates=16, max_steps=1)
+    assert len(c1_single["candidates"]) == len({c["canonical_smiles"] for c in c1_single["candidates"]})
+    c1_pair = ferric_nmr.enumerate_regioisomers(
+        ["C[C@@H](O)c1ccccc1", "C[C@H](O)c1ccccc1"], max_candidates=16, max_steps=1
+    )
+    assert sum(1 for c in c1_pair["candidates"] if c["move_kind"] == "seed") == 2
+
+    # Phase 38 R2 B3: carbonyl-preserving Murcko scaffold.
+    assert ferric_nmr.extract_murcko_scaffold(
+        "O=C(c1ccccc1)c1ccccc1"
+    ) != ferric_nmr.extract_murcko_scaffold("c1ccc(Cc2ccccc2)cc1")
+    assert ferric_nmr.extract_murcko_scaffold("Cn1cnc2c1c(=O)n(C)c(=O)n2C").count("O") == 2
+

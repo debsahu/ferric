@@ -2462,20 +2462,6 @@ fn build_signals(
             }
         };
 
-        let couplings = if nucleus == NmrNucleus::H1 && !broad {
-            estimate_h1_couplings(_mol, protium_filter_mol, env, rep)
-        } else {
-            Vec::new()
-        };
-        let multiplet_lines = if nucleus == NmrNucleus::H1 && !broad {
-            compute_multiplet_lines(&couplings, total_nuclei)
-        } else {
-            vec![MultipletLine {
-                offset_hz: 0.0,
-                intensity: total_nuclei.max(1) as f64,
-            }]
-        };
-
         let group_label = match (a.element.as_str(), a.h_count) {
             (el, 0) => el.to_string(),
             (el, 1) => format!("{el}H"),
@@ -2496,6 +2482,109 @@ fn build_signals(
         // r1 support falsely flags common molecules (ethanol, methanol, alanine, omeprazole)
         // even against the 304k v0.24.1 2D training corpus.
         let familiarity = None;
+
+        // Terminal alkene =CH2 splitting for non-equivalent diastereotopic protons
+        // (Bothner-By 1965; Banwell & Sheppard 1962; Pascual, Meier & Simon 1966;
+        // Pretsch, Bühlmann & Badertscher 2009 §5.4–5.5).
+        if nucleus == NmrNucleus::H1 && !broad {
+            if let Some(term_info) = classify_terminal_alkene(env, &obs_h_count, rep) {
+                let n_eq = atom_group.len();
+                let gem_atoms = mol_atoms.clone();
+                let half_delta = 0.5 * term_info.delta_ppm();
+                let (shift_hi, shift_lo) = (
+                    (shift_ppm + half_delta).clamp(-20.0, 25.0),
+                    (shift_ppm - half_delta).clamp(-20.0, 25.0),
+                );
+                let (label_hi, label_lo, couplings_hi, couplings_lo) = match term_info {
+                    TerminalAlkeneInfo::Monosubstituted {
+                        c_int,
+                        j_trans,
+                        j_cis,
+                        j_gem,
+                        ..
+                    } => {
+                        let c_int_mol = vec![env.from_mol[c_int]];
+                        let mut c_trans = vec![
+                            SpinCoupling {
+                                j_hz: j_trans,
+                                count: 1,
+                                coupled_atoms: c_int_mol.clone(),
+                                kind: "3J_trans".to_string(),
+                            },
+                            SpinCoupling {
+                                j_hz: j_gem,
+                                count: 1,
+                                coupled_atoms: gem_atoms.clone(),
+                                kind: "2J_gem".to_string(),
+                            },
+                        ];
+                        c_trans.sort_by(|x, y| y.j_hz.total_cmp(&x.j_hz));
+                        let mut c_cis = vec![
+                            SpinCoupling {
+                                j_hz: j_cis,
+                                count: 1,
+                                coupled_atoms: c_int_mol,
+                                kind: "3J_cis".to_string(),
+                            },
+                            SpinCoupling {
+                                j_hz: j_gem,
+                                count: 1,
+                                coupled_atoms: gem_atoms,
+                                kind: "2J_gem".to_string(),
+                            },
+                        ];
+                        c_cis.sort_by(|x, y| y.j_hz.total_cmp(&x.j_hz));
+                        ("=CH2 (trans)", "=CH2 (cis)", c_trans, c_cis)
+                    }
+                    TerminalAlkeneInfo::DisubstitutedNonEquiv { j_gem, .. } => {
+                        let c_gem = vec![SpinCoupling {
+                            j_hz: j_gem,
+                            count: 1,
+                            coupled_atoms: gem_atoms,
+                            kind: "2J_gem".to_string(),
+                        }];
+                        ("=CH2 (a)", "=CH2 (b)", c_gem.clone(), c_gem)
+                    }
+                };
+                for (lbl, sh, cpls) in [
+                    (label_hi, shift_hi, couplings_hi),
+                    (label_lo, shift_lo, couplings_lo),
+                ] {
+                    let mult_lines = compute_multiplet_lines(&cpls, n_eq);
+                    signals.push(NmrSignal {
+                        atoms: mol_atoms.clone(),
+                        shift_ppm: sh,
+                        nuclei: n_eq,
+                        couplings: cpls,
+                        multiplet_lines: mult_lines,
+                        broad: false,
+                        sd_ppm,
+                        sphere_level,
+                        group_label: lbl.to_string(),
+                        hose_hash: top_hash.clone(),
+                        hose_code: used_code.clone(),
+                        solvent: sig_solvent.clone(),
+                        source,
+                        familiarity: None,
+                    });
+                }
+                continue;
+            }
+        }
+
+        let couplings = if nucleus == NmrNucleus::H1 && !broad {
+            estimate_h1_couplings(_mol, protium_filter_mol, env, rep)
+        } else {
+            Vec::new()
+        };
+        let multiplet_lines = if nucleus == NmrNucleus::H1 && !broad {
+            compute_multiplet_lines(&couplings, total_nuclei)
+        } else {
+            vec![MultipletLine {
+                offset_hz: 0.0,
+                intensity: total_nuclei.max(1) as f64,
+            }]
+        };
 
         signals.push(NmrSignal {
             atoms: mol_atoms,
@@ -3029,6 +3118,154 @@ fn five_ring_aromatic_het_j(
     None
 }
 
+/// Classification of a non-equivalent terminal alkene `=CH2` carbon.
+///
+/// Provenance (peer-reviewed literature):
+/// - Bothner-By, A. A., *Adv. Magn. Reson.* **1965**, 1, 195–316 (`3J_trans`, `3J_cis`,
+///   `2J_gem` values and electronegativity dependence).
+/// - Banwell, C. N. & Sheppard, N., *Discuss. Faraday Soc.* **1962**, 34, 115–126
+///   (vinyl proton spin-spin coupling vs substituent electronegativity).
+/// - Pascual, C., Meier, J. & Simon, W., *Helv. Chim. Acta* **1966**, 49, 164–168
+///   (alkene substituent chemical-shift increments `Z_cis`, `Z_trans`).
+/// - Pretsch, E., Bühlmann, P. & Badertscher, M., *Structure Determination of Organic
+///   Compounds*, 4th ed., Springer **2009**, §5.4–5.5.
+#[derive(Debug, Clone, Copy)]
+enum TerminalAlkeneInfo {
+    /// Monosubstituted vinyl `R-CH=CH2`: `H_trans` (*cis* to `R`) and `H_cis` (*trans* to `R`).
+    Monosubstituted {
+        c_int: usize,
+        j_trans: f64,
+        j_cis: f64,
+        j_gem: f64,
+        delta_ppm: f64,
+    },
+    /// 1,1-Disubstituted `R1(R2)C=CH2` with topologically non-equivalent `R1`, `R2`.
+    DisubstitutedNonEquiv { j_gem: f64, delta_ppm: f64 },
+}
+
+impl TerminalAlkeneInfo {
+    fn delta_ppm(self) -> f64 {
+        match self {
+            TerminalAlkeneInfo::Monosubstituted { delta_ppm, .. }
+            | TerminalAlkeneInfo::DisubstitutedNonEquiv { delta_ppm, .. } => delta_ppm,
+        }
+    }
+}
+
+/// Electronegativity-aware vinyl coupling constants `(3J_trans, 3J_cis, 2J_gem)` in Hz
+/// (Bothner-By 1965; Banwell & Sheppard 1962; Pretsch et al. 2009 §5.4).
+fn terminal_alkene_j_constants(
+    env: &TopologicalEnv,
+    c_int: usize,
+    c_term: usize,
+) -> (f64, f64, f64) {
+    let mut has_o = false;
+    let mut has_n = false;
+    let mut has_hal = false;
+    for e in &env.edges[c_int] {
+        if e.to == c_term {
+            continue;
+        }
+        match env.atoms[e.to].element.as_str() {
+            "O" => has_o = true,
+            "N" => has_n = true,
+            "F" | "Cl" | "Br" | "I" => has_hal = true,
+            _ => {}
+        }
+    }
+    if has_hal {
+        (14.8, 7.3, 1.5)
+    } else if has_o {
+        (14.3, 6.8, 2.0)
+    } else if has_n {
+        (15.0, 8.8, 1.5)
+    } else {
+        (17.2, 10.4, 1.6)
+    }
+}
+
+/// Pascual–Meier–Simon (1966) differential increment `Z_cis(R) - Z_trans(R)` (ppm),
+/// i.e. `δ(H_trans to CH=, cis to R) - δ(H_cis to CH=, trans to R)`.
+fn pms_vinyl_cis_minus_trans(env: &TopologicalEnv, sub: usize) -> f64 {
+    match alkene_sub_class(env, sub) {
+        Some(0) | Some(1) | Some(3) | Some(26) => 0.06, // alkyl/allyl, alkyne, Si/P/B
+        Some(2) => 0.17,                                // conjugated alkene
+        Some(4) | Some(5) => 0.43,                      // aryl (6- or 5-membered)
+        Some(6..=9) | Some(19) => 0.45,                 // conjugated carbonyl / NO2
+        Some(10) => 0.20,                               // nitrile (-CN)
+        Some(11..=13) => 0.18,                          // vinyl ether / OH / OAr
+        Some(14) => 0.27,                               // vinyl ester (-OCOR)
+        Some(15) | Some(16) => 0.06,                    // enamine (-NH2 / -NR2)
+        Some(17) => 0.15,                               // vinyl amide
+        Some(18) => 0.20,                               // N-aryl / N-heteroaryl
+        Some(20..=23) => 0.08,                          // halogen (F, Cl, Br, I)
+        Some(24) => 0.10,                               // thioether
+        Some(25) => 0.30,                               // sulfoxide / sulfone
+        _ => 0.06,
+    }
+}
+
+/// Detect a non-equivalent terminal alkene `=CH2` carbon.
+///
+/// Uses `obs_h_count` (from `protium_filter_mol`) so deuterated `[2H]C=C` (`obs_h_count == 1`)
+/// is never split into two `1H` signals. Ethylene (`C=C`) and symmetric 1,1-disubstituted
+/// alkenes (`R2C=CH2` with equivalent `R`) return `None`.
+fn classify_terminal_alkene(
+    env: &TopologicalEnv,
+    obs_h_count: &impl Fn(usize) -> u8,
+    c_term: usize,
+) -> Option<TerminalAlkeneInfo> {
+    if env.atoms[c_term].element != "C"
+        || env.aromatic[c_term]
+        || obs_h_count(c_term) != 2
+        || env.edges[c_term].len() != 1
+    {
+        return None;
+    }
+    let e = &env.edges[c_term][0];
+    let bond = &env.bonds[e.bond_idx];
+    let c_int = e.to;
+    if bond.order != 2 || bond.aromatic || env.aromatic[c_int] || env.atoms[c_int].element != "C" {
+        return None;
+    }
+    let subs: Vec<usize> = env.edges[c_int]
+        .iter()
+        .filter(|ne| ne.to != c_term)
+        .map(|ne| ne.to)
+        .collect();
+    let c_int_h = obs_h_count(c_int);
+    match (subs.as_slice(), c_int_h) {
+        ([r], 1) => {
+            let (j_trans, j_cis, j_gem) = terminal_alkene_j_constants(env, c_int, c_term);
+            let delta_ppm = pms_vinyl_cis_minus_trans(env, *r);
+            Some(TerminalAlkeneInfo::Monosubstituted {
+                c_int,
+                j_trans,
+                j_cis,
+                j_gem,
+                delta_ppm,
+            })
+        }
+        ([r1, r2], 0) => {
+            if env.symmetry_class[*r1] == env.symmetry_class[*r2] {
+                return None;
+            }
+            let (_, _, j_gem) = terminal_alkene_j_constants(env, c_int, c_term);
+            let raw_delta =
+                pms_vinyl_cis_minus_trans(env, *r1) - pms_vinyl_cis_minus_trans(env, *r2);
+            // If both substituents share the same PMS class (e.g. 2-methylmethylenecyclohexane),
+            // retain a small fallback diastereotopic split around the predicted mean.
+            let delta_ppm = if raw_delta.abs() < 1e-6 {
+                0.04
+            } else {
+                raw_delta.abs()
+            };
+            Some(TerminalAlkeneInfo::DisubstitutedNonEquiv { j_gem, delta_ppm })
+        }
+        _ => None,
+    }
+}
+
 /// Kekulé- and atom-order-invariant sp3 13C chemical shift estimator
 /// (Grant & Paul 1964, Lindeman & Adams 1971, Pretsch et al. 2009).
 fn estimate_h1_couplings(
@@ -3110,6 +3347,28 @@ fn estimate_h1_couplings(
         let is_dbl_pair = env.edges[idx]
             .iter()
             .any(|e| e.to == p0 && env.bonds[e.bond_idx].order == 2);
+        // Internal vinyl CH= coupled to a non-equivalent monosubstituted terminal =CH2:
+        // emit separate 3J_trans (1H) and 3J_cis (1H) couplings rather than a single 2H doublet.
+        if is_dbl_pair && nbs.len() == 1 && obs_h_count(p0) == 2 {
+            if let Some(TerminalAlkeneInfo::Monosubstituted { j_trans, j_cis, .. }) =
+                classify_terminal_alkene(env, &obs_h_count, p0)
+            {
+                let c_atom = vec![env.from_mol[p0]];
+                couplings.push(SpinCoupling {
+                    j_hz: j_trans,
+                    count: 1,
+                    coupled_atoms: c_atom.clone(),
+                    kind: "3J_trans".to_string(),
+                });
+                couplings.push(SpinCoupling {
+                    j_hz: j_cis,
+                    count: 1,
+                    coupled_atoms: c_atom,
+                    kind: "3J_cis".to_string(),
+                });
+                continue;
+            }
+        }
         let idx_is_alkene = env.edges[idx].iter().any(|e| {
             !env.aromatic[idx] && env.bonds[e.bond_idx].order == 2 && env.atoms[e.to].element == "C"
         });
@@ -9359,5 +9618,306 @@ mod s2_hose_guard_tests {
             .signals
             .iter()
             .any(|s| s.source != ShiftSource::Additivity));
+    }
+
+    #[test]
+    fn terminal_alkene_monosubstituted_splitting_and_electronegativity_couplings() {
+        let predict = |smi: &str| {
+            let omol = crate::chem_mol::parse_smiles(smi).expect("parse smiles");
+            let amol = AnalytMol::from(&omol);
+            predict_nmr(&amol, NmrNucleus::H1, Some("CDCl3"), None)
+        };
+
+        // Motivating case: allyl imine C=CC/N=C(\C)c1ccccc1
+        let allyl_imine = predict("C=CC/N=C(\\C)c1ccccc1");
+        let h_trans = allyl_imine
+            .signals
+            .iter()
+            .find(|s| s.group_label == "=CH2 (trans)")
+            .expect("allyl imine =CH2 (trans)");
+        let h_cis = allyl_imine
+            .signals
+            .iter()
+            .find(|s| s.group_label == "=CH2 (cis)")
+            .expect("allyl imine =CH2 (cis)");
+        assert_eq!(h_trans.nuclei, 1);
+        assert_eq!(h_cis.nuclei, 1);
+        assert_eq!(h_trans.multiplicity(), "dd");
+        assert_eq!(h_cis.multiplicity(), "dd");
+        assert!((h_trans.couplings[0].j_hz - 17.2).abs() < 1e-6);
+        assert!((h_trans.couplings[1].j_hz - 1.6).abs() < 1e-6);
+        assert!((h_cis.couplings[0].j_hz - 10.4).abs() < 1e-6);
+        assert!((h_cis.couplings[1].j_hz - 1.6).abs() < 1e-6);
+        assert_eq!(h_trans.couplings[0].kind, "3J_trans");
+        assert_eq!(h_trans.couplings[1].kind, "2J_gem");
+        assert_eq!(h_cis.couplings[0].kind, "3J_cis");
+        assert_eq!(h_cis.couplings[1].kind, "2J_gem");
+        assert!(h_trans.shift_ppm > h_cis.shift_ppm);
+        assert!(((h_trans.shift_ppm - h_cis.shift_ppm) - 0.06).abs() < 1e-6);
+        assert_eq!(h_trans.multiplet_lines.len(), 4);
+        assert_eq!(h_cis.multiplet_lines.len(), 4);
+        let sum_trans: f64 = h_trans.multiplet_lines.iter().map(|l| l.intensity).sum();
+        let sum_cis: f64 = h_cis.multiplet_lines.iter().map(|l| l.intensity).sum();
+        assert!((sum_trans - 1.0).abs() < 1e-9);
+        assert!((sum_cis - 1.0).abs() < 1e-9);
+
+        let ch_int = allyl_imine
+            .signals
+            .iter()
+            .find(|s| s.group_label == "CH" && s.couplings.len() == 3)
+            .expect("allyl imine internal CH=");
+        assert_eq!(ch_int.nuclei, 1);
+        assert_eq!(ch_int.multiplicity(), "ddt");
+        assert!((ch_int.couplings[0].j_hz - 17.2).abs() < 1e-6);
+        assert!((ch_int.couplings[1].j_hz - 10.4).abs() < 1e-6);
+        assert!((ch_int.couplings[2].j_hz - 6.8).abs() < 1e-6);
+        let sum_int: f64 = ch_int.multiplet_lines.iter().map(|l| l.intensity).sum();
+        assert!((sum_int - 1.0).abs() < 1e-9);
+        let acs = allyl_imine.acs_text(500.0);
+        assert!(acs.contains("ddt, J = 17.2, 10.4, 6.8 Hz, 1H"), "acs={acs}");
+        assert!(acs.contains("dd, J = 17.2, 1.6 Hz, 1H"), "acs={acs}");
+        assert!(acs.contains("dd, J = 10.4, 1.6 Hz, 1H"), "acs={acs}");
+
+        // Monosubstituted vinyl series spanning C, O, N, and halogen substituents.
+        let cases: &[(&str, &str, f64, f64, f64, f64, &str)] = &[
+            ("1-butene", "C=CCC", 17.2, 10.4, 1.6, 0.06, "ddt"),
+            ("allyl alcohol", "C=CCO", 17.2, 10.4, 1.6, 0.06, "ddt"),
+            ("styrene", "C=Cc1ccccc1", 17.2, 10.4, 1.6, 0.43, "dd"),
+            ("methyl acrylate", "C=CC(=O)OC", 17.2, 10.4, 1.6, 0.45, "dd"),
+            ("acrylonitrile", "C=CC#N", 17.2, 10.4, 1.6, 0.20, "dd"),
+            ("methyl vinyl ether", "C=COC", 14.3, 6.8, 2.0, 0.18, "dd"),
+            ("vinyl acetate", "C=COC(=O)C", 14.3, 6.8, 2.0, 0.27, "dd"),
+            ("vinyl chloride", "C=CCl", 14.8, 7.3, 1.5, 0.08, "dd"),
+            ("N-vinylacetamide", "C=CNC(=O)C", 15.0, 8.8, 1.5, 0.15, "dd"),
+        ];
+        for &(name, smi, j_t, j_c, j_g, delta, int_mult) in cases {
+            let pred = predict(smi);
+            let ht = pred
+                .signals
+                .iter()
+                .find(|s| s.group_label == "=CH2 (trans)")
+                .unwrap_or_else(|| panic!("{name}: missing =CH2 (trans)"));
+            let hc = pred
+                .signals
+                .iter()
+                .find(|s| s.group_label == "=CH2 (cis)")
+                .unwrap_or_else(|| panic!("{name}: missing =CH2 (cis)"));
+            assert_eq!(ht.nuclei, 1, "{name} trans nuclei");
+            assert_eq!(hc.nuclei, 1, "{name} cis nuclei");
+            assert_eq!(ht.multiplicity(), "dd", "{name} trans mult");
+            assert_eq!(hc.multiplicity(), "dd", "{name} cis mult");
+            assert!((ht.couplings[0].j_hz - j_t).abs() < 1e-6, "{name} 3J_trans");
+            assert!((ht.couplings[1].j_hz - j_g).abs() < 1e-6, "{name} 2J_gem");
+            assert!((hc.couplings[0].j_hz - j_c).abs() < 1e-6, "{name} 3J_cis");
+            assert!((hc.couplings[1].j_hz - j_g).abs() < 1e-6, "{name} 2J_gem");
+            assert!(
+                ((ht.shift_ppm - hc.shift_ppm) - delta).abs() < 1e-6,
+                "{name}: expected delta {delta}, got {}",
+                ht.shift_ppm - hc.shift_ppm
+            );
+            let ch = pred
+                .signals
+                .iter()
+                .find(|s| s.group_label == "CH" && s.couplings.iter().any(|c| c.kind == "3J_trans"))
+                .unwrap_or_else(|| panic!("{name}: missing internal CH="));
+            assert_eq!(ch.multiplicity(), int_mult, "{name} CH= mult");
+            assert!((ch.couplings[0].j_hz - j_t).abs() < 1e-6, "{name} CH= J_t");
+            assert!((ch.couplings[1].j_hz - j_c).abs() < 1e-6, "{name} CH= J_c");
+            assert_eq!(
+                ch.multiplet_lines.len(),
+                if int_mult == "dd" { 4 } else { 10 },
+                "{name} CH= line count"
+            );
+            let total_int: f64 = ch.multiplet_lines.iter().map(|l| l.intensity).sum();
+            assert!((total_int - 1.0).abs() < 1e-9, "{name} CH= intensity sum");
+        }
+
+        // Symmetry-equivalent pair of terminal alkenes: 1,5-hexadiene -> 2H each.
+        let hexadiene = predict("C=CCCC=C");
+        let ht = hexadiene
+            .signals
+            .iter()
+            .find(|s| s.group_label == "=CH2 (trans)")
+            .expect("1,5-hexadiene trans");
+        let hc = hexadiene
+            .signals
+            .iter()
+            .find(|s| s.group_label == "=CH2 (cis)")
+            .expect("1,5-hexadiene cis");
+        assert_eq!(ht.nuclei, 2);
+        assert_eq!(hc.nuclei, 2);
+        assert_eq!(ht.atoms.len(), 2);
+        assert_eq!(hc.atoms.len(), 2);
+        assert_eq!(ht.multiplicity(), "dd");
+        assert_eq!(hc.multiplicity(), "dd");
+        let ch_hd = hexadiene
+            .signals
+            .iter()
+            .find(|s| s.group_label == "CH")
+            .expect("1,5-hexadiene CH=");
+        assert_eq!(ch_hd.nuclei, 2);
+        assert_eq!(ch_hd.multiplicity(), "ddt");
+        let sum_hd: f64 = ch_hd.multiplet_lines.iter().map(|l| l.intensity).sum();
+        assert!((sum_hd - 2.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn terminal_alkene_11_disubstituted_equivalent_and_deuterated_controls() {
+        let predict = |smi: &str| {
+            let omol = crate::chem_mol::parse_smiles(smi).expect("parse smiles");
+            let amol = AnalytMol::from(&omol);
+            predict_nmr(&amol, NmrNucleus::H1, Some("CDCl3"), None)
+        };
+
+        // 1,1-Disubstituted non-equivalent alkenes -> two 1H doublets with 2J_gem.
+        for (name, smi, j_gem, exp_delta) in [
+            ("alpha-methylstyrene", "C=C(C)c1ccccc1", 1.6, 0.37),
+            ("methyl methacrylate", "C=C(C)C(=O)OC", 1.6, 0.39),
+            ("2-chloropropene", "C=C(C)Cl", 1.5, 0.02),
+            ("2-methylmethylenecyclohexane", "C=C1CCCCC1C", 1.6, 0.04),
+        ] {
+            let pred = predict(smi);
+            let ha = pred
+                .signals
+                .iter()
+                .find(|s| s.group_label == "=CH2 (a)")
+                .unwrap_or_else(|| panic!("{name}: missing =CH2 (a)"));
+            let hb = pred
+                .signals
+                .iter()
+                .find(|s| s.group_label == "=CH2 (b)")
+                .unwrap_or_else(|| panic!("{name}: missing =CH2 (b)"));
+            assert_eq!(ha.nuclei, 1, "{name} ha nuclei");
+            assert_eq!(hb.nuclei, 1, "{name} hb nuclei");
+            assert_eq!(ha.multiplicity(), "d", "{name} ha mult");
+            assert_eq!(hb.multiplicity(), "d", "{name} hb mult");
+            assert!((ha.couplings[0].j_hz - j_gem).abs() < 1e-6, "{name} ha J");
+            assert!((hb.couplings[0].j_hz - j_gem).abs() < 1e-6, "{name} hb J");
+            assert_eq!(ha.couplings[0].kind, "2J_gem", "{name} ha kind");
+            assert_eq!(ha.multiplet_lines.len(), 2, "{name} ha lines");
+            assert!(
+                ((ha.shift_ppm - hb.shift_ppm) - exp_delta).abs() < 1e-6,
+                "{name}: expected delta {exp_delta}, got {}",
+                ha.shift_ppm - hb.shift_ppm
+            );
+        }
+
+        // Equivalent controls must stay ONE unsplit signal.
+        let ethylene = predict("C=C");
+        assert_eq!(ethylene.signals.len(), 1);
+        assert_eq!(ethylene.signals[0].nuclei, 4);
+        assert_eq!(ethylene.signals[0].multiplicity(), "s");
+
+        for (name, smi) in [
+            ("isobutylene", "C=C(C)C"),
+            ("1,1-diphenylethylene", "C=C(c1ccccc1)c2ccccc2"),
+            ("methylenecyclohexane", "C=C1CCCCC1"),
+        ] {
+            let pred = predict(smi);
+            assert!(
+                !pred
+                    .signals
+                    .iter()
+                    .any(|s| s.group_label.starts_with("=CH2")),
+                "{name}: equivalent =CH2 must not split: {:?}",
+                pred.signals
+                    .iter()
+                    .map(|s| (&s.group_label, s.nuclei, s.multiplicity()))
+                    .collect::<Vec<_>>()
+            );
+            let ch2 = pred
+                .signals
+                .iter()
+                .find(|s| s.group_label == "CH2" && s.shift_ppm > 4.0)
+                .unwrap_or_else(|| panic!("{name}: missing alkene CH2"));
+            assert_eq!(ch2.nuclei, 2, "{name} CH2 nuclei");
+            assert_eq!(ch2.multiplicity(), "s", "{name} CH2 mult");
+        }
+
+        // Deuterated terminal alkene: obs_h_count == 1 must NOT split into two 1H signals.
+        for (name, smi) in [("d1-ethylene", "[2H]C=C"), ("1-d1-propene", "C([2H])=CC")] {
+            let pred = predict(smi);
+            assert!(
+                !pred
+                    .signals
+                    .iter()
+                    .any(|s| s.group_label.starts_with("=CH2")),
+                "{name}: deuterated terminal carbon must not split into two 1H signals"
+            );
+        }
+        let d1_prop = predict("C([2H])=CC");
+        let term_1h = d1_prop
+            .signals
+            .iter()
+            .find(|s| (4.5..=5.5).contains(&s.shift_ppm))
+            .expect("d1-propene terminal 1H signal");
+        assert_eq!(term_1h.nuclei, 1);
+    }
+
+    #[test]
+    fn terminal_alkene_elucidation_2d_cross_peaks() {
+        use crate::chem_analyt::elucidation::{
+            simulate_candidate_spectra, validate_candidate_smiles, ForwardSimulationConfig,
+        };
+
+        for (name, smi) in [
+            ("styrene", "C=Cc1ccccc1"),
+            ("allyl imine", "C=CC/N=C(\\C)c1ccccc1"),
+        ] {
+            let cand = validate_candidate_smiles(smi, None).expect("valid candidate");
+            let cfg = ForwardSimulationConfig {
+                include_cosy_geminal: false,
+                ..ForwardSimulationConfig::default()
+            };
+            let sim_no_gem = simulate_candidate_spectra(&cand, &cfg, None).expect("sim no gem");
+
+            let term_c_hsqc: Vec<_> = sim_no_gem
+                .hsqc_peaks
+                .iter()
+                .filter(|p| p.label.starts_with("=CH2 ("))
+                .collect();
+            assert_eq!(
+                term_c_hsqc.len(),
+                2,
+                "{name}: expected 2 HSQC cross-peaks for split terminal =CH2, got {term_c_hsqc:?}"
+            );
+            assert_eq!(
+                term_c_hsqc[0].f1_atom_indices, term_c_hsqc[1].f1_atom_indices,
+                "{name}: both HSQC peaks must correlate to the same terminal C"
+            );
+            let vic_cosy: Vec<_> = sim_no_gem
+                .cosy_peaks
+                .iter()
+                .filter(|p| p.label.contains("=CH2 (") && p.bond_distance == Some(3))
+                .collect();
+            assert_eq!(
+                vic_cosy.len(),
+                2,
+                "{name}: expected 2 vicinal COSY peaks from split =CH2 to CH=, got {vic_cosy:?}"
+            );
+            assert!(
+                !sim_no_gem
+                    .cosy_peaks
+                    .iter()
+                    .any(|p| p.bond_distance == Some(2)),
+                "{name}: geminal COSY must be absent when include_cosy_geminal=false"
+            );
+
+            let cfg_gem = ForwardSimulationConfig {
+                include_cosy_geminal: true,
+                ..cfg
+            };
+            let sim_gem = simulate_candidate_spectra(&cand, &cfg_gem, None).expect("sim gem");
+            let gem_cosy: Vec<_> = sim_gem
+                .cosy_peaks
+                .iter()
+                .filter(|p| p.label.contains("=CH2 (") && p.bond_distance == Some(2))
+                .collect();
+            assert_eq!(
+                gem_cosy.len(),
+                1,
+                "{name}: expected 1 geminal 2J COSY peak between =CH2 (trans) and =CH2 (cis)"
+            );
+        }
     }
 }

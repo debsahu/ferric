@@ -4393,6 +4393,205 @@ fn test_phase35_mcp_tools_and_adversarial_guards() {
         true
     );
 
+    // Phase 38 §2: rich 1H + DEPT carbon_type evidence & validation in MCP
+    let rich_res = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCOC(=O)C", "CCC(=O)OC"],
+            "observed": {
+                "h1_peaks": [
+                    { "shift_ppm": 4.12, "integral": 2.0, "multiplicity": "q", "j_hz": [7.0] },
+                    { "shift_ppm": 2.04, "integral": 3.0, "multiplicity": "s" },
+                    { "shift_ppm": 1.26, "integral": 3.0, "multiplicity": "t", "j_hz": [7.0] }
+                ],
+                "c13_peaks": [
+                    { "shift_ppm": 171.1, "carbon_type": "C" },
+                    { "shift_ppm": 60.4, "carbon_type": "CH2" }
+                ],
+                "hsqc": [{ "f2_ppm": 4.12, "f1_ppm": 60.4, "carbon_type": "CH2" }]
+            }
+        }),
+    );
+    assert_eq!(rich_res["result"]["isError"], false, "{rich_res}");
+    let rich_bd = rich_res["result"]["structuredContent"]["ranked_candidates"][0]
+        ["evidence_breakdown"]
+        .as_array()
+        .expect("evidence_breakdown array");
+    assert!(rich_bd
+        .iter()
+        .any(|e| e["evidence_type"] == "h1_integration"));
+    assert!(rich_bd.iter().any(|e| e["evidence_type"] == "carbon_type"
+        && e["note"].as_str().unwrap_or("").contains("double-counting")));
+
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({
+                "candidates": ["CCOC(=O)C"],
+                "observed": { "hsqc": [{ "f2_ppm": 4.1, "f1_ppm": 171.1, "carbon_type": "C" }] }
+            }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({
+                "candidates": ["CCOC(=O)C"],
+                "observed": { "h1_ppm": [1.2], "h1_peaks": [{ "shift_ppm": 1.2 }] }
+            }),
+        )["result"]["isError"],
+        true
+    );
+
+    // Phase 38 §3: none_of_these_fit, verdict, and probability_scope_note surfaced in MCP
+    let nof_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCCC", "CC(C)C"],
+            "observed": {
+                "h1_ppm": [7.85, 7.62, 7.48, 7.41, 10.02],
+                "c13_ppm": [192.4, 136.2, 134.5, 129.8, 129.1]
+            }
+        }),
+    );
+    assert_eq!(nof_mcp["result"]["isError"], false, "{nof_mcp}");
+    let nsc = &nof_mcp["result"]["structuredContent"];
+    assert_eq!(nsc["none_of_these_fit"], true);
+    assert_eq!(nsc["verdict"], "scaffold_restart_required");
+    assert!(nsc["probability_scope_note"]
+        .as_str()
+        .unwrap()
+        .contains("relative to the supplied candidate pool"));
+    assert!(nsc["none_of_these_fit_reason"].as_str().is_some());
+    assert_eq!(nsc["critique"]["banned_scaffold_signature"], "ACYCLIC");
+
+    // T38.3: expand_isomers in MCP returns expansion provenance + critique
+    let exp_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["Cc1ccc(O)cc1"],
+            "observed": {
+                "h1_ppm": [7.01, 6.72, 2.26],
+                "c13_ppm": [153.4, 130.1, 130.0, 115.2, 20.5]
+            },
+            "expand_isomers": true,
+            "max_expanded": 16,
+            "max_steps": 1
+        }),
+    );
+    assert_eq!(exp_mcp["result"]["isError"], false, "{exp_mcp}");
+    let esc = &exp_mcp["result"]["structuredContent"];
+    assert!(esc["expansion"]["generated_count"].as_u64().unwrap() >= 3);
+    assert!(esc["expansion"]["provenance"].is_object());
+    assert!(esc["critique"]["verdict"].is_string());
+
+    // Invalid max_expanded / max_steps rejected
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "candidates": ["CCO"], "expand_isomers": true, "max_steps": 3 }),
+        )["result"]["isError"],
+        true
+    );
+    assert_eq!(
+        call(
+            &mut server,
+            "elucidate_structure_loop",
+            json!({ "candidates": ["CCO"], "expand_isomers": true, "max_expanded": 0 }),
+        )["result"]["isError"],
+        true
+    );
+
+    // Phase 38 R2 A1: expand_isomers enforces formula and preserves rejected seeds.
+    let a1_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCOC(C)=O", "CCCCO", "NOT_VALID!!!"],
+            "formula": "C4H8O2",
+            "expand_isomers": true,
+            "observed": {
+                "h1_ppm": [4.12, 2.04, 1.26],
+                "c13_ppm": [171.1, 60.4, 21.0, 14.2]
+            }
+        }),
+    );
+    assert_eq!(a1_mcp["result"]["isError"], false, "{a1_mcp}");
+    let a1sc = &a1_mcp["result"]["structuredContent"];
+    assert_eq!(a1sc["expansion"]["rejected_seed_count"], 2);
+    assert_eq!(a1sc["rejected_candidates"].as_array().unwrap().len(), 2);
+    for rc in a1sc["ranked_candidates"].as_array().unwrap() {
+        assert_eq!(rc["formula"], "C4H8O2");
+    }
+
+    // Phase 38 R2 A2: 5 valid seeds with max_expanded=4 keeps all 5 and sets truncated=true.
+    let a2_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCC(=O)OC", "CCCC(=O)O", "CC(C)C(=O)O", "C1COCCO1", "CCOC(=O)C"],
+            "formula": "C4H8O2",
+            "expand_isomers": true,
+            "max_expanded": 4,
+            "observed": {
+                "h1_ppm": [4.12, 2.04, 1.26],
+                "c13_ppm": [171.1, 60.4, 21.0, 14.2]
+            }
+        }),
+    );
+    assert_eq!(a2_mcp["result"]["isError"], false, "{a2_mcp}");
+    let a2sc = &a2_mcp["result"]["structuredContent"];
+    assert_eq!(a2sc["expansion"]["truncated"], true);
+    assert_eq!(a2sc["ranked_candidates"].as_array().unwrap().len(), 5);
+    assert_eq!(
+        a2sc["ranked_candidates"][0]["canonical_smiles"],
+        "CCOC(C)=O"
+    );
+
+    // Phase 38 R2 B4: unknown field 'integration' on new h1_peaks rejected as invalid_arguments.
+    let b4_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "candidates": ["CCOC(=O)C"],
+            "observed": {
+                "h1_peaks": [{"shift_ppm": 4.12, "integration": 2}]
+            }
+        }),
+    );
+    assert_eq!(b4_mcp["result"]["isError"], true);
+    // Phase 38 R3 C2: legacy unknown top-level, observed, and 2D keys succeed with warnings.
+    let c2_mcp = call(
+        &mut server,
+        "elucidate_structure_loop",
+        json!({
+            "name": "sample 1",
+            "candidates": ["CCOC(=O)C", "CCC(=O)OC"],
+            "observed": {
+                "bogus_key": [],
+                "hsqc": [{"f2_ppm": 4.12, "f1_ppm": 60.4, "intensity": 100.0}]
+            }
+        }),
+    );
+    assert_eq!(c2_mcp["result"]["isError"], false, "{c2_mcp}");
+    let wtxt = c2_mcp["result"]["structuredContent"]["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<Vec<_>>()
+        .join(" | ");
+    for k in ["name", "bogus_key", "intensity"] {
+        assert!(wtxt.contains(k), "missing MCP warning for '{k}': {wtxt}");
+    }
+
     // 3. predict_heteronucleus_shifts: valid multi-nucleus + calibrated NMRexp GNN metadata
     let het_all = call(
         &mut server,
