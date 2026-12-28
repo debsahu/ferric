@@ -177,6 +177,12 @@ struct ElucidateGenerationSummary {
     used_guided_search: bool,
     generated_count: usize,
     passed_to_ranking: usize,
+    /// Generated candidates kept after NMR-evidence selection (excludes user-supplied inputs; Z1).
+    #[serde(skip)]
+    generated_kept: usize,
+    /// Unique user-supplied candidates appended after generated candidates (Z1).
+    #[serde(skip)]
+    supplied_merged: usize,
     violations_are_upper_bounds: bool,
     nodes_explored: u64,
     elapsed_ms: f64,
@@ -444,23 +450,28 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         if let Some(msg) = trunc_msg {
             let _ = writeln!(out, "  WARNING (cap):    {msg}");
         }
-        // N2/N4: make evidence-based candidate capping and filtering unambiguously visible.
+        // Z1: track generated candidates kept separately from user-supplied candidates
+        // so set-aside / scored / filtered arithmetic never mixes the two sets.
         let ranked_len = s.ranked_candidates.len();
-        if gen.generated_count > gen.passed_to_ranking {
-            let set_aside = gen.generated_count - gen.passed_to_ranking;
-            let filtered = gen.passed_to_ranking.saturating_sub(ranked_len);
-            let _ = writeln!(
-                out,
-                "  NOTE:             {} generated; {} top NMR-evidence candidates scored, {ranked_len} ranked ({set_aside} set aside, {filtered} filtered).",
-                gen.generated_count, gen.passed_to_ranking
-            );
-        } else if ranked_len < gen.passed_to_ranking {
-            let filtered = gen.passed_to_ranking - ranked_len;
-            let _ = writeln!(
-                out,
-                "  NOTE:             {} generated; {} passed to scoring, {ranked_len} ranked ({filtered} filtered).",
-                gen.generated_count, gen.passed_to_ranking
-            );
+        let set_aside = gen.generated_count.saturating_sub(gen.generated_kept);
+        let filtered = gen.passed_to_ranking.saturating_sub(ranked_len);
+        if set_aside > 0 || filtered > 0 {
+            if gen.supplied_merged > 0 {
+                let _ = writeln!(
+                    out,
+                    "  NOTE:             {} generated ({} kept, {set_aside} set aside) + {} supplied = {} scored, {ranked_len} ranked ({filtered} filtered).",
+                    gen.generated_count,
+                    gen.generated_kept,
+                    gen.supplied_merged,
+                    gen.passed_to_ranking
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  NOTE:             {} generated ({} kept, {set_aside} set aside), {ranked_len} ranked ({filtered} filtered).",
+                    gen.generated_count, gen.generated_kept
+                );
+            }
         }
     }
     if s.acquired_experiments.is_empty() {
@@ -850,6 +861,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             &sim_cfg,
             &score_cfg,
         );
+        let generated_kept = merged.len();
         for c in payload.candidates {
             if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
                 break;
@@ -859,6 +871,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             }
         }
         let passed_to_ranking = merged.len();
+        let supplied_merged = passed_to_ranking.saturating_sub(generated_kept);
         payload.candidates = merged;
         generation = Some(ElucidateGenerationSummary {
             formula: gen_res.formula,
@@ -866,6 +879,8 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             used_guided_search: used_guided,
             generated_count,
             passed_to_ranking,
+            generated_kept,
+            supplied_merged,
             violations_are_upper_bounds: gen_res.violations_are_upper_bounds,
             nodes_explored: gen_res.nodes_explored,
             elapsed_ms: gen_res.elapsed_ms,

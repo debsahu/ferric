@@ -263,6 +263,9 @@ impl ElucidationPanelState {
 
     /// Load a built-in synthetic demo preset for Tab 1 and immediately run the CASE loop.
     pub fn load_elucidation_preset(&mut self, preset: ElucidationPreset) {
+        // Z2: cancel any in-flight frame-sliced run so it cannot overwrite the preset later.
+        self.loop_session = None;
+        self.loop_launch_snapshot = None;
         self.active_preset_label = preset.label().to_string();
         match preset {
             ElucidationPreset::ConstitutionalIsomers => {
@@ -392,24 +395,28 @@ impl ElucidationPanelState {
         self.residual_critique = Some(critique);
         self.session_result = Some(res);
         self.evidence_json = json;
-        self.loop_input_snapshot =
-            Some(launch_snapshot.unwrap_or_else(|| current_loop_snapshot(self)));
+        // Z3: store launch_snapshot directly (None is treated as stale, never fresh).
+        self.loop_input_snapshot = launch_snapshot;
     }
 
-    /// Returns `true` when a Tab 1 ranking is displayed and any input it consumes
+    /// Returns `true` when a Tab 1 ranking is displayed and either its launch snapshot is
+    /// missing (`None`, safe-by-construction fallback for Z3) or any input it consumes
     /// (candidates, observed 1H shifts, observed 13C shifts, `expand_isomers`, or
-    /// `expand_max_candidates`) has changed since that ranking was computed (X1).
+    /// `expand_max_candidates`) has changed since that ranking was computed (X1/Y1).
     pub fn is_loop_ranking_stale(&self) -> bool {
         self.session_result.is_some()
             && self
                 .loop_input_snapshot
                 .as_deref()
-                .is_some_and(|snap| snap != current_loop_snapshot(self).as_str())
+                .is_none_or(|snap| snap != current_loop_snapshot(self).as_str())
     }
 
     /// Run `run_elucidation_loop` synchronously (used by presets and unit tests).
     /// Clears stale results and `EvidenceGraph` JSON on any error.
     pub fn run_loop(&mut self) {
+        // Z2: cancel any in-flight frame-sliced run so it cannot overwrite this synchronous result.
+        self.loop_session = None;
+        self.loop_launch_snapshot = None;
         self.loop_error = None;
         let launch_snapshot = current_loop_snapshot(self);
         let matches_preset = self.preset_snapshot.as_ref().is_some_and(|(c, h, c13)| {
@@ -1116,6 +1123,9 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
                     .button("Send All Candidates (up to 500) to Elucidation Loop")
                     .clicked()
             {
+                // Z2: cancel any in-flight Tab 1 frame-sliced run before loading new candidates.
+                state.loop_session = None;
+                state.loop_launch_snapshot = None;
                 // V3/V7: send the full pool (up to 500) so Phase 38 ranks by data before cutting.
                 let smiles: Vec<String> = res
                     .structures
@@ -3125,6 +3135,57 @@ mod tests {
         assert!(
             state.is_loop_ranking_stale(),
             "Y1: cancelled partial result must be flagged stale after mid-run edit"
+        );
+    }
+
+    #[test]
+    fn z2_preset_clears_inflight_session_and_z3_none_snapshot_is_stale() {
+        // Z2: loading a preset mid-run cancels the orphaned session so it cannot overwrite later.
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Loop;
+        state.candidates_text = "CCO\nCOC\nCCC\nCCCC".to_string();
+        state.start_loop_session().unwrap();
+        assert!(state.loop_session.is_some());
+        state.load_elucidation_preset(ElucidationPreset::PentavalentNitroRejection);
+        assert!(
+            state.loop_session.is_none(),
+            "Z2: load_elucidation_preset must clear in-flight loop_session"
+        );
+        assert!(state.loop_launch_snapshot.is_none());
+        assert!(!state.is_loop_ranking_stale());
+        let expected_top = state.session_result.as_ref().unwrap().ranked_candidates[0]
+            .canonical_smiles
+            .clone();
+        // Tick frames after preset load and confirm preset ranking is preserved untouched.
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        for _ in 0..3 {
+            let mut out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        assert_eq!(
+            state.session_result.as_ref().unwrap().ranked_candidates[0].canonical_smiles,
+            expected_top
+        );
+
+        // Z3: launch_snapshot = None must fail closed as stale (never silently fresh).
+        let res = state.session_result.clone().unwrap();
+        state.apply_loop_result(None, res, None);
+        assert!(
+            state.loop_input_snapshot.is_none(),
+            "Z3: None launch_snapshot must be stored verbatim"
+        );
+        assert!(
+            state.is_loop_ranking_stale(),
+            "Z3: missing launch_snapshot must mark ranking stale"
         );
     }
 }

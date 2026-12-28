@@ -331,9 +331,84 @@ fn x2_elucidate_gen_max_candidates_bounds_check() {
         &stdout[..stdout.len().min(900)]
     );
     assert!(
-        stdout.contains("550 generated; 500 top NMR-evidence candidates scored,")
-            && stdout.contains("50 set aside"),
-        "expected N2/N4 note, got:\n{}",
+        stdout.contains("550 generated (500 kept, 50 set aside), 500 ranked (0 filtered)."),
+        "expected Z1 note, got:\n{}",
         &stdout[..stdout.len().min(900)]
     );
+}
+
+#[test]
+fn z1_elucidate_note_separates_supplied_from_generated_counts() {
+    let bin = env!("CARGO_BIN_EXE_ferric");
+    let ws = std::env::temp_dir().join(format!("ferric_z1_note_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+
+    // Case 1: 3 invalid user-supplied candidates + --gen-max-candidates 550 on C8H10O.
+    // 550 generated (500 kept, 50 set aside) + 3 supplied = 503 scored, 500 ranked (3 filtered).
+    let p1 = ws.join("case1.json");
+    std::fs::write(
+        &p1,
+        serde_json::json!({
+            "candidates": ["NOT_A_SMILES_1", "NOT_A_SMILES_2", "NOT_A_SMILES_3"],
+            "formula": "C8H10O"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out1 = std::process::Command::new(bin)
+        .args([
+            "elucidate",
+            "--input",
+            p1.to_str().unwrap(),
+            "--generate",
+            "--gen-max-candidates",
+            "550",
+        ])
+        .output()
+        .expect("run ferric elucidate Z1 case 1");
+    assert!(out1.status.success());
+    let txt1 = String::from_utf8_lossy(&out1.stdout);
+    assert!(
+        txt1.contains(
+            "550 generated (500 kept, 50 set aside) + 3 supplied = 503 scored, 500 ranked (3 filtered)."
+        ),
+        "unexpected Z1 case 1 NOTE:\n{}",
+        &txt1[..txt1.len().min(900)]
+    );
+
+    // Case 2: 1 invalid user-supplied candidate + --gen-max-candidates 500 on C8H10O.
+    // Never prints self-contradictory "500 generated; 501 passed to scoring".
+    let p2 = ws.join("case2.json");
+    std::fs::write(
+        &p2,
+        serde_json::json!({
+            "candidates": ["NOT_A_SMILES_1"],
+            "formula": "C8H10O"
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let out2 = std::process::Command::new(bin)
+        .args([
+            "elucidate",
+            "--input",
+            p2.to_str().unwrap(),
+            "--generate",
+            "--gen-max-candidates",
+            "500",
+        ])
+        .output()
+        .expect("run ferric elucidate Z1 case 2");
+    assert!(out2.status.success());
+    let txt2 = String::from_utf8_lossy(&out2.stdout);
+    assert!(
+        txt2.contains(
+            "500 generated (500 kept, 0 set aside) + 1 supplied = 501 scored, 500 ranked (1 filtered)."
+        ),
+        "unexpected Z1 case 2 NOTE:\n{}",
+        &txt2[..txt2.len().min(900)]
+    );
+
+    let _ = std::fs::remove_dir_all(&ws);
 }
