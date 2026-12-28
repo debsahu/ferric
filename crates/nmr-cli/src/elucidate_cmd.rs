@@ -13,7 +13,7 @@
 //! - Shannon, C. E., *Bell Syst. Tech. J.* **1948**, 27, 379–423; Lindley, D. V.,
 //!   *Ann. Math. Stat.* **1956**, 27, 986–1005 (expected mutual information gain in bits).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
@@ -31,12 +31,19 @@ use nmr_core::chem_analyt::isomer_search::{
     diagnose_elucidation_residuals, expand_and_rank_regioisomers, IsomerExpansionConfig,
     ResidualCritique,
 };
+use nmr_core::chem_analyt::structure_gen::{
+    parse_molecular_formula, SearchStatus, StructureGenConfig, StructureGenConstraints,
+    DEFAULT_INTERACTIVE_MAX_CANDIDATES, DEFAULT_INTERACTIVE_MAX_NODES,
+};
+use nmr_core::chem_analyt::structure_gen_guided::{
+    generate_structures_auto, select_top_candidates_by_nmr, GuidedSearchConfig,
+};
 
 /// Maximum JSON input size accepted by `ferric elucidate --input` (`16 MiB`).
 const MAX_ELUCIDATE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
 
-/// Maximum candidate SMILES accepted in a single CLI session.
-const MAX_ELUCIDATE_CANDIDATES: usize = 256;
+/// Maximum candidate SMILES accepted in a single CLI session (raised for `--generate`).
+const MAX_ELUCIDATE_CANDIDATES: usize = 512;
 
 /// Maximum observed peaks accepted per spectrum (mirrors MCP cap).
 const MAX_ELUCIDATE_PEAKS_PER_SPECTRUM: usize = 1_024;
@@ -123,7 +130,10 @@ impl ObservedJson {
 
 #[derive(Clone, Debug, Deserialize)]
 struct ElucidateJsonInput {
+    #[serde(default)]
     candidates: Vec<String>,
+    #[serde(default)]
+    constraints: Option<StructureGenConstraints>,
     #[serde(default)]
     observed: ObservedJson,
     #[serde(default)]
@@ -161,6 +171,35 @@ struct ElucidateExpansionSummary {
 }
 
 #[derive(Clone, Debug, Serialize)]
+struct ElucidateGenerationSummary {
+    formula: String,
+    status: SearchStatus,
+    used_guided_search: bool,
+    generated_count: usize,
+    /// Total raw user-supplied candidates in input JSON before dedup/capping (AA1/N5).
+    supplied_count: usize,
+    /// User-supplied candidates dropped because supplied inputs alone exceeded 512 (AA1/N5).
+    supplied_dropped: usize,
+    passed_to_ranking: usize,
+    /// Generated candidates placed into the ranking pool (excludes duplicates of supplied; AA1).
+    #[serde(skip)]
+    generated_kept: usize,
+    /// Generated candidates already matched by a user-supplied candidate (AA1).
+    #[serde(skip)]
+    generated_matched_supplied: usize,
+    /// Unique user-supplied candidates kept in the ranking pool (AA1).
+    #[serde(skip)]
+    supplied_kept: usize,
+    /// Duplicate user-supplied candidates deduplicated against earlier supplied entries (AA1).
+    #[serde(skip)]
+    supplied_dups: usize,
+    violations_are_upper_bounds: bool,
+    nodes_explored: u64,
+    elapsed_ms: f64,
+    warnings: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
 struct ElucidateCliOutput {
     source: String,
     synthetic_demo: bool,
@@ -173,6 +212,8 @@ struct ElucidateCliOutput {
     #[serde(default)]
     warnings: Vec<String>,
     critique: ResidualCritique,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    generation: Option<ElucidateGenerationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     expansion: Option<ElucidateExpansionSummary>,
     session: ElucidationSessionResult,
@@ -193,6 +234,12 @@ pub fn elucidate_usage() -> &'static str {
        --mhz <f64>            Spectrometer 1H frequency in MHz > 0 [default: 400.0]\n\
                               (recorded in metadata; forward ppm shift prediction is field-independent)\n\
        --expand-isomers       Expand seeds via clean-room regioisomer moves (off by default)\n\
+       --generate             Generate candidate structures from --formula (and optional JSON constraints) before ranking\n\
+       --gen-max-candidates <N> Max generated isomers (1..=5000) [default: 500]\n\
+       --gen-max-nodes <N>    Search node cap during generation [default: 500000]\n\
+       --gen-max-time-ms <N>  Optional wall-clock limit (ms) during generation\n\
+       --gen-seed <u64>       Deterministic seed for generation [default: 42]\n\
+       --exclude-strained-cages Exclude unsaturated / edge-sharing fused 3-rings during generation\n\
        --max-expanded <N>     Maximum expanded canonical candidates (1..=256) [default: 64]\n\
        --max-steps <N>        Maximum BFS expansion depth (1..=2) [default: 1]\n\
        --no-ring-shifts       Disable ring-position substituent shifts during expansion\n\
@@ -304,6 +351,7 @@ fn demo_synthetic_input(solvent: Option<&str>) -> Result<(ElucidateJsonInput, St
     };
     let input = ElucidateJsonInput {
         candidates,
+        constraints: None,
         observed,
         formula: Some("C4H8O2".to_string()),
         solvent: sim_cfg.solvent,
@@ -391,6 +439,80 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         let _ = writeln!(out, "  Warning:          {w}");
     }
     let _ = writeln!(out, "  Summary:          {}", s.summary_note);
+
+    // U3: surface truncation explicitly right next to the ranking table (not only in status).
+    if let Some(ref gen) = out_obj.generation {
+        let trunc_msg = match gen.status {
+            SearchStatus::StoppedAtNodeLimit => Some(format!(
+                "generation stopped at max_nodes ({} explored); results may be incomplete",
+                gen.nodes_explored
+            )),
+            SearchStatus::StoppedAtTimeLimit => Some(format!(
+                "generation stopped at max_time_ms ({:.0} ms); results may be incomplete",
+                gen.elapsed_ms
+            )),
+            SearchStatus::StoppedAtCandidateLimit => Some(format!(
+                "generation stopped at max_candidates ({} returned); additional valid isomers may exist",
+                gen.generated_count
+            )),
+            _ => None,
+        };
+        if let Some(msg) = trunc_msg {
+            let _ = writeln!(out, "  WARNING (cap):    {msg}");
+        }
+        if gen.supplied_dropped > 0 {
+            let _ = writeln!(
+                out,
+                "  WARNING (cap):    {} user-supplied candidate(s) exceeded the {MAX_ELUCIDATE_CANDIDATES}-candidate ranking pool and were dropped",
+                gen.supplied_dropped
+            );
+        }
+        // AA1/Z1/N5: track user-supplied and generated candidates separately and always
+        // emit NOTE whenever supplied candidates, set-aside generated candidates, dropped
+        // supplied candidates, or filtered candidates are present.
+        let ranked_len = s.ranked_candidates.len();
+        let set_aside = gen
+            .generated_count
+            .saturating_sub(gen.generated_kept + gen.generated_matched_supplied);
+        let filtered = gen.passed_to_ranking.saturating_sub(ranked_len);
+        if gen.supplied_count > 0 || set_aside > 0 || filtered > 0 || gen.supplied_dropped > 0 {
+            let dup_note = if gen.generated_matched_supplied > 0 {
+                format!(", {} already supplied", gen.generated_matched_supplied)
+            } else {
+                String::new()
+            };
+            if gen.supplied_count > 0 {
+                let mut sup_parts = vec![format!("{} kept", gen.supplied_kept)];
+                if gen.supplied_dups > 0 {
+                    sup_parts.push(format!("{} dup", gen.supplied_dups));
+                }
+                if gen.supplied_dropped > 0 {
+                    sup_parts.push(format!("{} dropped", gen.supplied_dropped));
+                }
+                let _ = writeln!(
+                    out,
+                    "  NOTE:             {} generated ({} kept, {set_aside} set aside{dup_note}) + {} supplied ({}) = {} scored, {ranked_len} ranked ({filtered} filtered).",
+                    gen.generated_count,
+                    gen.generated_kept,
+                    gen.supplied_count,
+                    sup_parts.join(", "),
+                    gen.passed_to_ranking
+                );
+            } else {
+                let _ = writeln!(
+                    out,
+                    "  NOTE:             {} generated ({} kept, {set_aside} set aside{dup_note}), {ranked_len} ranked ({filtered} filtered).",
+                    gen.generated_count, gen.generated_kept
+                );
+            }
+        }
+    }
+    if s.acquired_experiments.is_empty() {
+        let _ = writeln!(
+            out,
+            "  NOTE:             no observed NMR spectra supplied; ranking is uninformative without spectral evidence"
+        );
+    }
 
     let _ = writeln!(out, "\nRanked candidates ({}):", s.ranked_candidates.len());
     for c in &s.ranked_candidates {
@@ -482,6 +604,7 @@ fn collect_unknown_elucidate_fields(raw: &serde_json::Value) -> Vec<String> {
         if !matches!(
             k.as_str(),
             "candidates"
+                | "constraints"
                 | "observed"
                 | "formula"
                 | "solvent"
@@ -550,6 +673,12 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     let mut no_ring_shifts = false;
     let mut no_linker_reversals = false;
     let mut no_fg_swaps = false;
+    let mut do_generate = false;
+    let mut gen_cfg = StructureGenConfig {
+        max_candidates: DEFAULT_INTERACTIVE_MAX_CANDIDATES,
+        max_nodes: Some(DEFAULT_INTERACTIVE_MAX_NODES),
+        ..Default::default()
+    };
 
     let mut i = 0usize;
     while i < args.len() {
@@ -603,6 +732,40 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             "--no-ring-shifts" => no_ring_shifts = true,
             "--no-linker-reversals" => no_linker_reversals = true,
             "--no-fg-swaps" => no_fg_swaps = true,
+            "--generate" => do_generate = true,
+            "--gen-max-candidates" => {
+                let raw = next_val(&mut i, flag)?;
+                let parsed = raw
+                    .parse::<usize>()
+                    .map_err(|e| format!("invalid --gen-max-candidates {raw:?}: {e}"))?;
+                if parsed == 0 || parsed > 5_000 {
+                    return Err(format!(
+                        "invalid --gen-max-candidates {parsed}: must be in 1..=5000"
+                    ));
+                }
+                gen_cfg.max_candidates = parsed;
+            }
+            "--gen-max-nodes" => {
+                let raw = next_val(&mut i, flag)?;
+                gen_cfg.max_nodes = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --gen-max-nodes {raw:?}: {e}"))?,
+                );
+            }
+            "--gen-max-time-ms" => {
+                let raw = next_val(&mut i, flag)?;
+                gen_cfg.max_time_ms = Some(
+                    raw.parse::<u64>()
+                        .map_err(|e| format!("invalid --gen-max-time-ms {raw:?}: {e}"))?,
+                );
+            }
+            "--gen-seed" => {
+                let raw = next_val(&mut i, flag)?;
+                gen_cfg.seed = raw
+                    .parse::<u64>()
+                    .map_err(|e| format!("invalid --gen-seed {raw:?}: {e}"))?;
+            }
+            "--exclude-strained-cages" => gen_cfg.exclude_strained_cages = true,
             "--json" => json_mode = true,
             "-o" | "--out" => out_path = Some(PathBuf::from(next_val(&mut i, flag)?)),
             other => {
@@ -619,7 +782,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         return Err("pass only one of --demo or --input, not both".to_string());
     }
 
-    let (payload, source, synthetic_demo, warnings) = if demo {
+    let (mut payload, source, synthetic_demo, warnings) = if demo {
         let (p, src) = demo_synthetic_input(solvent_override.as_deref())?;
         (p, src, true, Vec::new())
     } else if let Some(ref ip) = input_path {
@@ -635,6 +798,25 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             .unwrap_or("input.json")
             .to_string();
         (parsed, label, false, warnings)
+    } else if do_generate && formula_override.is_some() {
+        (
+            ElucidateJsonInput {
+                candidates: Vec::new(),
+                constraints: None,
+                observed: ObservedJson::default(),
+                formula: formula_override.clone(),
+                solvent: solvent_override.clone(),
+                mhz: mhz_override,
+                exact_mass_da: None,
+                exact_mass_tol_da: None,
+                require_neutral: true,
+                beta: None,
+                through_space_contacts: None,
+            },
+            "de-novo-generate".to_string(),
+            false,
+            Vec::new(),
+        )
     } else {
         return Err(format!(
             "missing input: supply --input <case.json> or --demo\n\n{}",
@@ -642,13 +824,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         ));
     };
 
-    if payload.candidates.is_empty() || payload.candidates.len() > MAX_ELUCIDATE_CANDIDATES {
-        return Err(format!(
-            "candidates count ({}) must be in 1..={MAX_ELUCIDATE_CANDIDATES}",
-            payload.candidates.len()
-        ));
-    }
-
+    let formula_constraint = formula_override.or(payload.formula);
     let mhz = mhz_override
         .or(payload.mhz)
         .unwrap_or(DEFAULT_SPECTROMETER_MHZ);
@@ -658,7 +834,6 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         ));
     }
 
-    let formula_constraint = formula_override.or(payload.formula);
     let solvent = solvent_override
         .or(payload.solvent)
         .or_else(|| Some("CDCl3".to_string()));
@@ -691,6 +866,110 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     let sugg_cfg = SuggestionConfig::default();
     payload.observed.validate_peak_counts()?;
     let observed = payload.observed.into_observed_spectra();
+
+    let mut generation: Option<ElucidateGenerationSummary> = None;
+    if do_generate {
+        let f_str = formula_constraint.as_deref().ok_or_else(|| {
+            "--generate requires --formula <FORMULA> or JSON \"formula\"".to_string()
+        })?;
+        let formula = parse_molecular_formula(f_str).map_err(|e| e.to_string())?;
+        let constraints = payload.constraints.clone().unwrap_or_default();
+        let (gen_res, used_guided) = generate_structures_auto(
+            &formula,
+            &constraints,
+            &gen_cfg,
+            &GuidedSearchConfig::default(),
+        )
+        .map_err(|e| format!("de novo generation failed: {e}"))?;
+        let generated_count = gen_res.structures.len();
+        let mut gen_warnings = gen_res.warnings;
+        // AA1/N5: prioritize user-supplied candidates FIRST into the 512-candidate ranking
+        // pool (deduplicating by canonical SMILES when valid), then fill remaining slots
+        // from NMR-evidence-selected generated candidates (skipping duplicates of supplied).
+        let dedup_key = |raw: &str| -> String {
+            validate_candidate_smiles(raw, None)
+                .map(|v| v.canonical_smiles)
+                .unwrap_or_else(|_| raw.trim().to_string())
+        };
+        let supplied_count = payload.candidates.len();
+        let mut merged: Vec<String> = Vec::with_capacity(MAX_ELUCIDATE_CANDIDATES);
+        let mut seen_keys: BTreeSet<String> = BTreeSet::new();
+        let mut supplied_kept = 0usize;
+        let mut supplied_dups = 0usize;
+        let mut supplied_dropped = 0usize;
+        for c in payload.candidates {
+            let key = dedup_key(&c);
+            if !seen_keys.insert(key) {
+                supplied_dups += 1;
+                continue;
+            }
+            if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
+                supplied_dropped += 1;
+                continue;
+            }
+            merged.push(c);
+            supplied_kept += 1;
+        }
+        if supplied_dropped > 0 {
+            gen_warnings.push(format!(
+                "{supplied_dropped} user-supplied candidate(s) exceeded the {MAX_ELUCIDATE_CANDIDATES}-candidate ranking pool and were dropped"
+            ));
+        }
+
+        // U1: score ALL generated candidates by actual Phase 38 NMR evidence before
+        // filling remaining slots so raising `--gen-max-candidates` (e.g. 500 -> 5000)
+        // never drops a better-fitting candidate behind an earlier canonical-key label.
+        let rank_cap = MAX_ELUCIDATE_CANDIDATES.min(DEFAULT_INTERACTIVE_MAX_CANDIDATES);
+        let selected_gen = select_top_candidates_by_nmr(
+            &gen_res.structures,
+            rank_cap,
+            &observed,
+            validation_spec.as_ref(),
+            &sim_cfg,
+            &score_cfg,
+        );
+        let mut generated_kept = 0usize;
+        let mut generated_matched_supplied = 0usize;
+        for g in selected_gen {
+            let key = dedup_key(&g);
+            if seen_keys.contains(&key) {
+                generated_matched_supplied += 1;
+                continue;
+            }
+            if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
+                break;
+            }
+            seen_keys.insert(key);
+            merged.push(g);
+            generated_kept += 1;
+        }
+        let passed_to_ranking = merged.len();
+        payload.candidates = merged;
+        generation = Some(ElucidateGenerationSummary {
+            formula: gen_res.formula,
+            status: gen_res.status,
+            used_guided_search: used_guided,
+            generated_count,
+            supplied_count,
+            supplied_dropped,
+            passed_to_ranking,
+            generated_kept,
+            generated_matched_supplied,
+            supplied_kept,
+            supplied_dups,
+            violations_are_upper_bounds: gen_res.violations_are_upper_bounds,
+            nodes_explored: gen_res.nodes_explored,
+            elapsed_ms: gen_res.elapsed_ms,
+            warnings: gen_warnings,
+        });
+    }
+
+    if payload.candidates.is_empty() || payload.candidates.len() > MAX_ELUCIDATE_CANDIDATES {
+        return Err(format!(
+            "candidates count ({}) must be in 1..={MAX_ELUCIDATE_CANDIDATES}",
+            payload.candidates.len()
+        ));
+    }
 
     let (session, expansion) = if expand_isomers {
         let exp_cfg = IsomerExpansionConfig {
@@ -757,6 +1036,7 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
         field_note: "forward shift simulation in ppm is field-independent",
         warnings,
         critique,
+        generation,
         expansion,
         session,
     };

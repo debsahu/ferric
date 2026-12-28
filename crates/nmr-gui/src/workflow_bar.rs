@@ -1469,7 +1469,7 @@ impl WorkbenchAction {
                 menu: TopMenu::Chemistry,
                 category: "Structure Elucidation",
                 title: "Elucidation Studio (CASE / Heteronuclei / DP4+)",
-                description: "Open interactive 3-tab Structure Elucidation Loop, 19F/31P/11B/29Si heteronucleus predictor, and 3D conformer DP4/DP4+ studio",
+                description: "Open interactive 4-tab Structure Elucidation Loop, 19F/31P/11B/29Si heteronucleus predictor, 3D conformer DP4/DP4+, and De Novo Generator studio",
                 modifier_shortcut: None,
                 chord_badge: None,
                 menu_separator_after: false,

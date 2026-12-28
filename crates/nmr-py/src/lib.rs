@@ -2094,6 +2094,130 @@ fn enumerate_regioisomers(
     json_to_py(py, &val)
 }
 
+/// Generate constitutional isomers from a molecular formula and optional NMR constraints
+/// (clean-room Stage 1 exhaustive, Stage 2 constraint propagation, Stage 3 Faulon 1996 guided SA).
+#[pyfunction]
+#[pyo3(signature = (formula, constraints_json=None, mode="auto", seed=42, max_candidates=500, max_nodes=None, max_time_ms=None, max_hmbc_violations=1, max_cosy_violations=0, exclude_strained_cages=false, restarts=None, steps=None))]
+#[allow(clippy::too_many_arguments)]
+fn generate_structures(
+    py: Python<'_>,
+    formula: &str,
+    constraints_json: Option<&str>,
+    mode: &str,
+    seed: u64,
+    max_candidates: usize,
+    max_nodes: Option<u64>,
+    max_time_ms: Option<u64>,
+    max_hmbc_violations: usize,
+    max_cosy_violations: usize,
+    exclude_strained_cages: bool,
+    restarts: Option<usize>,
+    steps: Option<usize>,
+) -> PyResult<PyObject> {
+    let formula_owned = formula.trim().to_string();
+    let constraints_owned = constraints_json.map(|s| s.to_string());
+    let mode_owned = mode.trim().to_ascii_lowercase();
+    let json_str = run_released(py, move || {
+        use nmr_core::chem_analyt::structure_gen::{
+            generate_structures as gen_exact, parse_molecular_formula, SearchStatus,
+            StructureGenConfig, StructureGenConstraints,
+        };
+        use nmr_core::chem_analyt::structure_gen_guided::{
+            generate_structures_auto, generate_structures_guided, GuidedSearchConfig,
+        };
+
+        if max_candidates == 0 || max_candidates > 5_000 {
+            return Err(PyValueError::new_err(
+                "max_candidates must be in 1..=5000",
+            ));
+        }
+
+        let parsed_formula = parse_molecular_formula(&formula_owned)
+            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let constraints = if let Some(ref raw) = constraints_owned {
+            serde_json::from_str::<StructureGenConstraints>(raw)
+                .map_err(|e| PyValueError::new_err(format!("invalid constraints_json: {e}")))?
+        } else {
+            StructureGenConstraints::default()
+        };
+        let cfg = StructureGenConfig {
+            seed,
+            max_candidates,
+            max_nodes,
+            max_time_ms,
+            max_hmbc_violations,
+            max_cosy_violations,
+            exclude_strained_cages,
+            ..Default::default()
+        };
+        let mut gcfg = GuidedSearchConfig::default();
+        if let Some(r) = restarts {
+            gcfg.num_restarts = r;
+        }
+        if let Some(s) = steps {
+            gcfg.steps_per_restart = s;
+        }
+        let (result, used_guided_search) = match mode_owned.as_str() {
+            "auto" => generate_structures_auto(&parsed_formula, &constraints, &cfg, &gcfg)
+                .map_err(|e| PyValueError::new_err(e.to_string()))?,
+            "exhaustive" => {
+                let r = gen_exact(&parsed_formula, &constraints, &cfg)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                (r, false)
+            }
+            "guided" => {
+                let r = generate_structures_guided(&parsed_formula, &constraints, &cfg, &gcfg)
+                    .map_err(|e| PyValueError::new_err(e.to_string()))?;
+                (r, true)
+            }
+            other => {
+                return Err(PyValueError::new_err(format!(
+                    "invalid mode '{other}' (expected auto|exhaustive|guided)"
+                )));
+            }
+        };
+        let truncation_warning: Option<String> = match result.status {
+            SearchStatus::StoppedAtCandidateLimit => Some(format!(
+                "generation stopped at max_candidates ({} returned); additional valid isomers may exist",
+                result.structures.len()
+            )),
+            SearchStatus::StoppedAtNodeLimit => Some(format!(
+                "generation stopped at max_nodes ({} explored); results may be incomplete",
+                result.nodes_explored
+            )),
+            SearchStatus::StoppedAtTimeLimit => Some(format!(
+                "generation stopped at max_time_ms ({:.0} ms); results may be incomplete",
+                result.elapsed_ms
+            )),
+            _ => None,
+        };
+        let payload = serde_json::json!({
+            "formula": result.formula,
+            "mode": mode_owned,
+            "used_guided_search": used_guided_search,
+            "status": result.status,
+            "truncation_warning": truncation_warning,
+            "violations_are_upper_bounds": result.violations_are_upper_bounds,
+            "nodes_explored": result.nodes_explored,
+            "nodes_pruned": result.nodes_pruned,
+            "duplicates_rejected": result.duplicates_rejected,
+            "elapsed_ms": result.elapsed_ms,
+            "warnings": result.warnings,
+            "structures": result.structures.iter().map(|s| serde_json::json!({
+                "smiles": s.smiles,
+                "canonical_key": s.canonical_key,
+                "hmbc_violations": s.hmbc_violations,
+                "cosy_violations": s.cosy_violations,
+                "warnings": s.warnings,
+            })).collect::<Vec<_>>(),
+        });
+        serde_json::to_string(&payload).map_err(|e| PyValueError::new_err(e.to_string()))
+    })?;
+    let json_mod = py.import_bound("json")?;
+    let obj = json_mod.call_method1("loads", (json_str,))?;
+    Ok(obj.unbind())
+}
+
 /// Extract the Bemis-Murcko scaffold canonical SMILES (`"ACYCLIC"` when ringless).
 #[pyfunction]
 fn extract_murcko_scaffold(py: Python<'_>, smiles: &str) -> PyResult<String> {
@@ -2116,6 +2240,7 @@ fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(predict_small_molecule_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(predict_heteronucleus_shifts, m)?)?;
     m.add_function(wrap_pyfunction!(elucidate_structure, m)?)?;
+    m.add_function(wrap_pyfunction!(generate_structures, m)?)?;
     m.add_function(wrap_pyfunction!(enumerate_regioisomers, m)?)?;
     m.add_function(wrap_pyfunction!(extract_murcko_scaffold, m)?)?;
     m.add_function(wrap_pyfunction!(generate_conformers, m)?)?;

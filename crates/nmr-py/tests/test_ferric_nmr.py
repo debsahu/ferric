@@ -77,6 +77,31 @@ def test_predict_heteronucleus_shifts():
         assert mol_pred["h1"][0]["warning"] is None
 
 
+def test_generate_structures():
+    res = ferric_nmr.generate_structures("C4H8O", mode="exhaustive", seed=42)
+    assert res["formula"] == "C4H8O"
+    assert res["status"] == "Exhaustive"
+    assert res["truncation_warning"] is None
+    assert res["violations_are_upper_bounds"] is False
+    assert res["used_guided_search"] is False
+    assert len(res["structures"]) == 26
+
+    # W1: default max_candidates is 500 with explicit truncation_warning on C8H10O.
+    capped = ferric_nmr.generate_structures("C8H10O", seed=42)
+    assert len(capped["structures"]) == 500
+    assert capped["status"] == "StoppedAtCandidateLimit"
+    assert isinstance(capped["truncation_warning"], str) and "500" in capped["truncation_warning"]
+
+    # W1: max_candidates=0 rejected with ValueError (matching CLI and MCP).
+    with pytest.raises(ValueError, match="1..=5000"):
+        ferric_nmr.generate_structures("C4H8O", max_candidates=0)
+
+    tr = ferric_nmr.generate_structures("C4H8O", mode="guided", seed=42, max_candidates=5, restarts=2, steps=200)
+    assert tr["used_guided_search"] is True
+    assert tr["status"] != "Exhaustive"
+    assert len(tr["structures"]) <= 5
+
+
 def test_generate_conformers():
     res = ferric_nmr.generate_conformers(
         "CCCC", n_conformers=4, seed=42, temperature_k=298.15, include_sdf=True, include_xyz=True
