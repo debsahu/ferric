@@ -10239,16 +10239,16 @@ impl McpServer {
             .collect();
         let truncation_warning: Option<String> = match result.status {
             crate::chem_analyt::structure_gen::SearchStatus::StoppedAtNodeLimit => Some(format!(
-                "Search stopped at max_nodes ({}); results may be incomplete.",
+                "generation stopped at max_nodes ({} explored); results may be incomplete",
                 result.nodes_explored
             )),
             crate::chem_analyt::structure_gen::SearchStatus::StoppedAtTimeLimit => Some(format!(
-                "Search stopped at max_time_ms ({:.0} ms); results may be incomplete.",
+                "generation stopped at max_time_ms ({:.0} ms); results may be incomplete",
                 result.elapsed_ms
             )),
             crate::chem_analyt::structure_gen::SearchStatus::StoppedAtCandidateLimit => {
                 Some(format!(
-                    "Search stopped at max_candidates ({}); additional valid isomers may exist.",
+                    "generation stopped at max_candidates ({} returned); additional valid isomers may exist",
                     result.structures.len()
                 ))
             }

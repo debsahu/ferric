@@ -219,7 +219,7 @@ pub fn elucidate_usage() -> &'static str {
                               (recorded in metadata; forward ppm shift prediction is field-independent)\n\
        --expand-isomers       Expand seeds via clean-room regioisomer moves (off by default)\n\
        --generate             Generate candidate structures from --formula (and optional JSON constraints) before ranking\n\
-       --gen-max-candidates <N> Max generated isomers [default: 500]\n\
+       --gen-max-candidates <N> Max generated isomers (1..=5000) [default: 500]\n\
        --gen-max-nodes <N>    Search node cap during generation [default: 500000]\n\
        --gen-max-time-ms <N>  Optional wall-clock limit (ms) during generation\n\
        --gen-seed <u64>       Deterministic seed for generation [default: 42]\n\
@@ -443,6 +443,15 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         };
         if let Some(msg) = trunc_msg {
             let _ = writeln!(out, "  WARNING (cap):    {msg}");
+        }
+        // N2: make evidence-based candidate capping visible in text output.
+        if gen.generated_count > gen.passed_to_ranking {
+            let dropped = gen.generated_count - gen.passed_to_ranking;
+            let _ = writeln!(
+                out,
+                "  NOTE:             {} generated; {} top NMR-evidence candidates passed to ranking ({dropped} set aside).",
+                gen.generated_count, gen.passed_to_ranking
+            );
         }
     }
     if s.acquired_experiments.is_empty() {
@@ -673,9 +682,15 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
             "--generate" => do_generate = true,
             "--gen-max-candidates" => {
                 let raw = next_val(&mut i, flag)?;
-                gen_cfg.max_candidates = raw
+                let parsed = raw
                     .parse::<usize>()
                     .map_err(|e| format!("invalid --gen-max-candidates {raw:?}: {e}"))?;
+                if parsed == 0 || parsed > 5_000 {
+                    return Err(format!(
+                        "invalid --gen-max-candidates {parsed}: must be in 1..=5000"
+                    ));
+                }
+                gen_cfg.max_candidates = parsed;
             }
             "--gen-max-nodes" => {
                 let raw = next_val(&mut i, flag)?;

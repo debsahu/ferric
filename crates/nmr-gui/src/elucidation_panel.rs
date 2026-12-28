@@ -194,8 +194,8 @@ pub struct ElucidationPanelState {
     pub gen_session: Option<std::sync::Arc<std::sync::Mutex<GuidedSearchSession>>>,
     /// Incremental frame-sliced ranking session for Tab 1 (U2).
     pub loop_session: Option<ElucidationLoopSession>,
-    /// Snapshot of `candidates_text` from the last completed Tab 1 ranking (W3 stale marker).
-    pub loop_candidates_snapshot: Option<String>,
+    /// Snapshot of all Tab 1 ranking inputs from the last completed ranking (W3/X1 stale marker).
+    pub loop_input_snapshot: Option<String>,
     pub status_message: String,
 }
 
@@ -249,7 +249,7 @@ impl ElucidationPanelState {
             gen_snapshot: None,
             gen_session: None,
             loop_session: None,
-            loop_candidates_snapshot: None,
+            loop_input_snapshot: None,
             status_message: "Elucidation Studio ready (synthetic demos loaded).".to_string(),
         };
         st.load_elucidation_preset(ElucidationPreset::ConstitutionalIsomers);
@@ -382,7 +382,18 @@ impl ElucidationPanelState {
         self.residual_critique = Some(critique);
         self.session_result = Some(res);
         self.evidence_json = json;
-        self.loop_candidates_snapshot = Some(self.candidates_text.clone());
+        self.loop_input_snapshot = Some(current_loop_snapshot(self));
+    }
+
+    /// Returns `true` when a Tab 1 ranking is displayed and any input it consumes
+    /// (candidates, observed 1H shifts, observed 13C shifts, `expand_isomers`, or
+    /// `expand_max_candidates`) has changed since that ranking was computed (X1).
+    pub fn is_loop_ranking_stale(&self) -> bool {
+        self.session_result.is_some()
+            && self
+                .loop_input_snapshot
+                .as_deref()
+                .is_some_and(|snap| snap != current_loop_snapshot(self).as_str())
     }
 
     /// Run `run_elucidation_loop` synchronously (used by presets and unit tests).
@@ -497,7 +508,7 @@ impl ElucidationPanelState {
                 self.residual_critique = Some(critique);
                 self.session_result = Some(res);
                 self.evidence_json = json;
-                self.loop_candidates_snapshot = Some(self.candidates_text.clone());
+                self.loop_input_snapshot = Some(current_loop_snapshot(self));
             }
             Err(e) => {
                 self.session_result = None;
@@ -742,6 +753,17 @@ pub fn render_elucidation_panel(
     });
 
     actions
+}
+
+fn current_loop_snapshot(state: &ElucidationPanelState) -> String {
+    format!(
+        "{}\x1f{}\x1f{}\x1f{}\x1f{}",
+        state.candidates_text,
+        state.h1_shifts_text,
+        state.c13_shifts_text,
+        state.expand_isomers,
+        state.expand_max_candidates
+    )
 }
 
 fn current_gen_snapshot(state: &ElucidationPanelState) -> String {
@@ -1424,17 +1446,14 @@ fn render_loop_tab(
         return;
     };
 
-    // W3: warn prominently if candidates changed (e.g., handoff from Tab 4 or edit)
-    // since the displayed ranking was computed.
-    if state
-        .loop_candidates_snapshot
-        .as_deref()
-        .is_some_and(|snap| snap != state.candidates_text.as_str())
-    {
+    // W3/X1: warn prominently if ANY Tab 1 ranking input (candidates, observed 1H/13C
+    // shifts, Expand Regioisomers toggle, or max regioisomers) changed since the
+    // displayed ranking was computed.
+    if state.is_loop_ranking_stale() {
         render_amber_banner(
             ui,
             "Ranking Out of Date",
-            "Candidate list changed since this ranking was computed. Click 'Run Elucidation Loop' to update.",
+            "Inputs changed since this ranking was computed. Click 'Run Elucidation Loop' to update.",
         );
         ui.add_space(6.0);
     }
@@ -2971,5 +2990,91 @@ mod tests {
         }
         let texts = collect_rendered_text(&out.shapes).join("\n");
         assert!(texts.contains("Regioisomer expansion truncated"), "{texts}");
+    }
+
+    #[test]
+    fn x1_tab1_staleness_tracks_all_ranking_inputs() {
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Loop;
+        state.run_loop();
+        assert!(
+            !state.is_loop_ranking_stale(),
+            "fresh ranking must not be stale"
+        );
+
+        // 1. Observed 1H shifts changed -> stale banner appears.
+        state.h1_shifts_text.push_str(", 7.1");
+        assert!(
+            state.is_loop_ranking_stale(),
+            "editing 1H shifts must mark stale"
+        );
+        state.run_loop();
+        assert!(
+            !state.is_loop_ranking_stale(),
+            "re-run must clear stale banner"
+        );
+
+        // 2. Observed 13C shifts changed -> stale banner appears.
+        state.c13_shifts_text.push_str(", 130.2");
+        assert!(
+            state.is_loop_ranking_stale(),
+            "editing 13C shifts must mark stale"
+        );
+        state.run_loop();
+        assert!(
+            !state.is_loop_ranking_stale(),
+            "re-run must clear stale banner"
+        );
+
+        // 3. Expand Regioisomers toggled -> stale banner appears.
+        state.expand_isomers = !state.expand_isomers;
+        assert!(
+            state.is_loop_ranking_stale(),
+            "toggling expand_isomers must mark stale"
+        );
+        state.run_loop();
+        assert!(
+            !state.is_loop_ranking_stale(),
+            "re-run must clear stale banner"
+        );
+
+        // 4. Max regioisomers changed -> stale banner appears.
+        state.expand_max_candidates = 16;
+        assert!(
+            state.is_loop_ranking_stale(),
+            "changing expand_max_candidates must mark stale"
+        );
+
+        // Verify the rendered banner text explicitly mentions inputs changed.
+        let ctx = egui::Context::default();
+        let viewport = egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1280.0, 800.0));
+        let mut out = egui::FullOutput::default();
+        for _ in 0..2 {
+            out = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    ..Default::default()
+                },
+                |ui| {
+                    let _ = render_elucidation_panel(ui, &mut state);
+                },
+            );
+            out.textures_delta.clear();
+        }
+        let texts = collect_rendered_text(&out.shapes).join("\n");
+        assert!(texts.contains("Ranking Out of Date"), "{texts}");
+        assert!(
+            texts.contains("Inputs changed since this ranking was computed"),
+            "{texts}"
+        );
+
+        // 5. Candidates changed -> stale banner appears.
+        state.run_loop();
+        assert!(!state.is_loop_ranking_stale());
+        state.candidates_text.push_str("\nCC(=O)C");
+        assert!(
+            state.is_loop_ranking_stale(),
+            "editing candidates must mark stale"
+        );
     }
 }

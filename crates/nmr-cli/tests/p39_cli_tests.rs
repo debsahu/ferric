@@ -281,3 +281,60 @@ fn w2_elucidate_ranked_smiles_canonical_convergence() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn x2_elucidate_gen_max_candidates_bounds_check() {
+    let bin = env!("CARGO_BIN_EXE_ferric");
+
+    for bad in ["0", "6000", "50000"] {
+        let out = std::process::Command::new(bin)
+            .args([
+                "elucidate",
+                "--generate",
+                "--formula",
+                "C4H8O",
+                "--gen-max-candidates",
+                bad,
+            ])
+            .output()
+            .expect("run ferric elucidate --gen-max-candidates");
+        assert!(
+            !out.status.success(),
+            "expected non-zero exit for --gen-max-candidates {bad}"
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            stderr.contains("1..=5000"),
+            "expected clear range error for {bad}, got stderr: {stderr}"
+        );
+    }
+
+    // N1/N2: verify unified truncation wording on C8H10O with --gen-max-candidates 550.
+    let out = std::process::Command::new(bin)
+        .args([
+            "elucidate",
+            "--generate",
+            "--formula",
+            "C8H10O",
+            "--gen-max-candidates",
+            "550",
+        ])
+        .output()
+        .expect("run ferric elucidate C8H10O 550");
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains(
+            "WARNING (cap):    generation stopped at max_candidates (550 returned); additional valid isomers may exist"
+        ),
+        "expected unified truncation wording, got:\n{}",
+        &stdout[..stdout.len().min(900)]
+    );
+    assert!(
+        stdout.contains(
+            "550 generated; 500 top NMR-evidence candidates passed to ranking (50 set aside)."
+        ),
+        "expected N2 note, got:\n{}",
+        &stdout[..stdout.len().min(900)]
+    );
+}
