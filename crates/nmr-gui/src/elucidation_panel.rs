@@ -1,4 +1,4 @@
-//! Interactive 3-tab **`Elucidation`** Workbench Studio (`elucidation_panel`, Phase 35 Wave 2).
+//! Interactive 4-tab **`Elucidation`** Workbench Studio (`elucidation_panel`, Phase 35 Wave 2 + Phase 39).
 //!
 //! Integrates closed-loop Computer-Assisted Structure Elucidation (`CASE`), exotic heteronucleus
 //! (`19F`/`31P`/`11B`/`29Si`) rule-based prediction + lazy `NMREXP-V1` status card, and 3D
@@ -145,7 +145,7 @@ pub struct ConformerDp4Snapshot {
     pub exp_c13_ppm: Vec<f64>,
 }
 
-/// Stateful controller for the 3-tab `Elucidation` Workbench Studio.
+/// Stateful controller for the 4-tab `Elucidation` Workbench Studio.
 #[derive(Debug, Clone)]
 pub struct ElucidationPanelState {
     pub active_tab: ElucidationTab,
@@ -194,6 +194,8 @@ pub struct ElucidationPanelState {
     pub gen_session: Option<std::sync::Arc<std::sync::Mutex<GuidedSearchSession>>>,
     /// Incremental frame-sliced ranking session for Tab 1 (U2).
     pub loop_session: Option<ElucidationLoopSession>,
+    /// Snapshot of `candidates_text` from the last completed Tab 1 ranking (W3 stale marker).
+    pub loop_candidates_snapshot: Option<String>,
     pub status_message: String,
 }
 
@@ -247,6 +249,7 @@ impl ElucidationPanelState {
             gen_snapshot: None,
             gen_session: None,
             loop_session: None,
+            loop_candidates_snapshot: None,
             status_message: "Elucidation Studio ready (synthetic demos loaded).".to_string(),
         };
         st.load_elucidation_preset(ElucidationPreset::ConstitutionalIsomers);
@@ -379,6 +382,7 @@ impl ElucidationPanelState {
         self.residual_critique = Some(critique);
         self.session_result = Some(res);
         self.evidence_json = json;
+        self.loop_candidates_snapshot = Some(self.candidates_text.clone());
     }
 
     /// Run `run_elucidation_loop` synchronously (used by presets and unit tests).
@@ -493,6 +497,7 @@ impl ElucidationPanelState {
                 self.residual_critique = Some(critique);
                 self.session_result = Some(res);
                 self.evidence_json = json;
+                self.loop_candidates_snapshot = Some(self.candidates_text.clone());
             }
             Err(e) => {
                 self.session_result = None;
@@ -690,7 +695,7 @@ impl ElucidationPanelState {
     }
 }
 
-/// Render the full 3-tab `Elucidation` Workbench Studio.
+/// Render the full 4-tab `Elucidation` Workbench Studio.
 pub fn render_elucidation_panel(
     ui: &mut egui::Ui,
     state: &mut ElucidationPanelState,
@@ -1418,6 +1423,21 @@ fn render_loop_tab(
     let Some(res) = &state.session_result else {
         return;
     };
+
+    // W3: warn prominently if candidates changed (e.g., handoff from Tab 4 or edit)
+    // since the displayed ranking was computed.
+    if state
+        .loop_candidates_snapshot
+        .as_deref()
+        .is_some_and(|snap| snap != state.candidates_text.as_str())
+    {
+        render_amber_banner(
+            ui,
+            "Ranking Out of Date",
+            "Candidate list changed since this ranking was computed. Click 'Run Elucidation Loop' to update.",
+        );
+        ui.add_space(6.0);
+    }
 
     if !res.rejected_candidates.is_empty() {
         let details = res

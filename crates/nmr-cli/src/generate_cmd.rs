@@ -17,8 +17,8 @@ use std::path::PathBuf;
 use serde::Serialize;
 
 use nmr_core::chem_analyt::structure_gen::{
-    generate_structures, parse_molecular_formula, StructureGenConfig, StructureGenConstraints,
-    StructureGenResult,
+    generate_structures, parse_molecular_formula, SearchStatus, StructureGenConfig,
+    StructureGenConstraints, StructureGenResult, DEFAULT_INTERACTIVE_MAX_CANDIDATES,
 };
 use nmr_core::chem_analyt::structure_gen_guided::{
     generate_structures_auto, generate_structures_guided, GuidedSearchConfig,
@@ -58,6 +58,7 @@ impl GenerateMode {
 struct GenerateCliOutput<'a> {
     mode: &'static str,
     used_guided_search: bool,
+    truncation_warning: Option<String>,
     #[serde(flatten)]
     result: &'a StructureGenResult,
 }
@@ -66,7 +67,10 @@ pub fn run_generate_cli(args: &[String]) -> Result<(), String> {
     let mut formula_raw: Option<String> = None;
     let mut constraints_path: Option<PathBuf> = None;
     let mut mode = GenerateMode::Auto;
-    let mut cfg = StructureGenConfig::default();
+    let mut cfg = StructureGenConfig {
+        max_candidates: DEFAULT_INTERACTIVE_MAX_CANDIDATES,
+        ..Default::default()
+    };
     let mut guided_cfg = GuidedSearchConfig::default();
     let mut json_out = false;
     let mut out_path: Option<PathBuf> = None;
@@ -110,9 +114,15 @@ pub fn run_generate_cli(args: &[String]) -> Result<(), String> {
                 let v = args
                     .get(i)
                     .ok_or_else(|| "missing value for --max-candidates".to_string())?;
-                cfg.max_candidates = v
+                let parsed = v
                     .parse::<usize>()
                     .map_err(|_| format!("invalid --max-candidates value {v:?}"))?;
+                if parsed == 0 || parsed > 5_000 {
+                    return Err(format!(
+                        "invalid --max-candidates value {parsed}: must be in 1..=5000"
+                    ));
+                }
+                cfg.max_candidates = parsed;
             }
             "--max-nodes" => {
                 i += 1;
@@ -185,7 +195,28 @@ pub fn run_generate_cli(args: &[String]) -> Result<(), String> {
             }
             "--help" | "-h" => {
                 println!(
-                    "ferric generate --formula <FORMULA> [--constraints <file.json>] [--mode auto|exhaustive|guided] [--seed <u64>] [--max-candidates <N>] [--max-nodes <N>] [--max-time-ms <N>] [--max-hmbc-violations <N>] [--max-cosy-violations <N>] [--restarts <N>] [--steps <N>] [--exclude-strained-cages] [--json] [-o <out>]"
+                    "ferric generate -- Clean-room de novo constitutional structure generator\n\
+                     Usage:\n\
+                       ferric generate --formula <FORMULA> [--constraints <file.json>] [--mode auto|exhaustive|guided] \\\n\
+                                       [--seed <u64>] [--max-candidates <N>] [--max-nodes <N>] [--max-time-ms <N>] \\\n\
+                                       [--max-hmbc-violations <N>] [--max-cosy-violations <N>] [--restarts <N>] \\\n\
+                                       [--steps <N>] [--exclude-strained-cages] [--json] [-o <out>]\n\n\
+                     Options:\n\
+                       --formula, -f <FORMULA>     Molecular formula (Hill or general, <= 200 heavy atoms)\n\
+                       --constraints, -c <file>    Optional DEPT/HSQC/COSY/HMBC/fragment constraints JSON\n\
+                       --mode <auto|exhaustive|guided> Search mode [default: auto]\n\
+                       --seed <u64>                Deterministic seed [default: 42]\n\
+                       --max-candidates <N>        Maximum unique isomers returned (1..=5000) [default: 500]\n\
+                       --max-nodes <N>             Optional search node limit\n\
+                       --max-time-ms <N>           Optional wall-clock limit in ms\n\
+                       --max-hmbc-violations <N>   Allowed HMBC violations [default: 1]\n\
+                       --max-cosy-violations <N>   Allowed COSY violations [default: 0]\n\
+                       --restarts <N>              Stage 3 guided SA restarts [default: 64]\n\
+                       --steps <N>                 Stage 3 SA steps per restart [default: 6000]\n\
+                       --exclude-strained-cages    Exclude unsaturated / edge-sharing fused 3-rings\n\
+                       --json                      Emit full JSON output (including truncation_warning)\n\
+                       --out, -o <path>            Write output to file\n\
+                       --help, -h                  Show this help message"
                 );
                 return Ok(());
             }
@@ -231,10 +262,27 @@ pub fn run_generate_cli(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?,
     };
 
+    let truncation_warning: Option<String> = match result.status {
+        SearchStatus::StoppedAtCandidateLimit => Some(format!(
+            "generation stopped at max_candidates ({} returned); additional valid isomers may exist",
+            result.structures.len()
+        )),
+        SearchStatus::StoppedAtNodeLimit => Some(format!(
+            "generation stopped at max_nodes ({} explored); results may be incomplete",
+            result.nodes_explored
+        )),
+        SearchStatus::StoppedAtTimeLimit => Some(format!(
+            "generation stopped at max_time_ms ({:.0} ms); results may be incomplete",
+            result.elapsed_ms
+        )),
+        _ => None,
+    };
+
     let rendered = if json_out {
         let payload = GenerateCliOutput {
             mode: mode.as_str(),
             used_guided_search,
+            truncation_warning,
             result: &result,
         };
         serde_json::to_string_pretty(&payload)
@@ -255,6 +303,9 @@ pub fn run_generate_cli(args: &[String]) -> Result<(), String> {
             result.duplicates_rejected,
             result.elapsed_ms
         );
+        if let Some(ref tw) = truncation_warning {
+            let _ = writeln!(out, "WARNING (cap): {tw}");
+        }
         for w in &result.warnings {
             let _ = writeln!(out, "warning: {w}");
         }

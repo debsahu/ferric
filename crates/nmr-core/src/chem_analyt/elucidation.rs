@@ -2111,7 +2111,9 @@ pub fn score_candidate_against_experiment(
 
     Ok(ElucidationCandidateScore {
         rank: 1,
-        smiles: candidate.smiles.clone(),
+        // W2: emit canonical SMILES matching the dedup key so different input spellings
+        // (e.g. COc1cccc2c1CC=C2 vs COc2cccc1C=CCc12) converge to the exact same output string.
+        smiles: candidate.canonical_smiles.clone(),
         canonical_smiles: candidate.canonical_smiles.clone(),
         formula: candidate.formula.clone(),
         exact_mass_da: candidate.exact_mass_da,

@@ -205,3 +205,79 @@ fn u1_u3_cli_help_defaults_and_no_observed_note() {
         "expected truncation warning next to ranking, got:\n{out_txt}"
     );
 }
+
+#[test]
+fn w1_generate_default_500_cap_warning_and_zero_rejection() {
+    let bin = env!("CARGO_BIN_EXE_ferric");
+
+    // W1: `ferric generate --help` documents flag defaults matching code.
+    let help = std::process::Command::new(bin)
+        .args(["generate", "--help"])
+        .output()
+        .expect("run ferric generate --help");
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(help_txt.contains("[default: 500]"), "help:\n{help_txt}");
+    assert!(help_txt.contains("[default: auto]"), "help:\n{help_txt}");
+
+    // W1: `--max-candidates 0` rejected with non-zero exit (matching MCP).
+    let zero = std::process::Command::new(bin)
+        .args(["generate", "--formula", "C4H8O", "--max-candidates", "0"])
+        .output()
+        .expect("run ferric generate --max-candidates 0");
+    assert!(!zero.status.success(), "expected non-zero exit for 0 cap");
+
+    // W1: default `max_candidates=500` stops cleanly on C8H10O with WARNING (cap).
+    let gen_txt = std::process::Command::new(bin)
+        .args(["generate", "--formula", "C8H10O"])
+        .output()
+        .expect("run ferric generate --formula C8H10O");
+    assert!(gen_txt.status.success());
+    let stdout = String::from_utf8_lossy(&gen_txt.stdout);
+    assert!(
+        stdout.contains("count=500"),
+        "expected default count=500, got:\n{}",
+        &stdout[..stdout.len().min(400)]
+    );
+    assert!(
+        stdout.contains("WARNING (cap): generation stopped at max_candidates (500 returned)"),
+        "expected WARNING (cap) line, got:\n{}",
+        &stdout[..stdout.len().min(400)]
+    );
+}
+
+#[test]
+fn w2_elucidate_ranked_smiles_canonical_convergence() {
+    let bin = env!("CARGO_BIN_EXE_ferric");
+    let ws = std::env::temp_dir().join(format!("ferric_w2_canon_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&ws);
+    std::fs::create_dir_all(&ws).unwrap();
+
+    for (a, b) in [
+        ("COc1cccc2c1CC=C2", "COc2cccc1C=CCc12"),
+        ("Cc1ccccc1C1OCCC1Cl", "Cc2ccccc2C1OCCC1Cl"),
+    ] {
+        let run_one = |smi: &str, tag: &str| -> (String, String) {
+            let p = ws.join(format!("{tag}.json"));
+            std::fs::write(&p, serde_json::json!({ "candidates": [smi] }).to_string()).unwrap();
+            let out = std::process::Command::new(bin)
+                .args(["elucidate", "--input", p.to_str().unwrap(), "--json"])
+                .output()
+                .expect("run ferric elucidate");
+            assert!(out.status.success());
+            let d: Value = serde_json::from_slice(&out.stdout).unwrap();
+            let c = &d["session"]["ranked_candidates"][0];
+            (
+                c["smiles"].as_str().unwrap().to_string(),
+                c["canonical_smiles"].as_str().unwrap().to_string(),
+            )
+        };
+        let (sa, ca) = run_one(a, "a");
+        let (sb, cb) = run_one(b, "b");
+        assert_eq!(sa, ca, "smiles must equal canonical_smiles for {a}");
+        assert_eq!(sb, cb, "smiles must equal canonical_smiles for {b}");
+        assert_eq!(sa, sb, "different spellings {a} vs {b} must converge");
+    }
+
+    let _ = std::fs::remove_dir_all(&ws);
+}

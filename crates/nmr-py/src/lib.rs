@@ -2096,7 +2096,7 @@ fn enumerate_regioisomers(
 /// Generate constitutional isomers from a molecular formula and optional NMR constraints
 /// (clean-room Stage 1 exhaustive, Stage 2 constraint propagation, Stage 3 Faulon 1996 guided SA).
 #[pyfunction]
-#[pyo3(signature = (formula, constraints_json=None, mode="auto", seed=42, max_candidates=5000, max_nodes=None, max_time_ms=None, max_hmbc_violations=1, max_cosy_violations=0, exclude_strained_cages=false, restarts=None, steps=None))]
+#[pyo3(signature = (formula, constraints_json=None, mode="auto", seed=42, max_candidates=500, max_nodes=None, max_time_ms=None, max_hmbc_violations=1, max_cosy_violations=0, exclude_strained_cages=false, restarts=None, steps=None))]
 #[allow(clippy::too_many_arguments)]
 fn generate_structures(
     py: Python<'_>,
@@ -2118,12 +2118,18 @@ fn generate_structures(
     let mode_owned = mode.trim().to_ascii_lowercase();
     let json_str = run_released(py, move || {
         use nmr_core::chem_analyt::structure_gen::{
-            generate_structures as gen_exact, parse_molecular_formula, StructureGenConfig,
-            StructureGenConstraints,
+            generate_structures as gen_exact, parse_molecular_formula, SearchStatus,
+            StructureGenConfig, StructureGenConstraints,
         };
         use nmr_core::chem_analyt::structure_gen_guided::{
             generate_structures_auto, generate_structures_guided, GuidedSearchConfig,
         };
+
+        if max_candidates == 0 || max_candidates > 5_000 {
+            return Err(PyValueError::new_err(
+                "max_candidates must be in 1..=5000",
+            ));
+        }
 
         let parsed_formula = parse_molecular_formula(&formula_owned)
             .map_err(|e| PyValueError::new_err(e.to_string()))?;
@@ -2169,11 +2175,27 @@ fn generate_structures(
                 )));
             }
         };
+        let truncation_warning: Option<String> = match result.status {
+            SearchStatus::StoppedAtCandidateLimit => Some(format!(
+                "generation stopped at max_candidates ({} returned); additional valid isomers may exist",
+                result.structures.len()
+            )),
+            SearchStatus::StoppedAtNodeLimit => Some(format!(
+                "generation stopped at max_nodes ({} explored); results may be incomplete",
+                result.nodes_explored
+            )),
+            SearchStatus::StoppedAtTimeLimit => Some(format!(
+                "generation stopped at max_time_ms ({:.0} ms); results may be incomplete",
+                result.elapsed_ms
+            )),
+            _ => None,
+        };
         let payload = serde_json::json!({
             "formula": result.formula,
             "mode": mode_owned,
             "used_guided_search": used_guided_search,
             "status": result.status,
+            "truncation_warning": truncation_warning,
             "violations_are_upper_bounds": result.violations_are_upper_bounds,
             "nodes_explored": result.nodes_explored,
             "nodes_pruned": result.nodes_pruned,
