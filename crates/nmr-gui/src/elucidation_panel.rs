@@ -32,9 +32,9 @@ use nmr_core::chem_analyt::conformer_shifts::{
     NoeStrength, DEFAULT_NOE_CUTOFF_ANGSTROM, DEFAULT_TEMPERATURE_K,
 };
 use nmr_core::chem_analyt::elucidation::{
-    parse_h1_multiplicity, run_elucidation_loop, CarbonType, ElucidationSessionResult,
-    ForwardSimulationConfig, ObservedC13Peak, ObservedH1Peak, ObservedSpectra, ScoringConfig,
-    SuggestionConfig,
+    parse_h1_multiplicity, run_elucidation_loop, CarbonType, ElucidationLoopSession,
+    ElucidationSessionResult, ForwardSimulationConfig, ObservedC13Peak, ObservedH1Peak,
+    ObservedSpectra, ScoringConfig, SuggestionConfig,
 };
 use nmr_core::chem_analyt::heteronuclei_nmrexp::{
     assess_hetero_calibration_with_warning, embedded_hetero_gnn_total_bytes,
@@ -47,7 +47,8 @@ use nmr_core::chem_analyt::isomer_search::{
 };
 use nmr_core::chem_analyt::structure_gen::{
     generate_structures, parse_molecular_formula, SearchStatus, StructureGenConfig,
-    StructureGenConstraints, StructureGenResult,
+    StructureGenConstraints, StructureGenResult, DEFAULT_INTERACTIVE_MAX_CANDIDATES,
+    DEFAULT_INTERACTIVE_MAX_NODES,
 };
 use nmr_core::chem_analyt::structure_gen_guided::{GuidedSearchConfig, GuidedSearchSession};
 use nmr_core::chem_analyt::AnalytMol;
@@ -191,6 +192,8 @@ pub struct ElucidationPanelState {
     pub gen_cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub gen_snapshot: Option<String>,
     pub gen_session: Option<std::sync::Arc<std::sync::Mutex<GuidedSearchSession>>>,
+    /// Incremental frame-sliced ranking session for Tab 1 (U2).
+    pub loop_session: Option<ElucidationLoopSession>,
     pub status_message: String,
 }
 
@@ -231,8 +234,8 @@ impl ElucidationPanelState {
             gen_formula: "C4H8O".to_string(),
             gen_mode: "auto".to_string(),
             gen_seed: 42,
-            gen_max_candidates: 200,
-            gen_max_nodes: 50_000,
+            gen_max_candidates: DEFAULT_INTERACTIVE_MAX_CANDIDATES,
+            gen_max_nodes: DEFAULT_INTERACTIVE_MAX_NODES,
             gen_max_hmbc_violations: 1,
             gen_max_cosy_violations: 0,
             gen_exclude_strained_cages: false,
@@ -243,6 +246,7 @@ impl ElucidationPanelState {
             gen_cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             gen_snapshot: None,
             gen_session: None,
+            loop_session: None,
             status_message: "Elucidation Studio ready (synthetic demos loaded).".to_string(),
         };
         st.load_elucidation_preset(ElucidationPreset::ConstitutionalIsomers);
@@ -274,7 +278,110 @@ impl ElucidationPanelState {
         self.run_loop();
     }
 
-    /// Run `run_elucidation_loop` on the current editable candidate list and shift inputs.
+    /// Starts an incremental frame-sliced Tab 1 ranking session (U2) so scoring 200–500
+    /// candidates never freezes the desktop or WASM UI and Cancel returns partial results.
+    pub fn start_loop_session(&mut self) -> Result<(), String> {
+        self.loop_error = None;
+        self.loop_session = None;
+        let matches_preset = self.preset_snapshot.as_ref().is_some_and(|(c, h, c13)| {
+            c == &self.candidates_text && h == &self.h1_shifts_text && c13 == &self.c13_shifts_text
+        });
+        if !matches_preset {
+            self.active_preset_label = "Custom".to_string();
+            self.preset_snapshot = None;
+        }
+        let candidates: Vec<String> = self
+            .candidates_text
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect();
+        if candidates.is_empty() {
+            self.session_result = None;
+            self.evidence_json.clear();
+            let msg = "Enter at least one candidate SMILES per line.".to_string();
+            self.loop_error = Some(msg.clone());
+            return Err(msg);
+        }
+        let (h1_ppm, h1_peaks) = match parse_h1_input(&self.h1_shifts_text) {
+            Ok(v) => v,
+            Err(e) => {
+                self.session_result = None;
+                self.evidence_json.clear();
+                self.loop_error = Some(e.clone());
+                return Err(e);
+            }
+        };
+        let (c13_ppm, c13_peaks) = match parse_c13_input(&self.c13_shifts_text) {
+            Ok(v) => v,
+            Err(e) => {
+                self.session_result = None;
+                self.evidence_json.clear();
+                self.loop_error = Some(e.clone());
+                return Err(e);
+            }
+        };
+        let observed = ObservedSpectra {
+            h1_ppm,
+            c13_ppm,
+            h1_peaks,
+            c13_peaks,
+            ..Default::default()
+        };
+        let sess = ElucidationLoopSession::new(
+            &candidates,
+            &observed,
+            None,
+            &ForwardSimulationConfig::default(),
+            &ScoringConfig::default(),
+            &SuggestionConfig::default(),
+            None,
+        )
+        .map_err(|e| {
+            let msg = format!("{} ({}): {e}", e.code(), "elucidation aborted");
+            self.loop_error = Some(msg.clone());
+            msg
+        })?;
+        self.loop_session = Some(sess);
+        self.status_message = format!("Scoring {} candidate(s)...", candidates.len());
+        Ok(())
+    }
+
+    /// Commits a completed or partial-cancelled [`ElucidationSessionResult`] to panel state.
+    pub fn apply_loop_result(
+        &mut self,
+        exp_opt: Option<IsomerExpansionResult>,
+        res: ElucidationSessionResult,
+    ) {
+        let critique = diagnose_elucidation_residuals(&res);
+        let top_smi = res
+            .ranked_candidates
+            .first()
+            .map(|c| c.canonical_smiles.clone());
+        let mut graph = EvidenceGraph::new(
+            Some(format!("CASE Session ({})", self.active_preset_label)),
+            top_smi,
+        );
+        let json = match graph.attach_elucidation_summary("elucidation-loop-v1", &res) {
+            Ok(()) => graph
+                .to_json_pretty()
+                .unwrap_or_else(|e| format!("{{\"error\":\"{e}\"}}")),
+            Err(errs) => format!("{{\"attach_errors\":{}}}", errs.len()),
+        };
+        self.status_message = format!(
+            "Elucidation complete: {} ranked, {} rejected, {} suggestion(s).",
+            res.ranked_candidates.len(),
+            res.rejected_candidates.len(),
+            res.suggestions.len()
+        );
+        self.expansion_result = exp_opt;
+        self.residual_critique = Some(critique);
+        self.session_result = Some(res);
+        self.evidence_json = json;
+    }
+
+    /// Run `run_elucidation_loop` synchronously (used by presets and unit tests).
     /// Clears stale results and `EvidenceGraph` JSON on any error.
     pub fn run_loop(&mut self) {
         self.loop_error = None;
@@ -766,7 +873,19 @@ fn render_de_novo_tab(ui: &mut egui::Ui, state: &mut ElucidationPanelState) {
         let mut finished = false;
         let mut snapshot: Option<StructureGenResult> = None;
         if let Ok(mut sess) = sess_arc.lock() {
-            finished = sess.step_restarts(1);
+            // U2: adaptive intra-restart step budget (Instant-free, wasm32-clean) keeps
+            // every frame well under ~100 ms even for C20H30O2 and C60H90O6.
+            let ha = parse_molecular_formula(&state.gen_formula)
+                .map(|f| f.heavy_atom_count())
+                .unwrap_or(10);
+            let slice_steps = if ha > 40 {
+                4
+            } else if ha > 20 {
+                16
+            } else {
+                100
+            };
+            finished = sess.step_steps(slice_steps);
             active_progress = Some(sess.progress());
             snapshot = Some(sess.finish());
         }
@@ -1088,6 +1207,35 @@ fn render_loop_tab(
     state: &mut ElucidationPanelState,
     actions: &mut Vec<ElucidationAction>,
 ) {
+    // U2: Advance any active frame-sliced Tab 1 ranking session (keeps UI responsive & Cancel instant).
+    let mut loop_progress: Option<(usize, usize, usize)> = None;
+    if let Some(mut sess) = state.loop_session.take() {
+        match sess.step(1) {
+            Ok(true) => match sess.finish() {
+                Ok(res) => {
+                    state.apply_loop_result(None, res);
+                    if let Some(r) = &state.session_result {
+                        actions.push(ElucidationAction::RanElucidationLoop {
+                            ranked: r.ranked_candidates.len(),
+                            rejected: r.rejected_candidates.len(),
+                        });
+                    }
+                }
+                Err(e) => {
+                    state.loop_error = Some(format!("{} (elucidation aborted): {e}", e.code()));
+                }
+            },
+            Ok(false) => {
+                loop_progress = Some(sess.progress());
+                state.loop_session = Some(sess);
+                ui.ctx().request_repaint();
+            }
+            Err(e) => {
+                state.loop_error = Some(format!("{} (elucidation aborted): {e}", e.code()));
+            }
+        }
+    }
+
     ui.horizontal_wrapped(|ui| {
         ui.label(egui::RichText::new("Presets:").strong().size(TYPE_BODY_PX));
         for preset in [
@@ -1112,18 +1260,88 @@ fn render_loop_tab(
     );
     ui.add_space(6.0);
 
+    // Small item #3 + U2: keep candidate count + Run/Cancel + progress prominently at top
+    // so users never have to scroll past 200+ SMILES after handing off from Tab 4.
+    let cand_count = state
+        .candidates_text
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .count();
+    let loop_running = state.loop_session.is_some();
+    ui.horizontal_wrapped(|ui| {
+        ui.label(
+            egui::RichText::new(format!("Candidates loaded: {cand_count}"))
+                .strong()
+                .size(TYPE_BODY_PX),
+        );
+        if ui
+            .add_enabled(
+                !loop_running,
+                egui::Button::new(
+                    egui::RichText::new("Run Elucidation Loop")
+                        .strong()
+                        .size(TYPE_BODY_PX),
+                ),
+            )
+            .clicked()
+        {
+            if state.expand_isomers {
+                state.run_loop();
+                if let Some(res) = &state.session_result {
+                    actions.push(ElucidationAction::RanElucidationLoop {
+                        ranked: res.ranked_candidates.len(),
+                        rejected: res.rejected_candidates.len(),
+                    });
+                }
+            } else if state.start_loop_session().is_ok() {
+                ui.ctx().request_repaint();
+            }
+        }
+        if ui
+            .add_enabled(loop_running, egui::Button::new("Cancel"))
+            .clicked()
+        {
+            if let Some(sess) = state.loop_session.take() {
+                if let Ok(partial) = sess.finalize_snapshot() {
+                    let n = partial.ranked_candidates.len();
+                    state.apply_loop_result(None, partial);
+                    state.status_message =
+                        format!("Elucidation cancelled; showing {n} partial ranked candidate(s).");
+                }
+            }
+        }
+    });
+    if let Some((done, total, valid)) = loop_progress {
+        let frac = if total > 0 {
+            (done as f32 / total as f32).clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        ui.add(
+            egui::ProgressBar::new(frac)
+                .show_percentage()
+                .text(format!("Scored {done}/{total} ({valid} valid)")),
+        );
+    }
+    ui.add_space(4.0);
+
     ui.columns(2, |cols| {
         cols[0].label(
             egui::RichText::new("Candidate SMILES (one per line)")
                 .strong()
                 .size(TYPE_BODY_PX),
         );
-        cols[0].add(
-            egui::TextEdit::multiline(&mut state.candidates_text)
-                .desired_rows(4)
-                .desired_width(f32::INFINITY)
-                .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
-        );
+        egui::ScrollArea::vertical()
+            .id_salt("p39_cand_smiles_scroll")
+            .max_height(88.0)
+            .show(&mut cols[0], |ui| {
+                ui.add(
+                    egui::TextEdit::multiline(&mut state.candidates_text)
+                        .desired_rows(3)
+                        .desired_width(f32::INFINITY)
+                        .font(egui::FontId::monospace(TYPE_CAPTION_PX)),
+                );
+            });
 
         cols[1].label(
             egui::RichText::new(
@@ -1167,26 +1385,31 @@ fn render_loop_tab(
                 );
             }
         });
-        cols[1].add_space(4.0);
-        if cols[1]
-            .button(
-                egui::RichText::new("Run Elucidation Loop")
-                    .strong()
-                    .size(TYPE_BODY_PX),
-            )
-            .clicked()
-        {
-            state.run_loop();
-            if let Some(res) = &state.session_result {
-                actions.push(ElucidationAction::RanElucidationLoop {
-                    ranked: res.ranked_candidates.len(),
-                    rejected: res.rejected_candidates.len(),
-                });
-            }
-        }
     });
 
     ui.add_space(8.0);
+    // U3: surface generation cap truncation right next to the ranking table too.
+    if let Some(ref gen) = state.gen_result {
+        let cap_msg = match gen.status {
+            SearchStatus::StoppedAtNodeLimit => Some(format!(
+                "Generation stopped at max_nodes ({} explored); results may be incomplete.",
+                gen.nodes_explored
+            )),
+            SearchStatus::StoppedAtTimeLimit => Some(format!(
+                "Generation stopped at max_time_ms ({:.0} ms); results may be incomplete.",
+                gen.elapsed_ms
+            )),
+            SearchStatus::StoppedAtCandidateLimit => Some(format!(
+                "Generation stopped at max_candidates ({} returned); additional valid isomers may exist.",
+                gen.structures.len()
+            )),
+            _ => None,
+        };
+        if let Some(msg) = cap_msg {
+            render_amber_banner(ui, "Generation Cap Reached", &msg);
+            ui.add_space(4.0);
+        }
+    }
     if let Some(err) = &state.loop_error {
         render_amber_banner(ui, "Elucidation error (stale output cleared)", err);
         return;

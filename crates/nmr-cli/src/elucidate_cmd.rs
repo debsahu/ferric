@@ -33,8 +33,11 @@ use nmr_core::chem_analyt::isomer_search::{
 };
 use nmr_core::chem_analyt::structure_gen::{
     parse_molecular_formula, SearchStatus, StructureGenConfig, StructureGenConstraints,
+    DEFAULT_INTERACTIVE_MAX_CANDIDATES, DEFAULT_INTERACTIVE_MAX_NODES,
 };
-use nmr_core::chem_analyt::structure_gen_guided::{generate_structures_auto, GuidedSearchConfig};
+use nmr_core::chem_analyt::structure_gen_guided::{
+    generate_structures_auto, select_top_candidates_by_nmr, GuidedSearchConfig,
+};
 
 /// Maximum JSON input size accepted by `ferric elucidate --input` (`16 MiB`).
 const MAX_ELUCIDATE_INPUT_BYTES: u64 = 16 * 1024 * 1024;
@@ -216,8 +219,8 @@ pub fn elucidate_usage() -> &'static str {
                               (recorded in metadata; forward ppm shift prediction is field-independent)\n\
        --expand-isomers       Expand seeds via clean-room regioisomer moves (off by default)\n\
        --generate             Generate candidate structures from --formula (and optional JSON constraints) before ranking\n\
-       --gen-max-candidates <N> Max generated isomers (default 5000)\n\
-       --gen-max-nodes <N>    Optional search node cap during generation\n\
+       --gen-max-candidates <N> Max generated isomers [default: 500]\n\
+       --gen-max-nodes <N>    Search node cap during generation [default: 500000]\n\
        --gen-max-time-ms <N>  Optional wall-clock limit (ms) during generation\n\
        --gen-seed <u64>       Deterministic seed for generation [default: 42]\n\
        --exclude-strained-cages Exclude unsaturated / edge-sharing fused 3-rings during generation\n\
@@ -421,6 +424,34 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
     }
     let _ = writeln!(out, "  Summary:          {}", s.summary_note);
 
+    // U3: surface truncation explicitly right next to the ranking table (not only in status).
+    if let Some(ref gen) = out_obj.generation {
+        let trunc_msg = match gen.status {
+            SearchStatus::StoppedAtNodeLimit => Some(format!(
+                "generation stopped at max_nodes ({} explored); results may be incomplete",
+                gen.nodes_explored
+            )),
+            SearchStatus::StoppedAtTimeLimit => Some(format!(
+                "generation stopped at max_time_ms ({:.0} ms); results may be incomplete",
+                gen.elapsed_ms
+            )),
+            SearchStatus::StoppedAtCandidateLimit => Some(format!(
+                "generation stopped at max_candidates ({} returned); additional valid isomers may exist",
+                gen.generated_count
+            )),
+            _ => None,
+        };
+        if let Some(msg) = trunc_msg {
+            let _ = writeln!(out, "  WARNING (cap):    {msg}");
+        }
+    }
+    if s.acquired_experiments.is_empty() {
+        let _ = writeln!(
+            out,
+            "  NOTE:             no observed NMR spectra supplied; ranking is uninformative without spectral evidence"
+        );
+    }
+
     let _ = writeln!(out, "\nRanked candidates ({}):", s.ranked_candidates.len());
     for c in &s.ranked_candidates {
         let h1_mae = c
@@ -582,7 +613,8 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     let mut no_fg_swaps = false;
     let mut do_generate = false;
     let mut gen_cfg = StructureGenConfig {
-        max_candidates: 500,
+        max_candidates: DEFAULT_INTERACTIVE_MAX_CANDIDATES,
+        max_nodes: Some(DEFAULT_INTERACTIVE_MAX_NODES),
         ..Default::default()
     };
 
@@ -725,74 +757,6 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     };
 
     let formula_constraint = formula_override.or(payload.formula);
-    let mut generation: Option<ElucidateGenerationSummary> = None;
-    if do_generate {
-        let f_str = formula_constraint.as_deref().ok_or_else(|| {
-            "--generate requires --formula <FORMULA> or JSON \"formula\"".to_string()
-        })?;
-        let formula = parse_molecular_formula(f_str).map_err(|e| e.to_string())?;
-        let constraints = payload.constraints.clone().unwrap_or_default();
-        let (gen_res, used_guided) = generate_structures_auto(
-            &formula,
-            &constraints,
-            &gen_cfg,
-            &GuidedSearchConfig::default(),
-        )
-        .map_err(|e| format!("de novo generation failed: {e}"))?;
-        let mut sorted = gen_res.structures;
-        sorted.sort_by(|a, b| {
-            (
-                a.hmbc_violations + a.cosy_violations,
-                a.hmbc_violations,
-                a.cosy_violations,
-                &a.canonical_key,
-            )
-                .cmp(&(
-                    b.hmbc_violations + b.cosy_violations,
-                    b.hmbc_violations,
-                    b.cosy_violations,
-                    &b.canonical_key,
-                ))
-        });
-        let generated_count = sorted.len();
-        // V3: rank ALL generated candidates (up to MAX_ELUCIDATE_CANDIDATES = 512, never
-        // slicing at 64 in arbitrary canonical-key label order before Phase 38 scoring).
-        let rank_cap = MAX_ELUCIDATE_CANDIDATES.min(500);
-        let mut merged = sorted
-            .into_iter()
-            .take(rank_cap)
-            .map(|s| s.smiles)
-            .collect::<Vec<_>>();
-        for c in payload.candidates {
-            if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
-                break;
-            }
-            if !merged.contains(&c) {
-                merged.push(c);
-            }
-        }
-        let passed_to_ranking = merged.len();
-        payload.candidates = merged;
-        generation = Some(ElucidateGenerationSummary {
-            formula: gen_res.formula,
-            status: gen_res.status,
-            used_guided_search: used_guided,
-            generated_count,
-            passed_to_ranking,
-            violations_are_upper_bounds: gen_res.violations_are_upper_bounds,
-            nodes_explored: gen_res.nodes_explored,
-            elapsed_ms: gen_res.elapsed_ms,
-            warnings: gen_res.warnings,
-        });
-    }
-
-    if payload.candidates.is_empty() || payload.candidates.len() > MAX_ELUCIDATE_CANDIDATES {
-        return Err(format!(
-            "candidates count ({}) must be in 1..={MAX_ELUCIDATE_CANDIDATES}",
-            payload.candidates.len()
-        ));
-    }
-
     let mhz = mhz_override
         .or(payload.mhz)
         .unwrap_or(DEFAULT_SPECTROMETER_MHZ);
@@ -834,6 +798,63 @@ pub fn run_elucidate_cli(args: &[String]) -> Result<(), String> {
     let sugg_cfg = SuggestionConfig::default();
     payload.observed.validate_peak_counts()?;
     let observed = payload.observed.into_observed_spectra();
+
+    let mut generation: Option<ElucidateGenerationSummary> = None;
+    if do_generate {
+        let f_str = formula_constraint.as_deref().ok_or_else(|| {
+            "--generate requires --formula <FORMULA> or JSON \"formula\"".to_string()
+        })?;
+        let formula = parse_molecular_formula(f_str).map_err(|e| e.to_string())?;
+        let constraints = payload.constraints.clone().unwrap_or_default();
+        let (gen_res, used_guided) = generate_structures_auto(
+            &formula,
+            &constraints,
+            &gen_cfg,
+            &GuidedSearchConfig::default(),
+        )
+        .map_err(|e| format!("de novo generation failed: {e}"))?;
+        let generated_count = gen_res.structures.len();
+        // U1: score ALL generated candidates by actual Phase 38 NMR evidence before
+        // capping to `rank_cap` so raising `--gen-max-candidates` (e.g. 500 -> 5000) never
+        // drops a better-fitting candidate behind an earlier canonical-key label.
+        let rank_cap = MAX_ELUCIDATE_CANDIDATES.min(DEFAULT_INTERACTIVE_MAX_CANDIDATES);
+        let mut merged = select_top_candidates_by_nmr(
+            &gen_res.structures,
+            rank_cap,
+            &observed,
+            validation_spec.as_ref(),
+            &sim_cfg,
+            &score_cfg,
+        );
+        for c in payload.candidates {
+            if merged.len() >= MAX_ELUCIDATE_CANDIDATES {
+                break;
+            }
+            if !merged.contains(&c) {
+                merged.push(c);
+            }
+        }
+        let passed_to_ranking = merged.len();
+        payload.candidates = merged;
+        generation = Some(ElucidateGenerationSummary {
+            formula: gen_res.formula,
+            status: gen_res.status,
+            used_guided_search: used_guided,
+            generated_count,
+            passed_to_ranking,
+            violations_are_upper_bounds: gen_res.violations_are_upper_bounds,
+            nodes_explored: gen_res.nodes_explored,
+            elapsed_ms: gen_res.elapsed_ms,
+            warnings: gen_res.warnings,
+        });
+    }
+
+    if payload.candidates.is_empty() || payload.candidates.len() > MAX_ELUCIDATE_CANDIDATES {
+        return Err(format!(
+            "candidates count ({}) must be in 1..={MAX_ELUCIDATE_CANDIDATES}",
+            payload.candidates.len()
+        ));
+    }
 
     let (session, expansion) = if expand_isomers {
         let exp_cfg = IsomerExpansionConfig {

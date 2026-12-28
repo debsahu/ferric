@@ -6,16 +6,20 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 use nmr_core::chem_analyt::elucidation::{
-    simulate_candidate_spectra, validate_candidate_smiles, ForwardSimulationConfig, ObservedSpectra,
+    run_elucidation_loop, simulate_candidate_spectra, validate_candidate_smiles,
+    ElucidationLoopSession, ForwardSimulationConfig, ObservedSpectra, ScoringConfig,
+    SuggestionConfig,
 };
 use nmr_core::chem_analyt::structure_gen::{
     generate_structures, parse_molecular_formula, AtomConstraint, CarbonMultiplicityConstraint,
-    CorrelationKind, CorrelationLink, Formula, SearchStatus, StructureGenConfig,
-    StructureGenConstraints,
+    CorrelationKind, CorrelationLink, Formula, GeneratedStructure, SearchStatus,
+    StructureGenConfig, StructureGenConstraints, DEFAULT_INTERACTIVE_MAX_CANDIDATES,
+    DEFAULT_INTERACTIVE_MAX_NODES,
 };
 use nmr_core::chem_analyt::structure_gen_guided::{
     generate_structures_auto, generate_structures_guided, result_contains_smiles,
-    run_de_novo_elucidation, DeNovoElucidationConfig, GuidedSearchConfig,
+    run_de_novo_elucidation, select_top_candidates_by_nmr, DeNovoElucidationConfig,
+    GuidedSearchConfig,
 };
 use nmr_core::chem_analyt::AnalytMol;
 
@@ -363,6 +367,175 @@ fn v8_guided_search_reports_search_budget_completed() {
     };
     let res = generate_structures_guided(&formula, &constraints, &cfg, &gcfg).unwrap();
     assert_eq!(res.status, SearchStatus::SearchBudgetCompleted);
+}
+
+#[test]
+fn u1_select_top_candidates_by_nmr_never_drops_truth_above_cap() {
+    // Construct a 600-candidate pool where 599 decoys have lexicographically earlier
+    // canonical keys than the true structure (`CCOC(=O)C`), reproducing the R5 U1 bug.
+    let truth_smi = "CCOC(=O)C";
+    let truth_val = validate_candidate_smiles(truth_smi, None).unwrap();
+    let sim_cfg = ForwardSimulationConfig::default();
+    let truth_sim = simulate_candidate_spectra(&truth_val, &sim_cfg, None).unwrap();
+    let observed = ObservedSpectra {
+        h1_ppm: Some(truth_sim.h1_peaks.iter().map(|p| p.shift_ppm).collect()),
+        c13_ppm: Some(truth_sim.c13_peaks.iter().map(|p| p.shift_ppm).collect()),
+        ..Default::default()
+    };
+
+    let decoy_mol = AnalytMol::from_smiles("CCCC(=O)O").unwrap();
+    let truth_mol = AnalytMol::from_smiles(truth_smi).unwrap();
+    let mut pool = Vec::with_capacity(600);
+    for i in 0..599usize {
+        pool.push(GeneratedStructure {
+            mol: decoy_mol.clone(),
+            smiles: "CCCC(=O)O".to_string(),
+            canonical_key: format!("0000{i:04}"),
+            hmbc_violations: 0,
+            cosy_violations: 0,
+            warnings: Vec::new(),
+        });
+    }
+    pool.push(GeneratedStructure {
+        mol: truth_mol,
+        smiles: truth_smi.to_string(),
+        canonical_key: "zzzz9999".to_string(),
+        hmbc_violations: 0,
+        cosy_violations: 0,
+        warnings: Vec::new(),
+    });
+
+    let selected = select_top_candidates_by_nmr(
+        &pool,
+        500,
+        &observed,
+        None,
+        &sim_cfg,
+        &ScoringConfig::default(),
+    );
+    assert_eq!(selected.len(), 500);
+    assert_eq!(
+        selected[0], truth_smi,
+        "U1: data-driven selection must retain and rank truth #1 above 599 earlier-key decoys"
+    );
+}
+
+#[test]
+fn u2_intra_restart_step_slicing_and_large_formula_warning() {
+    use nmr_core::chem_analyt::structure_gen_guided::GuidedSearchSession;
+
+    // Verify intra-restart step slicing pauses cleanly mid-restart on C20H30O2.
+    let f20 = parse_molecular_formula("C20H30O2").unwrap();
+    let cfg = StructureGenConfig {
+        seed: 42,
+        max_candidates: 20,
+        max_nodes: Some(500),
+        ..Default::default()
+    };
+    let gcfg = GuidedSearchConfig {
+        num_restarts: 4,
+        steps_per_restart: 200,
+        ..Default::default()
+    };
+    let mut sess =
+        GuidedSearchSession::new(&f20, &StructureGenConstraints::default(), &cfg, &gcfg).unwrap();
+    let done1 = sess.step_steps(25);
+    assert!(!done1, "expected mid-restart pause after 25 steps");
+    let (restarts_done, _, _, nodes) = sess.progress();
+    assert_eq!(restarts_done, 1, "should still be inside restart 1");
+    assert_eq!(nodes, 25, "must execute at most 25 steps in the slice");
+    while !sess.step_steps(100) {}
+    let res = sess.finish();
+    assert!(matches!(
+        res.status,
+        SearchStatus::SearchBudgetCompleted | SearchStatus::StoppedAtNodeLimit
+    ));
+
+    // Verify >40 heavy atoms emits an explicit runtime-expectation warning.
+    let f45 = parse_molecular_formula("C45H92").unwrap();
+    let warn_sess =
+        GuidedSearchSession::new(&f45, &StructureGenConstraints::default(), &cfg, &gcfg).unwrap();
+    let warn_res = warn_sess.finish();
+    assert!(
+        warn_res
+            .warnings
+            .iter()
+            .any(|w| w.contains("large formula")),
+        "expected large-formula warning for C45H92, got {:?}",
+        warn_res.warnings
+    );
+}
+
+#[test]
+fn u2_elucidation_loop_session_incremental_and_partial_snapshot() {
+    let candidates = vec![
+        "CCOC(=O)C".to_string(),
+        "CCC(=O)OC".to_string(),
+        "CCCC(=O)O".to_string(),
+    ];
+    let truth_val = validate_candidate_smiles("CCOC(=O)C", None).unwrap();
+    let sim_cfg = ForwardSimulationConfig::default();
+    let truth_sim = simulate_candidate_spectra(&truth_val, &sim_cfg, None).unwrap();
+    let observed = ObservedSpectra {
+        h1_ppm: Some(truth_sim.h1_peaks.iter().map(|p| p.shift_ppm).collect()),
+        c13_ppm: Some(truth_sim.c13_peaks.iter().map(|p| p.shift_ppm).collect()),
+        ..Default::default()
+    };
+    let score_cfg = ScoringConfig::default();
+    let sug_cfg = SuggestionConfig::default();
+
+    let mut sess = ElucidationLoopSession::new(
+        &candidates,
+        &observed,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sug_cfg,
+        None,
+    )
+    .unwrap();
+    assert!(!sess.step(1).unwrap());
+    assert_eq!(sess.progress(), (1, 3, 1));
+    let partial = sess.finalize_snapshot().unwrap();
+    assert_eq!(partial.ranked_candidates.len(), 1);
+    assert!((partial.ranked_candidates[0].posterior_prob - 1.0).abs() < 1e-6);
+
+    while !sess.step(1).unwrap() {}
+    let inc = sess.finish().unwrap();
+    let sync = run_elucidation_loop(
+        &candidates,
+        &observed,
+        None,
+        &sim_cfg,
+        &score_cfg,
+        &sug_cfg,
+        None,
+    )
+    .unwrap();
+    assert_eq!(inc.ranked_candidates.len(), sync.ranked_candidates.len());
+    assert_eq!(
+        inc.ranked_candidates[0].canonical_smiles,
+        sync.ranked_candidates[0].canonical_smiles
+    );
+    assert!((inc.top_candidate_posterior - sync.top_candidate_posterior).abs() < 1e-12);
+}
+
+#[test]
+fn u3_shared_interactive_defaults_and_exhaustive_refusal_message() {
+    assert_eq!(DEFAULT_INTERACTIVE_MAX_CANDIDATES, 500);
+    assert_eq!(DEFAULT_INTERACTIVE_MAX_NODES, 500_000);
+    let f = parse_molecular_formula("C13H18O2").unwrap();
+    let err = generate_structures(
+        &f,
+        &StructureGenConstraints::default(),
+        &StructureGenConfig::default(),
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        err.contains("--mode guided"),
+        "expected refusal mentioning --mode guided, got: {err}"
+    );
 }
 
 #[test]

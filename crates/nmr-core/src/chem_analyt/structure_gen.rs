@@ -81,6 +81,17 @@ pub const MAX_FORMULA_HEAVY_ATOMS: usize = 200;
 /// Hard upper bound on hydrogen atoms accepted by [`parse_molecular_formula`].
 pub const MAX_FORMULA_H_ATOMS: usize = 800;
 
+/// Heavy-atom threshold above which an explicit runtime-expectation warning is emitted.
+pub const LARGE_FORMULA_WARNING_HEAVY_ATOMS: usize = 40;
+
+/// Shared default candidate limit across interactive & integrated elucidation surfaces
+/// (CLI `elucidate --generate`, MCP `generate_structures`, GUI De Novo Generator) (U3).
+pub const DEFAULT_INTERACTIVE_MAX_CANDIDATES: usize = 500;
+
+/// Shared default search-node limit across interactive & integrated elucidation surfaces
+/// (provides >3x headroom over 10–13 heavy-atom guided searches while bounding runaway runs) (U3).
+pub const DEFAULT_INTERACTIVE_MAX_NODES: u64 = 500_000;
+
 const NUM_HEAVY_ELEMENTS: usize = SUPPORTED_ELEMENTS.len();
 
 /// Element index (color rank) and standard neutral valence for supported heavy atoms.
@@ -2794,14 +2805,18 @@ pub fn generate_structures(
             return Err(StructureGenError::AboveExhaustiveCap {
                 heavy_atoms: n,
                 cap,
-                message: "auto-switch to Stage 3 guided search is required above this cap"
-                    .to_string(),
+                message: "rerun with --mode guided (or --mode auto)".to_string(),
             });
         }
     }
 
     let timer = SearchTimer::start(cfg.max_time_ms);
     let mut base_warnings = Vec::new();
+    if n > LARGE_FORMULA_WARNING_HEAVY_ATOMS {
+        base_warnings.push(format!(
+            "large formula ({n} heavy atoms > {LARGE_FORMULA_WARNING_HEAVY_ATOMS}): search may be slow and non-exhaustive; consider setting --max-time-ms or --max-nodes"
+        ));
+    }
     if cfg.exclude_strained_cages {
         base_warnings.push(
             "exclude_strained_cages is enabled; strained small-ring cages (unsaturated 3-membered rings and edge-sharing fused 3-membered rings) are excluded"

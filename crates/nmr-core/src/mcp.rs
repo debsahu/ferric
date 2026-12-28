@@ -10143,13 +10143,24 @@ impl McpServer {
                 }
             }
         };
-        let max_candidates = match parse_u64_arg("max_candidates", 1, 5_000, Some(500)) {
+        let max_candidates = match parse_u64_arg(
+            "max_candidates",
+            1,
+            5_000,
+            Some(crate::chem_analyt::structure_gen::DEFAULT_INTERACTIVE_MAX_CANDIDATES as u64),
+        ) {
             Ok(Some(n)) => n as usize,
-            Ok(None) => 500,
+            Ok(None) => crate::chem_analyt::structure_gen::DEFAULT_INTERACTIVE_MAX_CANDIDATES,
             Err(e) => return e,
         };
-        // V6: safe non-blocking default limits so large formulas (e.g. C60H60) return promptly.
-        let max_nodes = match parse_u64_arg("max_nodes", 1, 2_000_000, Some(50_000)) {
+        // V6/U3: shared default node limit across CLI/MCP/GUI (500_000 gives >3x headroom
+        // on 10–13 HA molecules) plus 5s wall-clock guard so MCP RPCs return promptly.
+        let max_nodes = match parse_u64_arg(
+            "max_nodes",
+            1,
+            2_000_000,
+            Some(crate::chem_analyt::structure_gen::DEFAULT_INTERACTIVE_MAX_NODES),
+        ) {
             Ok(v) => v,
             Err(e) => return e,
         };
@@ -10226,11 +10237,29 @@ impl McpServer {
                 })
             })
             .collect();
+        let truncation_warning: Option<String> = match result.status {
+            crate::chem_analyt::structure_gen::SearchStatus::StoppedAtNodeLimit => Some(format!(
+                "Search stopped at max_nodes ({}); results may be incomplete.",
+                result.nodes_explored
+            )),
+            crate::chem_analyt::structure_gen::SearchStatus::StoppedAtTimeLimit => Some(format!(
+                "Search stopped at max_time_ms ({:.0} ms); results may be incomplete.",
+                result.elapsed_ms
+            )),
+            crate::chem_analyt::structure_gen::SearchStatus::StoppedAtCandidateLimit => {
+                Some(format!(
+                    "Search stopped at max_candidates ({}); additional valid isomers may exist.",
+                    result.structures.len()
+                ))
+            }
+            _ => None,
+        };
         McpCallToolResult::ok_json(&json!({
             "formula": result.formula,
             "mode": mode,
             "used_guided_search": used_guided_search,
             "status": result.status,
+            "truncation_warning": truncation_warning,
             "violations_are_upper_bounds": result.violations_are_upper_bounds,
             "nodes_explored": result.nodes_explored,
             "nodes_pruned": result.nodes_pruned,

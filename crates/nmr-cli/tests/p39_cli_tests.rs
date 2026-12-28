@@ -160,3 +160,48 @@ fn mcp_v2_v6_absurd_formula_c60h60_and_strict_validation() {
 
     let _ = std::fs::remove_dir_all(&ws);
 }
+
+#[test]
+fn u1_u3_cli_help_defaults_and_no_observed_note() {
+    let bin = env!("CARGO_BIN_EXE_ferric");
+
+    // U1/U3: `ferric elucidate --help` must match code defaults (500 / 500000).
+    let help = std::process::Command::new(bin)
+        .args(["elucidate", "--help"])
+        .output()
+        .expect("run ferric elucidate --help");
+    assert!(help.status.success());
+    let help_txt = String::from_utf8_lossy(&help.stdout);
+    assert!(
+        help_txt.contains("[default: 500]"),
+        "help text must show --gen-max-candidates [default: 500]: {help_txt}"
+    );
+    assert!(
+        help_txt.contains("[default: 500000]"),
+        "help text must show --gen-max-nodes [default: 500000]: {help_txt}"
+    );
+
+    // Small item #4: elucidate --generate with no observed spectra prints explicit note.
+    let no_obs = std::process::Command::new(bin)
+        .args([
+            "elucidate",
+            "--generate",
+            "--formula",
+            "C4H8O",
+            "--gen-max-candidates",
+            "5",
+        ])
+        .output()
+        .expect("run ferric elucidate --generate C4H8O");
+    assert!(no_obs.status.success());
+    let out_txt = String::from_utf8_lossy(&no_obs.stdout);
+    assert!(
+        out_txt.contains("no observed NMR spectra supplied"),
+        "expected explicit no-observed note, got:\n{out_txt}"
+    );
+    // U3: candidate cap truncation surfaced explicitly next to ranking.
+    assert!(
+        out_txt.contains("WARNING (cap):"),
+        "expected truncation warning next to ranking, got:\n{out_txt}"
+    );
+}

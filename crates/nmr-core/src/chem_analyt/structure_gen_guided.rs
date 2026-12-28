@@ -22,7 +22,8 @@ use std::sync::atomic::Ordering;
 use serde::{Deserialize, Serialize};
 
 use crate::chem_analyt::elucidation::{
-    run_elucidation_loop, CandidateValidationSpec, ElucidationSessionResult,
+    run_elucidation_loop, score_candidate_against_experiment, simulate_candidate_spectra,
+    validate_candidate_smiles, CandidateValidationSpec, ElucidationSessionResult,
     ForwardSimulationConfig, ObservedSpectra, ScoringConfig, SuggestionConfig,
 };
 use crate::chem_analyt::isomer_search::{
@@ -35,7 +36,7 @@ use crate::chem_analyt::structure_gen::{
     generate_structures, has_strained_small_ring_cage_at_pub, is_connected_pub,
     validate_formula_feasibility, CompiledLink, CompiledSlot, CompiledStage2, CorrelationKind,
     Formula, GeneratedStructure, SearchStatus, StructureGenConfig, StructureGenError,
-    StructureGenResult,
+    StructureGenResult, LARGE_FORMULA_WARNING_HEAVY_ATOMS,
 };
 use crate::chem_analyt::AnalytMol;
 
@@ -478,23 +479,35 @@ fn compute_general_strain(
         }
     }
 
+    // Build adjacency list once (`deg <= 4` per heavy atom) so 4-ring and 6-ring scans
+    // stay `O(n * deg^k)` instead of `O(n^4)` / `O(n^6)` on large formulas like `C60H90O6`.
+    let mut nbrs: Vec<Vec<(usize, u8)>> = vec![Vec::with_capacity(4); n];
+    for i in 0..n {
+        let row = i * n;
+        for j in 0..n {
+            let o = adj[row + j];
+            if o > 0 {
+                nbrs[i].push((j, o));
+            }
+        }
+    }
+
     // Small-ring 4-cycle count (light penalty; cyclobutanes still allowed when data requires).
     let mut quad_count = 0usize;
     for a in 0..n {
-        let ar = a * n;
-        for b in (a + 1)..n {
-            if adj[ar + b] == 0 {
+        for &(b, _) in &nbrs[a] {
+            if b <= a {
                 continue;
             }
-            for c in (a + 1)..n {
-                if c == b || adj[b * n + c] == 0 {
+            for &(c, _) in &nbrs[b] {
+                if c <= a || c == b {
                     continue;
                 }
-                for d in (b + 1)..n {
-                    if d == c || d == a {
+                for &(d, _) in &nbrs[c] {
+                    if d <= b || d == c || d == a {
                         continue;
                     }
-                    if adj[c * n + d] > 0 && adj[d * n + a] > 0 {
+                    if adj[d * n + a] > 0 {
                         quad_count += 1;
                     }
                 }
@@ -506,14 +519,12 @@ fn compute_general_strain(
     // Gentle conjugation bonus for 1-3 dienes / enones / aromatics (double-single-double).
     let mut conj = 0usize;
     for a in 0..n {
-        let ar = a * n;
-        for b in 0..n {
-            if b == a || adj[ar + b] != 1 {
+        let a_has_dbl_other = |skip: usize| nbrs[a].iter().any(|&(x, o)| x != skip && o == 2);
+        for &(b, o) in &nbrs[a] {
+            if b <= a || o != 1 {
                 continue;
             }
-            let a_has_dbl = (0..n).any(|x| x != b && adj[ar + x] == 2);
-            let b_has_dbl = (0..n).any(|x| x != a && adj[b * n + x] == 2);
-            if a_has_dbl && b_has_dbl && a < b {
+            if a_has_dbl_other(b) && nbrs[b].iter().any(|&(x, ox)| x != a && ox == 2) {
                 conj += 1;
             }
         }
@@ -522,31 +533,32 @@ fn compute_general_strain(
 
     // Gentle reward for 6-membered conjugated rings (aromatic stabilization).
     let mut has_6ring_arom = 0usize;
-    for a in 0..n {
-        // Quick alternating 6-cycle check starting at `a`.
-        let ar = a * n;
-        for b in (a + 1)..n {
-            if adj[ar + b] != 2 {
+    'outer: for a in 0..n {
+        for &(b, ob) in &nbrs[a] {
+            if b <= a || ob != 2 {
                 continue;
             }
-            for c in (a + 1)..n {
-                if c == b || adj[b * n + c] != 1 {
+            for &(c, oc) in &nbrs[b] {
+                if c <= a || c == b || oc != 1 {
                     continue;
                 }
-                for d in (a + 1)..n {
-                    if d == b || d == c || adj[c * n + d] != 2 {
+                for &(d, od) in &nbrs[c] {
+                    if d <= a || d == b || d == c || od != 2 {
                         continue;
                     }
-                    for e in (a + 1)..n {
-                        if e == b || e == c || e == d || adj[d * n + e] != 1 {
+                    for &(e, oe) in &nbrs[d] {
+                        if e <= a || e == b || e == c || e == d || oe != 1 {
                             continue;
                         }
-                        for f in (a + 1)..n {
-                            if f == b || f == c || f == d || f == e {
+                        for &(f, of) in &nbrs[e] {
+                            if f <= a || f == b || f == c || f == d || f == e || of != 2 {
                                 continue;
                             }
-                            if adj[e * n + f] == 2 && adj[f * n + a] == 1 {
+                            if adj[f * n + a] == 1 {
                                 has_6ring_arom += 1;
+                                if has_6ring_arom >= 4 {
+                                    break 'outer;
+                                }
                             }
                         }
                     }
@@ -972,9 +984,23 @@ fn graph_has_strained_cage(n: usize, adj: &[u8]) -> bool {
     false
 }
 
+struct ActiveRestartState {
+    adj: Vec<u8>,
+    bos: Vec<u8>,
+    cur_eval: GraphEval,
+    best_energy: f64,
+    stall: usize,
+    temp: f64,
+    cool_ratio: f64,
+    step_in_restart: usize,
+    max_steps: usize,
+    relax_budget: Option<(usize, usize)>,
+}
+
 /// Stateful incremental Stage 3 Faulon (1996) guided SA session supporting
-/// non-blocking frame-sliced execution (e.g., `step_restarts(1)` per frame in `nmr-gui`
-/// and `wasm32-unknown-unknown`) with immediate cooperative cancellation and live progress.
+/// non-blocking intra-restart frame-sliced execution (e.g., `step_steps(250)` per frame
+/// in `nmr-gui` and `wasm32-unknown-unknown`) with immediate cooperative cancellation
+/// and live progress.
 pub struct GuidedSearchSession {
     formula_str: String,
     n: usize,
@@ -998,6 +1024,7 @@ pub struct GuidedSearchSession {
     duplicates_rejected: u64,
     next_restart: usize,
     total_restarts: usize,
+    active_restart: Option<ActiveRestartState>,
     finished: bool,
     status: SearchStatus,
     violations_are_upper_bounds: bool,
@@ -1032,6 +1059,11 @@ impl GuidedSearchSession {
             "Stage 3 guided stochastic search used; result is not guaranteed exhaustive"
                 .to_string(),
         ];
+        if n > LARGE_FORMULA_WARNING_HEAVY_ATOMS {
+            warnings.push(format!(
+                "large formula ({n} heavy atoms > {LARGE_FORMULA_WARNING_HEAVY_ATOMS}): search may be slow and non-exhaustive; consider setting --max-time-ms or --max-nodes"
+            ));
+        }
         if cfg.exclude_strained_cages {
             warnings.push(
                 "exclude_strained_cages is enabled; strained small-ring cages (unsaturated 3-membered rings and edge-sharing fused 3-membered rings) are excluded"
@@ -1104,6 +1136,7 @@ impl GuidedSearchSession {
             duplicates_rejected: 0,
             next_restart: 0,
             total_restarts,
+            active_restart: None,
             finished,
             status,
             violations_are_upper_bounds,
@@ -1170,60 +1203,76 @@ impl GuidedSearchSession {
         }
     }
 
-    /// Advances the search by at most `max_restarts_this_slice` restarts.
-    /// Returns `true` when the session is complete or stopped at a limit/cancellation.
-    pub fn step_restarts(&mut self, max_restarts_this_slice: usize) -> bool {
+    /// Advances the search by at most `max_steps_this_slice` SA steps, pausing cleanly
+    /// **inside** a restart so GUI/WASM frames stay responsive even on large formulas
+    /// (e.g. `C20H30O2`, `C60H90O6`) (U2). Returns `true` when finished or stopped.
+    pub fn step_steps(&mut self, max_steps_this_slice: usize) -> bool {
         if self.finished {
             return true;
         }
         let n = self.n;
-        let steps = self.guided_cfg.steps_per_restart.max(1);
+        let max_steps = self.guided_cfg.steps_per_restart.max(1);
         let t_start = self.guided_cfg.initial_temp.max(0.01);
         let t_end = self.guided_cfg.final_temp.max(0.005).min(t_start);
-        let cool_ratio = (t_end / t_start).powf(1.0 / (steps as f64));
-        let mut ran = 0usize;
+        let cool_ratio = (t_end / t_start).powf(1.0 / (max_steps as f64));
+        let mut steps_done = 0usize;
 
-        while self.next_restart < self.total_restarts && ran < max_restarts_this_slice {
-            let restart = self.next_restart;
-            self.next_restart += 1;
-            ran += 1;
+        while steps_done < max_steps_this_slice {
+            if self.active_restart.is_none() {
+                if self.next_restart >= self.total_restarts {
+                    break;
+                }
+                let restart = self.next_restart;
+                self.next_restart += 1;
 
-            // Alternate strict restarts with budget-aware hinge restarts when violation
-            // budgets allow >= 1 violation (V5).
-            let relax_budget = if self.has_violation_budget && restart % 2 == 1 {
-                Some((self.cfg.max_hmbc_violations, self.cfg.max_cosy_violations))
-            } else {
-                None
-            };
+                let relax_budget = if self.has_violation_budget && restart % 2 == 1 {
+                    Some((self.cfg.max_hmbc_violations, self.cfg.max_cosy_violations))
+                } else {
+                    None
+                };
 
-            let Some((mut adj, mut bos)) = build_initial_graph(
-                n,
-                self.total_bos,
-                &self.compiled.slots,
-                &self.link_bonus,
-                &mut self.rng,
-            ) else {
-                self.nodes_pruned += 1;
-                continue;
-            };
+                let Some((adj, bos)) = build_initial_graph(
+                    n,
+                    self.total_bos,
+                    &self.compiled.slots,
+                    &self.link_bonus,
+                    &mut self.rng,
+                ) else {
+                    self.nodes_pruned += 1;
+                    steps_done += 1;
+                    continue;
+                };
 
-            let mut cur_eval = evaluate_full_graph(
-                n,
-                &self.slot_colors,
-                &adj,
-                &bos,
-                &self.compiled.slots,
-                &self.compiled.links,
-                &self.compiled,
-                self.cfg.exclude_strained_cages,
-                relax_budget,
-                false,
-            );
-            let mut best_energy = cur_eval.energy;
-            let mut stall = 0usize;
-            let mut temp = t_start;
+                let cur_eval = evaluate_full_graph(
+                    n,
+                    &self.slot_colors,
+                    &adj,
+                    &bos,
+                    &self.compiled.slots,
+                    &self.compiled.links,
+                    &self.compiled,
+                    self.cfg.exclude_strained_cages,
+                    relax_budget,
+                    false,
+                );
+                let best_energy = cur_eval.energy;
+                self.active_restart = Some(ActiveRestartState {
+                    adj,
+                    bos,
+                    cur_eval,
+                    best_energy,
+                    stall: 0,
+                    temp: t_start,
+                    cool_ratio,
+                    step_in_restart: 0,
+                    max_steps,
+                    relax_budget,
+                });
+            }
 
-            for _step in 0..steps {
+            let mut state = self.active_restart.take().unwrap();
+            let mut restart_done = false;
+            while state.step_in_restart < state.max_steps && steps_done < max_steps_this_slice {
                 if let Some(flag) = &self.cfg.cancel {
                     if flag.load(Ordering::Relaxed) {
                         self.status = SearchStatus::Cancelled;
@@ -1244,67 +1293,77 @@ impl GuidedSearchSession {
                     }
                 }
 
+                state.step_in_restart += 1;
+                steps_done += 1;
                 self.nodes_explored += 1;
 
                 // Always evaluate true unrelaxed violation counts when recording into the pool.
-                let feasible = !cur_eval.hsqc_fail
-                    && cur_eval.frag_fail == 0
-                    && cur_eval.hmbc_viol <= self.cfg.max_hmbc_violations
-                    && cur_eval.cosy_viol <= self.cfg.max_cosy_violations
-                    && (!self.cfg.exclude_strained_cages || !graph_has_strained_cage(n, &adj));
+                let feasible = !state.cur_eval.hsqc_fail
+                    && state.cur_eval.frag_fail == 0
+                    && state.cur_eval.hmbc_viol <= self.cfg.max_hmbc_violations
+                    && state.cur_eval.cosy_viol <= self.cfg.max_cosy_violations
+                    && (!self.cfg.exclude_strained_cages
+                        || !graph_has_strained_cage(n, &state.adj));
                 if feasible {
-                    self.record_candidate(&adj, &bos, &cur_eval);
+                    self.record_candidate(&state.adj, &state.bos, &state.cur_eval);
                 }
 
                 let Some(deltas) = propose_move(
                     n,
-                    &mut adj,
-                    &mut bos,
+                    &mut state.adj,
+                    &mut state.bos,
                     &self.compiled.slots,
                     &self.compiled.links,
-                    &cur_eval.violated_links,
+                    &state.cur_eval.violated_links,
                     self.has_open_degree,
                     &mut self.rng,
                 ) else {
-                    temp *= cool_ratio;
+                    state.temp *= state.cool_ratio;
                     continue;
                 };
 
                 let next_eval = evaluate_full_graph(
                     n,
                     &self.slot_colors,
-                    &adj,
-                    &bos,
+                    &state.adj,
+                    &state.bos,
                     &self.compiled.slots,
                     &self.compiled.links,
                     &self.compiled,
                     self.cfg.exclude_strained_cages,
-                    relax_budget,
+                    state.relax_budget,
                     false,
                 );
-                let de = next_eval.energy - cur_eval.energy;
-                if de <= 0.0 || self.rng.next_f64() < (-de / temp).exp() {
-                    if next_eval.energy + 1e-9 < best_energy {
-                        best_energy = next_eval.energy;
-                        stall = 0;
+                let de = next_eval.energy - state.cur_eval.energy;
+                if de <= 0.0 || self.rng.next_f64() < (-de / state.temp).exp() {
+                    if next_eval.energy + 1e-9 < state.best_energy {
+                        state.best_energy = next_eval.energy;
+                        state.stall = 0;
                     } else {
-                        stall += 1;
+                        state.stall += 1;
                     }
-                    cur_eval = next_eval;
+                    state.cur_eval = next_eval;
                 } else {
-                    revert_deltas(n, &mut adj, &mut bos, &deltas);
-                    stall += 1;
+                    revert_deltas(n, &mut state.adj, &mut state.bos, &deltas);
+                    state.stall += 1;
                     self.nodes_pruned += 1;
                 }
 
-                temp *= cool_ratio;
-                if stall >= self.guided_cfg.stall_limit {
+                state.temp *= state.cool_ratio;
+                if state.stall >= self.guided_cfg.stall_limit {
+                    restart_done = true;
                     break;
                 }
             }
+            if state.step_in_restart >= state.max_steps {
+                restart_done = true;
+            }
+            if !restart_done {
+                self.active_restart = Some(state);
+            }
         }
 
-        if self.next_restart >= self.total_restarts {
+        if self.active_restart.is_none() && self.next_restart >= self.total_restarts {
             if self.evicted_any && self.status == SearchStatus::SearchBudgetCompleted {
                 self.status = SearchStatus::StoppedAtCandidateLimit;
             }
@@ -1312,6 +1371,27 @@ impl GuidedSearchSession {
             return true;
         }
         false
+    }
+
+    /// Advances the search by at most `max_restarts_this_slice` restarts.
+    /// Returns `true` when the session is complete or stopped at a limit/cancellation.
+    pub fn step_restarts(&mut self, max_restarts_this_slice: usize) -> bool {
+        if self.finished {
+            return true;
+        }
+        let target_restart = self
+            .next_restart
+            .saturating_add(max_restarts_this_slice)
+            .min(self.total_restarts);
+        while !self.finished {
+            if self.active_restart.is_none() && self.next_restart >= target_restart {
+                break;
+            }
+            if self.step_steps(usize::MAX) {
+                return true;
+            }
+        }
+        self.finished
     }
 
     fn record_candidate(&mut self, adj: &[u8], bos: &[u8], cur_eval: &GraphEval) {
@@ -1602,6 +1682,77 @@ pub fn generate_structures_auto(
     ))
 }
 
+/// Selects up to `cap` candidates from an arbitrarily large generated pool **by actual
+/// Phase 38 NMR evidence score** rather than canonical-key label order (U1).
+///
+/// When `observed` contains usable peaks and `structures.len() > cap`, every structure is
+/// scored with `validate_candidate_smiles -> simulate_candidate_spectra ->
+/// score_candidate_against_experiment` and sorted by `(total_cost, hmbc_v + cosy_v,
+/// canonical_key)` so raising `--gen-max-candidates` from `500` to `5000` never drops a
+/// better-fitting candidate behind an earlier canonical-key label.
+pub fn select_top_candidates_by_nmr(
+    structures: &[GeneratedStructure],
+    cap: usize,
+    observed: &ObservedSpectra,
+    validation_spec: Option<&CandidateValidationSpec>,
+    sim_cfg: &ForwardSimulationConfig,
+    score_cfg: &ScoringConfig,
+) -> Vec<String> {
+    if structures.is_empty() || cap == 0 {
+        return Vec::new();
+    }
+    if structures.len() <= cap || !observed.has_usable_peaks() {
+        let mut sorted = structures.to_vec();
+        sorted.sort_by(|a, b| {
+            (
+                a.hmbc_violations + a.cosy_violations,
+                a.hmbc_violations,
+                a.cosy_violations,
+                &a.canonical_key,
+            )
+                .cmp(&(
+                    b.hmbc_violations + b.cosy_violations,
+                    b.hmbc_violations,
+                    b.cosy_violations,
+                    &b.canonical_key,
+                ))
+        });
+        return sorted.into_iter().take(cap).map(|s| s.smiles).collect();
+    }
+
+    let mut scored: Vec<(f64, usize, usize, usize, &str, &str)> =
+        Vec::with_capacity(structures.len());
+    for s in structures {
+        let cost = match validate_candidate_smiles(&s.smiles, validation_spec) {
+            Ok(v) => match simulate_candidate_spectra(&v, sim_cfg, None) {
+                Ok(sim) => score_candidate_against_experiment(&v, &sim, observed, score_cfg)
+                    .map(|e| e.total_cost)
+                    .unwrap_or(f64::INFINITY),
+                Err(_) => f64::INFINITY,
+            },
+            Err(_) => f64::INFINITY,
+        };
+        let tot_v = s.hmbc_violations + s.cosy_violations;
+        scored.push((
+            cost,
+            tot_v,
+            s.hmbc_violations,
+            s.cosy_violations,
+            s.canonical_key.as_str(),
+            s.smiles.as_str(),
+        ));
+    }
+    scored.sort_by(|a, b| {
+        a.0.total_cmp(&b.0)
+            .then_with(|| (a.1, a.2, a.3, a.4).cmp(&(b.1, b.2, b.3, b.4)))
+    });
+    scored
+        .into_iter()
+        .take(cap)
+        .map(|(_, _, _, _, _, smi)| smi.to_string())
+        .collect()
+}
+
 /// Stage 4 closed-loop de novo elucidation:
 /// `generate (Stage 1/2/3) -> Phase 38 rank & next-2D suggestion -> optional regioisomer expansion & scaffold restart`.
 pub fn run_de_novo_elucidation(
@@ -1614,28 +1765,6 @@ pub fn run_de_novo_elucidation(
 ) -> Result<DeNovoElucidationResult, StructureGenError> {
     let (generation, used_guided_search) =
         generate_structures_auto(formula, constraints, gen_cfg, &de_novo_cfg.guided_config)?;
-
-    let mut ranked_input = generation.structures.clone();
-    ranked_input.sort_by(|a, b| {
-        (
-            a.hmbc_violations + a.cosy_violations,
-            a.hmbc_violations,
-            a.cosy_violations,
-            &a.canonical_key,
-        )
-            .cmp(&(
-                b.hmbc_violations + b.cosy_violations,
-                b.hmbc_violations,
-                b.cosy_violations,
-                &b.canonical_key,
-            ))
-    });
-    let cap = de_novo_cfg.max_rank_candidates.max(1);
-    let candidate_smiles: Vec<String> = ranked_input
-        .iter()
-        .take(cap)
-        .map(|s| s.smiles.clone())
-        .collect();
 
     let formula_str = formula.to_hill_string();
     let val_spec = CandidateValidationSpec {
@@ -1650,6 +1779,17 @@ pub fn run_de_novo_elucidation(
     };
     let score_cfg = ScoringConfig::default();
     let sug_cfg = SuggestionConfig::default();
+
+    // U1: score ALL generated candidates by actual Phase 38 NMR evidence before capping.
+    let cap = de_novo_cfg.max_rank_candidates.max(1);
+    let candidate_smiles = select_top_candidates_by_nmr(
+        &generation.structures,
+        cap,
+        observed,
+        Some(&val_spec),
+        &sim_cfg,
+        &score_cfg,
+    );
 
     let mut elucidation = run_elucidation_loop(
         &candidate_smiles,

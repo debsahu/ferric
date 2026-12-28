@@ -2503,6 +2503,135 @@ pub fn has_usable_observed_peaks(observed: &ObservedSpectra) -> bool {
     observed.has_usable_peaks()
 }
 
+/// Incremental, frame-sliceable elucidation loop session (U2) so desktop and WASM UIs
+/// can score candidates progressively with a live progress bar and instant Cancel returning
+/// partial ranked results.
+#[derive(Clone)]
+pub struct ElucidationLoopSession {
+    candidate_smiles: Vec<String>,
+    observed: ObservedSpectra,
+    validation_spec: Option<CandidateValidationSpec>,
+    sim_config: ForwardSimulationConfig,
+    score_config: ScoringConfig,
+    suggestion_config: SuggestionConfig,
+    through_space_by_smiles: Option<BTreeMap<String, Vec<ThroughSpaceContact>>>,
+    next_idx: usize,
+    rejected_candidates: Vec<RejectedCandidate>,
+    ranked_candidates: Vec<ElucidationCandidateScore>,
+    seen_canonical: BTreeSet<String>,
+}
+
+impl std::fmt::Debug for ElucidationLoopSession {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ElucidationLoopSession")
+            .field("progress", &(self.next_idx, self.candidate_smiles.len()))
+            .field("ranked", &self.ranked_candidates.len())
+            .field("rejected", &self.rejected_candidates.len())
+            .finish()
+    }
+}
+
+impl ElucidationLoopSession {
+    /// Initializes an incremental elucidation loop session after validating `observed`.
+    pub fn new(
+        candidate_smiles: &[String],
+        observed: &ObservedSpectra,
+        validation_spec: Option<&CandidateValidationSpec>,
+        sim_config: &ForwardSimulationConfig,
+        score_config: &ScoringConfig,
+        suggestion_config: &SuggestionConfig,
+        through_space_by_smiles: Option<&BTreeMap<String, Vec<ThroughSpaceContact>>>,
+    ) -> Result<Self, ElucidationError> {
+        validate_observed_spectra(observed)?;
+        Ok(Self {
+            candidate_smiles: candidate_smiles.to_vec(),
+            observed: observed.clone(),
+            validation_spec: validation_spec.cloned(),
+            sim_config: sim_config.clone(),
+            score_config: score_config.clone(),
+            suggestion_config: suggestion_config.clone(),
+            through_space_by_smiles: through_space_by_smiles.cloned(),
+            next_idx: 0,
+            rejected_candidates: Vec::new(),
+            ranked_candidates: Vec::new(),
+            seen_canonical: BTreeSet::new(),
+        })
+    }
+
+    /// Returns `(candidates_processed, total_candidates, valid_ranked_so_far)`.
+    pub fn progress(&self) -> (usize, usize, usize) {
+        (
+            self.next_idx,
+            self.candidate_smiles.len(),
+            self.ranked_candidates.len(),
+        )
+    }
+
+    /// Scores up to `max_candidates_this_slice` candidates. Returns `true` when finished.
+    pub fn step(&mut self, max_candidates_this_slice: usize) -> Result<bool, ElucidationError> {
+        let mut ran = 0usize;
+        while self.next_idx < self.candidate_smiles.len() && ran < max_candidates_this_slice {
+            let raw = self.candidate_smiles[self.next_idx].clone();
+            self.next_idx += 1;
+            ran += 1;
+            let validated = match validate_candidate_smiles(&raw, self.validation_spec.as_ref()) {
+                Ok(v) => v,
+                Err(e) => {
+                    self.rejected_candidates.push(RejectedCandidate {
+                        smiles: raw,
+                        error_code: e.code().to_string(),
+                        reason: e.to_string(),
+                    });
+                    continue;
+                }
+            };
+            if !self
+                .seen_canonical
+                .insert(validated.canonical_smiles.clone())
+            {
+                continue;
+            }
+            let contacts = self.through_space_by_smiles.as_ref().and_then(|map| {
+                map.get(raw.as_str())
+                    .or_else(|| map.get(validated.canonical_smiles.as_str()))
+                    .map(Vec::as_slice)
+            });
+            let simulated = simulate_candidate_spectra(&validated, &self.sim_config, contacts)?;
+            let scored = score_candidate_against_experiment(
+                &validated,
+                &simulated,
+                &self.observed,
+                &self.score_config,
+            )?;
+            self.ranked_candidates.push(scored);
+        }
+        Ok(self.next_idx >= self.candidate_smiles.len())
+    }
+
+    /// Materializes normalized posteriors, next-2D suggestions, and summary over the
+    /// candidates processed so far (safe to call mid-run for partial/cancelled results).
+    pub fn finalize_snapshot(&self) -> Result<ElucidationSessionResult, ElucidationError> {
+        finalize_elucidation_session(
+            self.ranked_candidates.clone(),
+            self.rejected_candidates.clone(),
+            &self.observed,
+            &self.score_config,
+            &self.suggestion_config,
+        )
+    }
+
+    /// Consumes the session and produces the final [`ElucidationSessionResult`].
+    pub fn finish(self) -> Result<ElucidationSessionResult, ElucidationError> {
+        finalize_elucidation_session(
+            self.ranked_candidates,
+            self.rejected_candidates,
+            &self.observed,
+            &self.score_config,
+            &self.suggestion_config,
+        )
+    }
+}
+
 /// Run one full `validate -> simulate -> score -> rank -> suggest_next_2d_experiments` cycle.
 pub fn run_elucidation_loop(
     candidate_smiles: &[String],
@@ -2513,37 +2642,26 @@ pub fn run_elucidation_loop(
     suggestion_config: &SuggestionConfig,
     through_space_by_smiles: Option<&BTreeMap<String, Vec<ThroughSpaceContact>>>,
 ) -> Result<ElucidationSessionResult, ElucidationError> {
-    validate_observed_spectra(observed)?;
-    let mut rejected_candidates = Vec::new();
-    let mut ranked_candidates = Vec::new();
-    let mut seen_canonical: BTreeSet<String> = BTreeSet::new();
+    let mut sess = ElucidationLoopSession::new(
+        candidate_smiles,
+        observed,
+        validation_spec,
+        sim_config,
+        score_config,
+        suggestion_config,
+        through_space_by_smiles,
+    )?;
+    sess.step(usize::MAX)?;
+    sess.finish()
+}
 
-    for raw in candidate_smiles {
-        let validated = match validate_candidate_smiles(raw, validation_spec) {
-            Ok(v) => v,
-            Err(e) => {
-                rejected_candidates.push(RejectedCandidate {
-                    smiles: raw.clone(),
-                    error_code: e.code().to_string(),
-                    reason: e.to_string(),
-                });
-                continue;
-            }
-        };
-        if !seen_canonical.insert(validated.canonical_smiles.clone()) {
-            continue;
-        }
-        let contacts = through_space_by_smiles.and_then(|map| {
-            map.get(raw.as_str())
-                .or_else(|| map.get(validated.canonical_smiles.as_str()))
-                .map(Vec::as_slice)
-        });
-        let simulated = simulate_candidate_spectra(&validated, sim_config, contacts)?;
-        let scored =
-            score_candidate_against_experiment(&validated, &simulated, observed, score_config)?;
-        ranked_candidates.push(scored);
-    }
-
+fn finalize_elucidation_session(
+    mut ranked_candidates: Vec<ElucidationCandidateScore>,
+    rejected_candidates: Vec<RejectedCandidate>,
+    observed: &ObservedSpectra,
+    score_config: &ScoringConfig,
+    suggestion_config: &SuggestionConfig,
+) -> Result<ElucidationSessionResult, ElucidationError> {
     normalize_candidate_posteriors(&mut ranked_candidates, score_config.beta)?;
     let acquired_experiments = observed.acquired_experiments();
     let suggestions =
