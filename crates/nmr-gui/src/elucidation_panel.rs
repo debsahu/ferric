@@ -194,7 +194,9 @@ pub struct ElucidationPanelState {
     pub gen_session: Option<std::sync::Arc<std::sync::Mutex<GuidedSearchSession>>>,
     /// Incremental frame-sliced ranking session for Tab 1 (U2).
     pub loop_session: Option<ElucidationLoopSession>,
-    /// Snapshot of all Tab 1 ranking inputs from the last completed ranking (W3/X1 stale marker).
+    /// Launch-time snapshot captured when `loop_session` started (Y1).
+    pub loop_launch_snapshot: Option<String>,
+    /// Snapshot of all Tab 1 ranking inputs from the last completed ranking (W3/X1/Y1 stale marker).
     pub loop_input_snapshot: Option<String>,
     pub status_message: String,
 }
@@ -249,6 +251,7 @@ impl ElucidationPanelState {
             gen_snapshot: None,
             gen_session: None,
             loop_session: None,
+            loop_launch_snapshot: None,
             loop_input_snapshot: None,
             status_message: "Elucidation Studio ready (synthetic demos loaded).".to_string(),
         };
@@ -286,6 +289,9 @@ impl ElucidationPanelState {
     pub fn start_loop_session(&mut self) -> Result<(), String> {
         self.loop_error = None;
         self.loop_session = None;
+        // Y1: capture all ranking inputs at launch so any mid-run edit flags the result stale.
+        let launch_snapshot = current_loop_snapshot(self);
+        self.loop_launch_snapshot = None;
         let matches_preset = self.preset_snapshot.as_ref().is_some_and(|(c, h, c13)| {
             c == &self.candidates_text && h == &self.h1_shifts_text && c13 == &self.c13_shifts_text
         });
@@ -347,15 +353,19 @@ impl ElucidationPanelState {
             msg
         })?;
         self.loop_session = Some(sess);
+        self.loop_launch_snapshot = Some(launch_snapshot);
         self.status_message = format!("Scoring {} candidate(s)...", candidates.len());
         Ok(())
     }
 
-    /// Commits a completed or partial-cancelled [`ElucidationSessionResult`] to panel state.
+    /// Commits a completed or partial-cancelled [`ElucidationSessionResult`] to panel state
+    /// using the snapshot captured at *launch* time (`launch_snapshot`) so edits made mid-run
+    /// properly mark the finished/cancelled result stale (Y1).
     pub fn apply_loop_result(
         &mut self,
         exp_opt: Option<IsomerExpansionResult>,
         res: ElucidationSessionResult,
+        launch_snapshot: Option<String>,
     ) {
         let critique = diagnose_elucidation_residuals(&res);
         let top_smi = res
@@ -382,7 +392,8 @@ impl ElucidationPanelState {
         self.residual_critique = Some(critique);
         self.session_result = Some(res);
         self.evidence_json = json;
-        self.loop_input_snapshot = Some(current_loop_snapshot(self));
+        self.loop_input_snapshot =
+            Some(launch_snapshot.unwrap_or_else(|| current_loop_snapshot(self)));
     }
 
     /// Returns `true` when a Tab 1 ranking is displayed and any input it consumes
@@ -400,6 +411,7 @@ impl ElucidationPanelState {
     /// Clears stale results and `EvidenceGraph` JSON on any error.
     pub fn run_loop(&mut self) {
         self.loop_error = None;
+        let launch_snapshot = current_loop_snapshot(self);
         let matches_preset = self.preset_snapshot.as_ref().is_some_and(|(c, h, c13)| {
             c == &self.candidates_text && h == &self.h1_shifts_text && c13 == &self.c13_shifts_text
         });
@@ -508,7 +520,7 @@ impl ElucidationPanelState {
                 self.residual_critique = Some(critique);
                 self.session_result = Some(res);
                 self.evidence_json = json;
-                self.loop_input_snapshot = Some(current_loop_snapshot(self));
+                self.loop_input_snapshot = Some(launch_snapshot);
             }
             Err(e) => {
                 self.session_result = None;
@@ -1240,7 +1252,8 @@ fn render_loop_tab(
         match sess.step(1) {
             Ok(true) => match sess.finish() {
                 Ok(res) => {
-                    state.apply_loop_result(None, res);
+                    let launch_snap = state.loop_launch_snapshot.take();
+                    state.apply_loop_result(None, res, launch_snap);
                     if let Some(r) = &state.session_result {
                         actions.push(ElucidationAction::RanElucidationLoop {
                             ranked: r.ranked_candidates.len(),
@@ -1249,6 +1262,7 @@ fn render_loop_tab(
                     }
                 }
                 Err(e) => {
+                    state.loop_launch_snapshot = None;
                     state.loop_error = Some(format!("{} (elucidation aborted): {e}", e.code()));
                 }
             },
@@ -1258,6 +1272,7 @@ fn render_loop_tab(
                 ui.ctx().request_repaint();
             }
             Err(e) => {
+                state.loop_launch_snapshot = None;
                 state.loop_error = Some(format!("{} (elucidation aborted): {e}", e.code()));
             }
         }
@@ -1329,9 +1344,10 @@ fn render_loop_tab(
             .clicked()
         {
             if let Some(sess) = state.loop_session.take() {
+                let launch_snap = state.loop_launch_snapshot.take();
                 if let Ok(partial) = sess.finalize_snapshot() {
                     let n = partial.ranked_candidates.len();
-                    state.apply_loop_result(None, partial);
+                    state.apply_loop_result(None, partial, launch_snap);
                     state.status_message =
                         format!("Elucidation cancelled; showing {n} partial ranked candidate(s).");
                 }
@@ -3075,6 +3091,40 @@ mod tests {
         assert!(
             state.is_loop_ranking_stale(),
             "editing candidates must mark stale"
+        );
+    }
+
+    #[test]
+    fn y1_mid_run_edit_marks_finished_and_cancelled_results_stale() {
+        // Case A: frame-sliced run finishes after mid-run edit to 1H shifts -> must be stale.
+        let mut state = ElucidationPanelState::new();
+        state.active_tab = ElucidationTab::Loop;
+        state.candidates_text = "CCO\nCOC\nCCC".to_string();
+        state.start_loop_session().unwrap();
+        let mut sess = state.loop_session.take().unwrap();
+        assert!(!sess.step(1).unwrap());
+        // Mutate observed 1H shifts mid-run.
+        state.h1_shifts_text.push_str(", 9.8");
+        while !sess.step(1).unwrap() {}
+        let res = sess.finish().unwrap();
+        let launch_snap = state.loop_launch_snapshot.take();
+        state.apply_loop_result(None, res, launch_snap);
+        assert!(
+            state.is_loop_ranking_stale(),
+            "Y1: completed frame-sliced run must be flagged stale after mid-run edit"
+        );
+
+        // Case B: frame-sliced run cancelled after mid-run edit -> partial result must be stale.
+        state.start_loop_session().unwrap();
+        let mut sess2 = state.loop_session.take().unwrap();
+        assert!(!sess2.step(1).unwrap());
+        state.c13_shifts_text.push_str(", 200.5");
+        let partial = sess2.finalize_snapshot().unwrap();
+        let launch_snap2 = state.loop_launch_snapshot.take();
+        state.apply_loop_result(None, partial, launch_snap2);
+        assert!(
+            state.is_loop_ranking_stale(),
+            "Y1: cancelled partial result must be flagged stale after mid-run edit"
         );
     }
 }

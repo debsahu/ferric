@@ -444,12 +444,21 @@ fn format_elucidate_text(out_obj: &ElucidateCliOutput) -> String {
         if let Some(msg) = trunc_msg {
             let _ = writeln!(out, "  WARNING (cap):    {msg}");
         }
-        // N2: make evidence-based candidate capping visible in text output.
+        // N2/N4: make evidence-based candidate capping and filtering unambiguously visible.
+        let ranked_len = s.ranked_candidates.len();
         if gen.generated_count > gen.passed_to_ranking {
-            let dropped = gen.generated_count - gen.passed_to_ranking;
+            let set_aside = gen.generated_count - gen.passed_to_ranking;
+            let filtered = gen.passed_to_ranking.saturating_sub(ranked_len);
             let _ = writeln!(
                 out,
-                "  NOTE:             {} generated; {} top NMR-evidence candidates passed to ranking ({dropped} set aside).",
+                "  NOTE:             {} generated; {} top NMR-evidence candidates scored, {ranked_len} ranked ({set_aside} set aside, {filtered} filtered).",
+                gen.generated_count, gen.passed_to_ranking
+            );
+        } else if ranked_len < gen.passed_to_ranking {
+            let filtered = gen.passed_to_ranking - ranked_len;
+            let _ = writeln!(
+                out,
+                "  NOTE:             {} generated; {} passed to scoring, {ranked_len} ranked ({filtered} filtered).",
                 gen.generated_count, gen.passed_to_ranking
             );
         }

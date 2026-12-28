@@ -331,10 +331,9 @@ fn x2_elucidate_gen_max_candidates_bounds_check() {
         &stdout[..stdout.len().min(900)]
     );
     assert!(
-        stdout.contains(
-            "550 generated; 500 top NMR-evidence candidates passed to ranking (50 set aside)."
-        ),
-        "expected N2 note, got:\n{}",
+        stdout.contains("550 generated; 500 top NMR-evidence candidates scored,")
+            && stdout.contains("50 set aside"),
+        "expected N2/N4 note, got:\n{}",
         &stdout[..stdout.len().min(900)]
     );
 }
