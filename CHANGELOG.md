@@ -4,6 +4,32 @@ All notable architectural changes, algorithm milestones, and verified benchmark 
 
 ---
 
+## [0.27.0]: 2026-12-28
+
+### De Novo Structure Generator (Phase 39) & `¹⁵N` ZZ-Exchange Spectroscopy (Spec 32)
+
+- **De Novo Structure Generator (`phase39_structure_generator`, `fe3de9d`, R11 `commit=GO, release=GO`):**
+  - Added clean-room Stage 1 exhaustive + Stage 2 constraint-propagating + Stage 3 Faulon guided simulated annealing + Stage 4 elucidation bridge (`crates/nmr-core/src/chem_analyt/structure_gen.rs`, `structure_gen_guided.rs`).
+  - Exposed across CLI (`ferric generate`, `ferric elucidate --generate`), MCP (`generate_structures`), Python (`ferric_nmr.generate_structures`), and GUI Tab 4 (`crates/nmr-gui/src/elucidation_panel.rs`).
+  - Unified `500` default / `1..=5000` candidate cap across all surfaces with identical truncation wording, canonical output SMILES, supplied-first 512 ranking pool (`supplied_count`/`supplied_dropped`, `WARNING (cap):`, always-visible `NOTE:`), and Tab 1 launch-time full-input stale snapshot with cancel-in-flight on preset/handoff.
+  - Verified benchmark: `11/12` top-1 with `0` silent wrong; honest `1× 4J` recovery table documented in Manual Ch. 14 (`docs/manual/14-structure-elucidation-and-heteronuclei.md`).
+  - Non-blocking notes tracked: invalid supplied candidates still consume priority pool slots ahead of generated ones; hard error (>512) without `--generate` vs warn-and-drop with `--generate`; frame-sliced Tab 1 run only advances while Tab 1 is rendered.
+- **`¹⁵N` ZZ-Exchange Spectroscopy (`zz_exchange_spectroscopy`, `002f411`, R8 `commit=GO, release=GO`):**
+  - Added Bloch–McConnell 2-state ZZ-exchange kinetics engine (`crates/nmr-core/src/zz_exchange.rs`) with 2-state product default, TROSY 4-op exact product-only gauge, and Miloushev `X(T)` composite ratio fit.
+  - Enforced physical `D >= 2*sqrt(P_lo95)` bounds (interior lower-CI clamp with warning; one-sided boundary statement with no numeric upper limit or ±SE at the bound). Across 3,000 Monte-Carlo fits: `0` cases below `2*sqrt(P_lo95)` or `<= 0`, degenerate coverage `204/206` (noise 0.003) and `198/198` (noise 0.008).
+  - Exposed across CLI (`ferric zz-exchange`), MCP (`fit_zz_exchange`, `simulate_zz_exchange`, uniform `results[i].warnings`), Python (`crates/nmr-py/src/zz_exchange_py.rs`), GUI (`crates/nmr-gui/src/zz_exchange_panel.rs` with `Auto / Log10 / Linear` `X(T)` plot scale), and Manual Ch. 16 (`docs/manual/16-zz-exchange-spectroscopy.md`).
+  - **Caveats:** Synthetic-only validation (HoxD9 real-data validation deferred per maintainer decision); Miloushev product CI undercovers under heavy noise (prefer the 2-state product fit when the noisy-`X(T)` warning fires); printed `± SE` does not reconcile directly with a clamped lower CI bound.
+- **Review & Verified Release Gates:**
+  - `docs/specs/03-assignment.md`: **`0`-byte diff**.
+  - MCP tool counts merged cleanly: **`38` total / `32` read-only** (`mcp_tests.rs`, `mcp_cli_tests.rs`).
+  - Release `--workspace` (`nmr-gpu` run alone): **`171 suites, 2,039 passed, 0 failed, 13 ignored`** (`ws`: `155 suites, 1,970 passed, 0 failed, 11 ignored`; `nmr-gpu`: `16 suites, 69 passed, 0 failed, 2 ignored`).
+  - `nmr-py` `0.27.0` wheel (`uv run --no-project` Python 3.13): **`23 passed, 0 failed`** (`4` expected warnings).
+  - `fmt`, native/`wasm32` (default & `--no-default-features`) `clippy -D warnings` (incl. two `rustc 1.97.1` `needless_range_loop` fixes), manual (`17` pages, `259` sections, `439` links, `sha256=30615fa68bb99694`), and CLI flags (`1,738` mentions, `62` constants, `51` docs, `55` subcommands) all exit `0`.
+  - Ubiquitin 5-seed `--realistic`: `WebGPU (Apple M5 Pro, Metal)` `acc=88.4%`, `rec=70.2%`, `HC_prec=95.8% (181/189)`, `8.350 s`.
+  - `CISD3` (`BMRB 51439`) 5-seed (raw Bruker FIDs): `standard` WebGPU `58.8% (94/160)` (`rec=36.9%`, `HC_prec=96.6% [57/59]`, `4.7 s`), `standard` CPU `62.5% (100/160)` (`rec=39.2%`, `HC_prec=92.9% [52/56]`, `2.6 s`), `evo-graph` CPU `64.4% (103/160)` (`rec=40.4%`, `HC_prec=100.0% [59/59]`, `2.9 s`).
+
+---
+
 ## [0.26.0]: 2026-12-27
 
 ### Closed-Loop Structure Elucidation & First-Principles 1D NMR Physics (Phase 38 + `p38_1d_nmr_physics`)

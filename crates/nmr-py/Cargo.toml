@@ -1,6 +1,6 @@
 [package]
 name = "nmr-py"
-version = "0.26.0"
+version = "0.27.0"
 edition = "2021"
 license = "MIT"
 authors = ["Debashish Sahu <debashish.sahu@gmail.com>", "Antigravity <noreply@google.com>"]
