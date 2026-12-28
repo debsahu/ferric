@@ -192,11 +192,16 @@ fn parse_temp_table(text: &str) -> Result<(Vec<TempRateDatum>, Vec<String>), Str
                     }
                 } else {
                     return Err(format!(
-                        "unrecognized temperature column header '{}' (expected T_K or T_C)",
+                        "unrecognized temperature column header '{}' (accepted: T_K, temp_k, K, kelvin, temperature_k, T_C, temp_c, C, celsius, temperature_c, degC; unitless: T, temp, temperature)",
                         cols[0]
                     ));
                 }
                 continue;
+            } else {
+                warnings.push(
+                    "headerless temperature table detected; assuming temperatures are in Kelvin (add explicit 'T_K' or 'T_C' header)"
+                        .to_string(),
+                );
             }
         }
         if cols.len() < 2 {
@@ -357,14 +362,34 @@ fn render_miloushev_text(
         "Residue {} | Miloushev X(T) | identifiability={:?} | assumption=[composite_ratio(eta cancels identically)]",
         r.residue, r.identifiability
     )];
+    let d_str = if r.d_at_lower_bound {
+        if let Some(d_up) = r.d_upper_95_s_inv {
+            format!(
+                "D <= {} s^-1 (one-sided 95% profile upper limit, lower bound {} s^-1, Δchi2=2.706)",
+                fmt_sig(d_up),
+                fmt_sig(r.effective_d_s_inv.ci95_lo)
+            )
+        } else {
+            format!(
+                "D at lower bound {} s^-1 (upper limit undetermined)",
+                fmt_sig(r.effective_d_s_inv.value)
+            )
+        }
+    } else {
+        format!(
+            "D={} ± {} s^-1 [95% CI: {}, {}]",
+            fmt_sig(r.effective_d_s_inv.value),
+            fmt_sig(r.effective_d_s_inv.std_err),
+            fmt_sig(r.effective_d_s_inv.ci95_lo),
+            fmt_sig(r.effective_d_s_inv.ci95_hi)
+        )
+    };
     blk.push(format!(
-        "  k_AB*k_BA={} ± {} s^-2 [95% CI: {}, {}], D={} ± {} s^-1",
+        "  k_AB*k_BA={} ± {} s^-2 [95% CI: {}, {}], {d_str}",
         fmt_sig(r.product_rate_s2.value),
         fmt_sig(r.product_rate_s2.std_err),
         fmt_sig(r.product_rate_s2.ci95_lo),
         fmt_sig(r.product_rate_s2.ci95_hi),
-        fmt_sig(r.effective_d_s_inv.value),
-        fmt_sig(r.effective_d_s_inv.std_err),
     ));
     if let (Some(kab), Some(kba)) = (r.k_ab_from_pop, r.k_ba_from_pop) {
         blk.push(format!(
@@ -439,6 +464,7 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
     let mut mc_reps = 200usize;
     let mut seed = 2026_0032_u64;
     let mut alpha = 0.05_f64;
+    let mut alpha_given = false;
     let mut json_out = false;
     let mut out_path: Option<String> = None;
     let mut planes_arg: Option<String> = None;
@@ -508,6 +534,7 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                     return Err(format!("--alpha must be finite and in (0, 1), got {v}"));
                 }
                 alpha = v;
+                alpha_given = true;
             }
             "--json" => json_out = true,
             "--out" | "-o" => out_path = Some(next_arg(rest, &mut i, "--out")?.to_string()),
@@ -559,6 +586,17 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
 
     match sub {
         "fit" => {
+            let is_miloushev = matches!(model.as_str(), "miloushev" | "x");
+            let is_trosy = matches!(model.as_str(), "trosy-4op" | "trosy" | "4op");
+            if !is_miloushev && pb_over_pa.is_some() {
+                return Err("--pb-over-pa is only valid with --model miloushev".to_string());
+            }
+            if !is_trosy && per_state {
+                return Err("--per-state is only valid with --model trosy-4op".to_string());
+            }
+            if alpha_given {
+                return Err("--alpha is only valid with 'global'".to_string());
+            }
             let path = table_path.ok_or_else(|| "fit requires --table <path>".to_string())?;
             let text =
                 fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
@@ -626,6 +664,17 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                     "unknown --model '{model}' (expected two-state|trosy-4op|miloushev)"
                 ));
             }
+            let is_miloushev = matches!(model.as_str(), "miloushev" | "x");
+            let is_trosy = matches!(model.as_str(), "trosy-4op" | "trosy" | "4op");
+            if !is_miloushev && pb_over_pa.is_some() {
+                return Err("--pb-over-pa is only valid with --model miloushev".to_string());
+            }
+            if !is_trosy && per_state {
+                return Err("--per-state is only valid with --model trosy-4op".to_string());
+            }
+            if alpha_given {
+                return Err("--alpha is only valid with 'global'".to_string());
+            }
             let plane_paths: Vec<String> = planes_arg
                 .ok_or_else(|| "fit-planes requires --planes p1,p2,...".to_string())?
                 .split(',')
@@ -687,13 +736,36 @@ pub fn run_zz_exchange_cli(args: &[String]) -> Result<(), String> {
                     "global fit currently supports only --model two-state (got '{model}')"
                 ));
             }
+            if per_state {
+                return Err("--per-state is not supported by 'global' (2-state only)".to_string());
+            }
+            if pb_over_pa.is_some() {
+                return Err(
+                    "--pb-over-pa is not supported by 'global' (Miloushev only)".to_string()
+                );
+            }
             let path = table_path.ok_or_else(|| "global requires --table <path>".to_string())?;
             let text =
                 fs::read_to_string(&path).map_err(|e| format!("failed to read '{path}': {e}"))?;
             let (all_ds, parser_warnings) =
                 parse_zz_intensity_table_with_warnings(&text, "RES1", seq)?;
             let datasets: Vec<ZzResidueDataset> = if let Some(ref res_filter) = residue_arg {
-                let want: Vec<&str> = res_filter.split(',').map(str::trim).collect();
+                let want: Vec<&str> = res_filter
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let missing: Vec<&str> = want
+                    .iter()
+                    .copied()
+                    .filter(|w| !all_ds.iter().any(|d| d.residue == *w))
+                    .collect();
+                if !missing.is_empty() {
+                    return Err(format!(
+                        "residue(s) not found in '{path}': {}",
+                        missing.join(", ")
+                    ));
+                }
                 let filt: Vec<_> = all_ds
                     .into_iter()
                     .filter(|d| want.contains(&d.residue.as_str()))
@@ -923,6 +995,91 @@ GOOD,0.90,0.10,0.04,0.068,0.065,0.002
         assert_eq!(v["results"].as_array().unwrap().len(), 1);
         assert_eq!(v["errors"].as_array().unwrap().len(), 1);
         assert_eq!(v["errors"][0]["residue"], "BAD");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cli_zz_exchange_y6_rejects_ignored_flags_and_missing_global_residue() {
+        let dir = std::env::temp_dir().join(format!("ferric_zz_y6_{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let p = dir.join("two_res.csv");
+        let csv = "\
+residue,t_mix_s,I_AA,I_BB,I_AB,I_BA,sigma
+G9,0.02,0.72,0.24,0.015,0.015,0.002
+G9,0.08,0.61,0.20,0.050,0.048,0.002
+G9,0.20,0.45,0.15,0.090,0.088,0.002
+G9,0.45,0.26,0.09,0.105,0.102,0.002
+G9,0.90,0.10,0.04,0.068,0.065,0.002
+L10,0.02,0.72,0.24,0.015,0.015,0.002
+L10,0.08,0.61,0.20,0.050,0.048,0.002
+L10,0.20,0.45,0.15,0.090,0.088,0.002
+L10,0.45,0.26,0.09,0.105,0.102,0.002
+L10,0.90,0.10,0.04,0.068,0.065,0.002
+";
+        fs::write(&p, csv).unwrap();
+        let ps = p.to_string_lossy().to_string();
+
+        // fit rejects --pb-over-pa on non-miloushev, --per-state on non-trosy, --alpha on fit.
+        assert!(run_zz_exchange_cli(&[
+            "fit".into(),
+            "--table".into(),
+            ps.clone(),
+            "--model".into(),
+            "two-state".into(),
+            "--pb-over-pa".into(),
+            "0.5".into(),
+        ])
+        .is_err());
+        assert!(run_zz_exchange_cli(&[
+            "fit".into(),
+            "--table".into(),
+            ps.clone(),
+            "--model".into(),
+            "two-state".into(),
+            "--per-state".into(),
+        ])
+        .is_err());
+        assert!(run_zz_exchange_cli(&[
+            "fit".into(),
+            "--table".into(),
+            ps.clone(),
+            "--alpha".into(),
+            "0.05".into(),
+        ])
+        .is_err());
+        // global rejects --per-state, --pb-over-pa, and any nonexistent residue in list.
+        assert!(run_zz_exchange_cli(&[
+            "global".into(),
+            "--table".into(),
+            ps.clone(),
+            "--per-state".into(),
+        ])
+        .is_err());
+        assert!(run_zz_exchange_cli(&[
+            "global".into(),
+            "--table".into(),
+            ps.clone(),
+            "--pb-over-pa".into(),
+            "0.5".into(),
+        ])
+        .is_err());
+        let miss_err = run_zz_exchange_cli(&[
+            "global".into(),
+            "--table".into(),
+            ps,
+            "--residue".into(),
+            "G9,Q1,L10".into(),
+        ])
+        .unwrap_err();
+        assert!(miss_err.contains("Q1"), "got: {miss_err}");
+
+        // Smaller #4 & #5: headerless temp table warns Kelvin; bad header lists accepted names.
+        let (pts, warns) = parse_temp_table("283.15,1.0,0.1\n293.15,2.0,0.1\n303.15,4.0,0.1\n")
+            .expect("headerless ok");
+        assert_eq!(pts.len(), 3);
+        assert!(warns.iter().any(|w| w.contains("headerless")));
+        let bad_h = parse_temp_table("foo,rate\n1,2\n").unwrap_err();
+        assert!(bad_h.contains("T_K") && bad_h.contains("T_C"));
         let _ = fs::remove_dir_all(&dir);
     }
 }

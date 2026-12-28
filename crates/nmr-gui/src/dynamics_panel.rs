@@ -2280,17 +2280,25 @@ impl DynamicsStudioPanel {
                     self.relaxation_records.iter().any(|r| r.s2.is_some())
                 }
                 QuantitativeTrack::ChemicalExchangeRex => {
-                    self.relaxation_records
-                        .iter()
-                        .any(|r| r.rex_s_inv.is_some())
-                        || !self.cpmg_series.is_empty()
+                    self.active_tab != DynamicsStudioTab::ZzExchange
+                        && (self
+                            .relaxation_records
+                            .iter()
+                            .any(|r| r.rex_s_inv.is_some())
+                            || !self.cpmg_series.is_empty())
                 }
                 QuantitativeTrack::LigandCsp => !self.csp_trajectories.is_empty(),
                 _ => false,
             };
+            let proj_hover = if self.active_tab == DynamicsStudioTab::ZzExchange {
+                "ZZ-Exchange rates are not projected onto 3D putty (avoids showing unrelated CEST/CPMG R_ex)"
+            } else {
+                "Project active quantitative dynamics/CSP metric onto 3D structure putty"
+            };
             if ui
                 .add_enabled(proj_avail, egui::Button::new("Project -> 3D Putty"))
-                .on_hover_text("Project active quantitative dynamics/CSP metric onto 3D structure putty")
+                .on_hover_text(proj_hover)
+                .on_disabled_hover_text(proj_hover)
                 .clicked()
             {
                 output.overlay_projection = self.build_overlay_projection(default_track);
@@ -5421,5 +5429,26 @@ mod tests {
         assert!(pml.contains("resi 114"));
         assert!(pml.contains("chain A"));
         assert!(pml.contains("maximum=0.4000"));
+    }
+
+    #[test]
+    fn test_y4_project_3d_putty_disabled_on_zz_exchange_tab() {
+        let mut panel = DynamicsStudioPanel::new();
+        let _ = panel.ensure_demo_exchange_and_csp(&[], &[]);
+        panel.active_tab = DynamicsStudioTab::ZzExchange;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let dyn_out = panel.show(ui);
+            assert!(
+                dyn_out.overlay_projection.is_none(),
+                "Y4: ZZ-Exchange tab must never project unrelated CEST/CPMG R_ex"
+            );
+        });
+        out.textures_delta.clear();
+        // Verify button text exists in rendered frame and is disabled (grayed / not clickable).
+        let saw_btn = out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text.contains("Project -> 3D Putty"))
+        });
+        assert!(saw_btn, "expected Project -> 3D Putty button to render");
     }
 }

@@ -2053,12 +2053,178 @@ pub struct MiloushevFitResult {
     pub rejected_count: usize,
     pub product_rate_s2: ZzParamEstimate,
     pub effective_d_s_inv: ZzParamEstimate,
+    /// `true` when `D` sits on its physical lower bound `2*sqrt(k_AB*k_BA)` and must be
+    /// interpreted as a one-sided 95% upper limit (`d_upper_95_s_inv`) rather than `D ± SE`.
+    #[serde(default)]
+    pub d_at_lower_bound: bool,
+    /// One-sided 95% profile-likelihood upper limit on `D` (`s^-1`, `Δchi2 = 2.7055`, i.e., 95%
+    /// one-sided) when `d_at_lower_bound` is `true` (or `None` when interior Gaussian SE is valid).
+    #[serde(default)]
+    pub d_upper_95_s_inv: Option<f64>,
     pub k_ab_from_pop: Option<f64>,
     pub k_ba_from_pop: Option<f64>,
     pub chi2: f64,
     pub dof: usize,
     pub converged: bool,
     pub warnings: Vec<String>,
+}
+
+/// 1D golden-section minimization of `f(x)` on `[lo, hi]`.
+fn golden_min_1d(mut lo: f64, mut hi: f64, iters: usize, f: impl Fn(f64) -> f64) -> (f64, f64) {
+    let phi = 0.5 * (5.0_f64.sqrt() - 1.0);
+    let mut c = hi - phi * (hi - lo);
+    let mut d = lo + phi * (hi - lo);
+    let mut fc = f(c);
+    let mut fd = f(d);
+    for _ in 0..iters {
+        if fc < fd {
+            hi = d;
+            d = c;
+            fd = fc;
+            c = hi - phi * (hi - lo);
+            fc = f(c);
+        } else {
+            lo = c;
+            c = d;
+            fc = fd;
+            d = lo + phi * (hi - lo);
+            fd = f(d);
+        }
+    }
+    if fc <= fd {
+        (c, fc)
+    } else {
+        (d, fd)
+    }
+}
+
+/// Compute exact profile-likelihood 95% interval for `product_rate_s2` (`Δchi2 = 3.8415`,
+/// two-sided 95%) and one-sided 95% upper limit for `D` (`Δchi2 = 2.7055`, one-sided 95%)
+/// over the physical region `D >= 2 * sqrt(P)` (`Y1`).
+fn miloushev_profile_bounds(
+    accepted_pts: &[(f64, f64, f64)],
+    prod_opt: f64,
+    chi2_min: f64,
+) -> (f64, f64, f64) {
+    let chi2_pd = |prod: f64, d: f64| -> f64 {
+        let mut s = 0.0;
+        for &(t, x_obs, x_err) in accepted_pts {
+            let r = (miloushev_x_from_product_and_d(prod, d, t) - x_obs) / x_err;
+            s += r * r;
+        }
+        s
+    };
+
+    // Profile chi2(P) = min_{extra >= 0} chi2(P, sqrt(4P + extra^2)).
+    let prof_p = |lnp: f64| -> f64 {
+        let p = lnp.clamp(-18.0, 12.0).exp();
+        let d_min = 2.0 * p.sqrt();
+        let c0 = chi2_pd(p, d_min);
+        // Coarse scan over extra in [0, max(12, 6*d_min)] to avoid local traps, then refine.
+        let e_max = (6.0 * d_min).max(12.0);
+        let mut best_e = 0.0;
+        let mut best_c = c0;
+        for k in 1..=24 {
+            let frac = k as f64 / 24.0;
+            let e = e_max * frac * frac;
+            let c = chi2_pd(p, (4.0 * p + e * e).sqrt());
+            if c < best_c {
+                best_c = c;
+                best_e = e;
+            }
+        }
+        let step = (e_max * 0.15).max(0.25);
+        let lo = (best_e - step).max(0.0);
+        let hi = best_e + step;
+        let (_, cref) = golden_min_1d(lo, hi, 24, |e| chi2_pd(p, (4.0 * p + e * e).sqrt()));
+        best_c.min(cref).min(c0)
+    };
+
+    let lnp0 = prod_opt.max(1e-8).ln();
+    let target_p = chi2_min + 3.841_458_8;
+    let find_p_root = |dir: f64| -> f64 {
+        let mut lo = lnp0;
+        let mut hi = lnp0;
+        let mut step = 0.1;
+        for _ in 0..24 {
+            let cand = (hi + dir * step).clamp(-18.0, 12.0);
+            if prof_p(cand) >= target_p || (cand - hi).abs() < 1e-12 {
+                hi = cand;
+                break;
+            }
+            lo = cand;
+            hi = cand;
+            step *= 1.5;
+        }
+        let (mut a, mut b) = if dir > 0.0 { (lo, hi) } else { (hi, lo) };
+        for _ in 0..28 {
+            let mid = 0.5 * (a + b);
+            let over = prof_p(mid) >= target_p;
+            if (dir > 0.0 && over) || (dir < 0.0 && !over) {
+                b = mid;
+            } else {
+                a = mid;
+            }
+        }
+        (0.5 * (a + b)).exp()
+    };
+    let p_lo = find_p_root(-1.0);
+    let p_hi = find_p_root(1.0);
+
+    // Profile chi2(D) = min_{0 < P <= D^2 / 4} chi2(P, D).
+    let prof_d = |d: f64| -> f64 {
+        let lnp_max = (0.25 * d * d).max(1e-12).ln().min(12.0);
+        let lnp_min = (lnp0 - 6.0).max(-18.0).min(lnp_max - 1e-6);
+        let mut best_lnp = lnp_max;
+        let mut best_c = chi2_pd(lnp_max.exp(), d);
+        for k in 0..=24 {
+            let lnp = lnp_min + (lnp_max - lnp_min) * (k as f64 / 24.0);
+            let c = chi2_pd(lnp.exp(), d);
+            if c < best_c {
+                best_c = c;
+                best_lnp = lnp;
+            }
+        }
+        let half = ((lnp_max - lnp_min) / 12.0).max(0.1);
+        let (_, cref) = golden_min_1d(
+            (best_lnp - half).max(lnp_min),
+            (best_lnp + half).min(lnp_max),
+            24,
+            |lnp| chi2_pd(lnp.exp(), d),
+        );
+        best_c.min(cref)
+    };
+
+    let d0 = 2.0 * prod_opt.max(1e-8).sqrt();
+    let target_d = chi2_min + 2.705_543_5; // 95% one-sided (qchisq(0.90, df=1))
+    let mut lo = d0;
+    let mut hi = d0;
+    let mut step = (0.25 * d0).max(0.25);
+    let d_cap = (25.0 * d0).max(50.0);
+    for _ in 0..24 {
+        let cand = (hi + step).min(d_cap);
+        if prof_d(cand) >= target_d || (cand - hi).abs() < 1e-12 {
+            hi = cand;
+            break;
+        }
+        lo = cand;
+        hi = cand;
+        step *= 1.5;
+    }
+    let d_upper = if prof_d(hi) < target_d {
+        d_cap
+    } else {
+        for _ in 0..28 {
+            let mid = 0.5 * (lo + hi);
+            if prof_d(mid) >= target_d {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        0.5 * (lo + hi)
+    };
+    (p_lo, p_hi, d_upper)
 }
 
 pub fn fit_miloushev_composite_ratio(
@@ -2201,34 +2367,43 @@ pub fn fit_miloushev_composite_ratio(
             (v.is_finite() && v > 0.0).then(|| v.sqrt())
         })
         .unwrap_or(f64::NAN);
+    let mut prod_ci_lo = (prod - Z95 * se_prod).max(0.0);
+    let mut prod_ci_hi = prod + Z95 * se_prod;
+    let mut d_ci_lo = (d - Z95 * se_d).max(0.0);
+    let mut d_ci_hi = d + Z95 * se_d;
+    let mut d_at_lower_bound = false;
+    let mut d_upper_95_s_inv = None;
 
-    // Z7: When D sits at its lower limit 2*sqrt(prod) (extra -> 0) or 2x2 covariance fails,
-    // fix D = 2*sqrt(prod) and compute a valid finite 1-parameter SE for prod (never NaN).
-    if !se_prod.is_finite() || !se_d.is_finite() || extra <= 1.0e-3 {
-        let mut j0_sq = 0.0_f64;
-        let h = 1.0e-5_f64;
-        let lnp = prod.ln();
-        let pp = (lnp + h).exp();
-        let pm = (lnp - h).exp();
-        let dp = 2.0 * pp.sqrt();
-        let dm = 2.0 * pm.sqrt();
-        for &(t_mix_s, _, x_err) in &accepted_pts {
-            let fp = miloushev_x_from_product_and_d(pp, dp, t_mix_s);
-            let fm = miloushev_x_from_product_and_d(pm, dm, t_mix_s);
-            let deriv = ((fp - fm) / (2.0 * h)) / x_err;
-            j0_sq += deriv * deriv;
-        }
-        if j0_sq.is_finite() && j0_sq > 1.0e-24 {
-            let se_lnp = (1.0 / j0_sq).sqrt();
-            if !se_prod.is_finite() || extra <= 1.0e-3 {
-                se_prod = prod * se_lnp;
-                se_d = (2.0 * prod.sqrt()) * 0.5 * se_lnp;
-                warnings.push(
-                    "Boundary constraint: D reached lower bound 2*sqrt(k_AB*k_BA); product SE computed with D fixed at the bound"
-                        .to_string(),
-                );
-            }
-        }
+    // Y1: When D sits on its physical lower bound 2*sqrt(prod) or 2x2 covariance fails,
+    // profile chi2 over (P, D) instead of pretending D is fixed at the bound!
+    if !se_prod.is_finite() || !se_d.is_finite() || extra <= 1.0e-2 {
+        d_at_lower_bound = true;
+        let (p_lo, p_hi, d_up) = miloushev_profile_bounds(&accepted_pts, prod, chi2);
+        prod_ci_lo = p_lo;
+        prod_ci_hi = p_hi;
+        se_prod = ((p_hi - p_lo) / (2.0 * Z95)).max(1.0e-12);
+        d_ci_lo = 2.0 * prod.sqrt();
+        d_ci_hi = d_up;
+        se_d = 0.0;
+        d_upper_95_s_inv = Some(d_up);
+        warnings.push(format!(
+            "Boundary constraint: D reached lower bound 2*sqrt(k_AB*k_BA) = {:.4} s^-1; reported as one-sided 95% profile upper limit D <= {:.4} s^-1 (Δchi2 = 2.706) and product CI from (P, D) profile (Δchi2 = 3.841)",
+            d_ci_lo, d_up
+        ));
+    }
+
+    // Y1: Warn when X(T) points have large relative error (> 15% median).
+    let mut rel_errs: Vec<f64> = accepted_pts
+        .iter()
+        .map(|&(_, x_obs, x_err)| x_err / x_obs.abs().max(1.0e-12))
+        .collect();
+    rel_errs.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+    let med_rel_err = rel_errs[rel_errs.len() / 2];
+    if med_rel_err > 0.15 {
+        warnings.push(format!(
+            "Noisy X(T) points (median relative error = {:.0}% > 15%); composite ratio amplifies noise — prefer the 2-state product fit",
+            med_rel_err * 100.0
+        ));
     }
 
     let (identifiability, k_ab_from_pop, k_ba_from_pop) = match known_pb_over_pa {
@@ -2269,15 +2444,17 @@ pub fn fit_miloushev_composite_ratio(
         product_rate_s2: ZzParamEstimate {
             value: prod,
             std_err: se_prod,
-            ci95_lo: (prod - Z95 * se_prod).max(0.0),
-            ci95_hi: prod + Z95 * se_prod,
+            ci95_lo: prod_ci_lo,
+            ci95_hi: prod_ci_hi,
         },
         effective_d_s_inv: ZzParamEstimate {
             value: d,
             std_err: se_d,
-            ci95_lo: (d - Z95 * se_d).max(0.0),
-            ci95_hi: d + Z95 * se_d,
+            ci95_lo: d_ci_lo,
+            ci95_hi: d_ci_hi,
         },
+        d_at_lower_bound,
+        d_upper_95_s_inv,
         k_ab_from_pop,
         k_ba_from_pop,
         chi2,

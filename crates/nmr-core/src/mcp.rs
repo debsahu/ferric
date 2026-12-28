@@ -7720,6 +7720,7 @@ impl McpServer {
             },
         };
         let is_miloushev = matches!(model.as_str(), "miloushev" | "x");
+        let is_trosy = matches!(model.as_str(), "trosy-4op" | "trosy" | "4op");
         if !matches!(
             model.as_str(),
             "two-state" | "2state" | "farrow" | "trosy-4op" | "trosy" | "4op" | "miloushev" | "x"
@@ -7729,9 +7730,51 @@ impl McpServer {
                 "unsupported 'model' (expected two-state|trosy-4op|miloushev)",
             );
         }
-        let mut results = Vec::with_capacity(datasets.len());
+        // Y6: Reject silently ignored options.
+        if !is_miloushev && args.contains_key("known_pb_over_pa") {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "argument 'known_pb_over_pa' is only valid with model='miloushev'",
+            );
+        }
+        if !is_trosy && per_state {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "argument 'per_state' is only valid with model='trosy-4op'",
+            );
+        }
+        let filtered_datasets: Vec<_> =
+            if let Some(res_spec) = args.get("residue").and_then(Value::as_str) {
+                if datasets.len() > 1 {
+                    let want: Vec<&str> = res_spec
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let missing: Vec<&str> = want
+                        .iter()
+                        .copied()
+                        .filter(|w| !datasets.iter().any(|d| d.residue == *w))
+                        .collect();
+                    if !missing.is_empty() {
+                        return McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("residue(s) not found in table: {}", missing.join(", ")),
+                        );
+                    }
+                    datasets
+                        .into_iter()
+                        .filter(|d| want.contains(&d.residue.as_str()))
+                        .collect()
+                } else {
+                    datasets
+                }
+            } else {
+                datasets
+            };
+        let mut results = Vec::with_capacity(filtered_datasets.len());
         let mut errors = Vec::new();
-        for ds in &datasets {
+        for ds in &filtered_datasets {
             match model.as_str() {
                 "two-state" | "2state" | "farrow" => match fit_four_curve(ds, &cfg) {
                     Ok(r) => {
@@ -7842,7 +7885,39 @@ impl McpServer {
                 );
             }
         }
-        let g = match fit_global_shared_rates(&datasets, &cfg) {
+        let g_datasets: Vec<_> = if let Some(res_spec) = args.get("residue").and_then(Value::as_str)
+        {
+            let want: Vec<&str> = res_spec
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let missing: Vec<&str> = want
+                .iter()
+                .copied()
+                .filter(|w| !datasets.iter().any(|d| d.residue == *w))
+                .collect();
+            if !missing.is_empty() {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("residue(s) not found in table: {}", missing.join(", ")),
+                );
+            }
+            let filt: Vec<_> = datasets
+                .into_iter()
+                .filter(|d| want.contains(&d.residue.as_str()))
+                .collect();
+            if filt.len() < 2 {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'residue' filter must match at least 2 residues for global fit",
+                );
+            }
+            filt
+        } else {
+            datasets
+        };
+        let g = match fit_global_shared_rates(&g_datasets, &cfg) {
             Ok(v) => v,
             Err(e) => return McpCallToolResult::domain_error("fit_error", e),
         };
@@ -13071,7 +13146,7 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
                 "properties": {
                     "table_text": { "type": "string", "description": "Inline CSV/TSV ZZ-exchange intensity table." },
                     "path": { "type": "string", "description": "Sandboxed path to CSV/TSV intensity table." },
-                    "residue": { "type": "string", "description": "Default residue label." },
+                    "residue": { "type": "string", "description": "Default residue label for headerless tables, or comma-separated residue filter for multi-residue tables." },
                     "pulse_sequence": { "type": "string", "enum": ["conventional", "trosy"] },
                     "model": { "type": "string", "enum": ["two-state", "trosy-4op", "miloushev"] },
                     "eta_mode": { "type": "string", "enum": ["ratio", "fixed-ratio", "shared-r1", "unit"] },
@@ -13099,7 +13174,7 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
                 "properties": {
                     "table_text": { "type": "string" },
                     "path": { "type": "string" },
-                    "residue": { "type": "string" },
+                    "residue": { "type": "string", "description": "Optional comma-separated residue filter (all requested residues must exist; >= 2 required)." },
                     "pulse_sequence": { "type": "string", "enum": ["conventional", "trosy"] },
                     "model": { "type": "string", "enum": ["two-state"] },
                     "eta_mode": { "type": "string", "enum": ["ratio", "fixed-ratio", "shared-r1", "unit"] },
@@ -14917,5 +14992,74 @@ G1,1.30,0.05,0.02,0.042,0.040,0.002
             json!({ "table_text": good_table, "alpha": 1.5 }),
         );
         assert_eq!(g_bad_alpha["result"]["isError"], true);
+
+        // Y6: Reject silently ignored options and filter multi-residue tables by 'residue'.
+        let multi_table = format!(
+            "{good_table}\
+L10,0.02,0.72,0.24,0.015,0.015,0.002
+L10,0.08,0.61,0.20,0.050,0.048,0.002
+L10,0.20,0.45,0.15,0.090,0.088,0.002
+L10,0.45,0.26,0.09,0.105,0.102,0.002
+L10,0.90,0.10,0.04,0.068,0.065,0.002
+L10,1.30,0.05,0.02,0.042,0.040,0.002
+"
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_fit",
+                json!({ "table_text": multi_table, "model": "two-state", "known_pb_over_pa": 0.5 })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_fit",
+                json!({ "table_text": multi_table, "model": "two-state", "per_state": true })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_global",
+                json!({ "table_text": multi_table, "per_state": true })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_global",
+                json!({ "table_text": multi_table, "known_pb_over_pa": 0.5 })
+            )["result"]["isError"],
+            true
+        );
+        // Filter multi-residue fit strictly to G1.
+        let filt = call_tool(
+            &mut server,
+            "zz_exchange_fit",
+            json!({ "table_text": multi_table, "residue": "G1", "mc_replicates": 0 }),
+        );
+        assert_ne!(filt["result"]["isError"], true, "{filt}");
+        assert_eq!(
+            filt["result"]["structuredContent"]["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            filt["result"]["structuredContent"]["results"][0]["residue"],
+            "G1"
+        );
+        // Missing residue in global filter fails explicitly.
+        let g_miss = call_tool(
+            &mut server,
+            "zz_exchange_global",
+            json!({ "table_text": multi_table, "residue": "G1,NOPE,L10" }),
+        );
+        assert_eq!(g_miss["result"]["isError"], true);
     }
 }

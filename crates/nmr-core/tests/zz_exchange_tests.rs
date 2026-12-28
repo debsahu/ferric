@@ -1417,3 +1417,113 @@ fn z8_trosy_small_rho_hh_boundary_se_scaling_1e9_and_per_state_warning() {
         fps.warnings
     );
 }
+
+#[test]
+fn y1_miloushev_profile_upper_limit_covers_true_d_above_bound() {
+    use nmr_core::zz_exchange::{predict_four_curve, TwoStateZzParams};
+    let cases = [
+        (
+            "skewed_0.8_2.4",
+            0.8_f64,
+            2.4_f64,
+            1.1_f64,
+            1.8_f64,
+            0.75_f64,
+            0.25_f64,
+        ),
+        (
+            "skewed_0.3_1.5",
+            0.3_f64,
+            1.5_f64,
+            1.0_f64,
+            1.9_f64,
+            0.83_f64,
+            0.17_f64,
+        ),
+    ];
+    let delays = [0.02, 0.05, 0.10, 0.18, 0.30, 0.45, 0.70, 1.0];
+    let noise = 0.003_f64;
+
+    for (label, k_ab, k_ba, r1_a, r1_b, m_a0, m_b0) in cases {
+        let p = TwoStateZzParams {
+            k_ab,
+            k_ba,
+            r1_a,
+            r1_b,
+            m_a0,
+            m_b0,
+            eta_a: 1.0,
+            eta_b: 0.9,
+        };
+        let prod_true = k_ab * k_ba;
+        let d_true = ((r1_a - r1_b + k_ab - k_ba).powi(2) + 4.0 * prod_true).sqrt();
+        let n_runs = 40usize;
+        let mut prod_cov = 0usize;
+        let mut d_cov = 0usize;
+        let mut bound_hits = 0usize;
+        let mut rng = Rng::new(0x5931_2026_u64 ^ ((k_ab * 100.0) as u64));
+
+        for _ in 0..n_runs {
+            let mut obs = Vec::new();
+            for &t in &delays {
+                let v = predict_four_curve(&p, t);
+                for (ki, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+                    obs.push(ZzObservation {
+                        t_mix_s: t,
+                        kind,
+                        intensity: v[ki] + rng.normal(0.0, noise),
+                        sigma: noise,
+                        status: PeakObservationStatus::Observed,
+                    });
+                }
+            }
+            let ds = ZzResidueDataset {
+                residue: label.to_string(),
+                pulse_sequence: ZzPulseSequence::Conventional15N,
+                timings: ZzTransferTimings::default(),
+                observations: obs,
+            };
+            let Ok(m) = fit_miloushev_composite_ratio(&ds, None, 250) else {
+                continue;
+            };
+            if m.product_rate_s2.ci95_lo <= prod_true && prod_true <= m.product_rate_s2.ci95_hi {
+                prod_cov += 1;
+            }
+            if m.d_at_lower_bound {
+                bound_hits += 1;
+                let d_up = m
+                    .d_upper_95_s_inv
+                    .expect("Y1: must provide d_upper_95_s_inv");
+                assert!(
+                    d_up.is_finite() && d_up >= m.effective_d_s_inv.value,
+                    "Y1: invalid d_upper_95={d_up}"
+                );
+                if d_true <= d_up {
+                    d_cov += 1;
+                }
+                assert!(
+                    m.warnings
+                        .iter()
+                        .any(|w| w.contains("one-sided 95% profile upper limit")),
+                    "Y1: expected one-sided upper limit warning, got {:?}",
+                    m.warnings
+                );
+            } else if m.effective_d_s_inv.ci95_lo <= d_true && d_true <= m.effective_d_s_inv.ci95_hi
+            {
+                d_cov += 1;
+            }
+        }
+        println!(
+            "Y1 Miloushev {label}: prod_cov={prod_cov}/{n_runs}, d_cov={d_cov}/{n_runs}, bound_hits={bound_hits}/{n_runs} (D_true={d_true:.3}, 2sqrtP={:.3})",
+            2.0 * prod_true.sqrt()
+        );
+        assert!(
+            prod_cov >= 30,
+            "Y1 {label}: expected product coverage >= 30/40, got {prod_cov}/{n_runs}"
+        );
+        assert!(
+            d_cov >= 30,
+            "Y1 {label}: expected D coverage (incl. one-sided upper limit) >= 30/40, got {d_cov}/{n_runs}"
+        );
+    }
+}

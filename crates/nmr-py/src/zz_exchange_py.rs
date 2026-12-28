@@ -283,10 +283,17 @@ pub fn fit_zz_exchange_temperature(
             rate_err_s_inv,
         })
         .collect();
-    let val = run_released(py, move || {
+    let (val, all_warnings) = run_released(py, move || {
         let (ey, ar) = fit_zz_temperature_series(&data).map_err(PyValueError::new_err)?;
-        Ok(json!({ "eyring": ey, "arrhenius": ar }))
+        let mut warns = ey.warnings.clone();
+        for w in &ar.warnings {
+            if !warns.contains(w) {
+                warns.push(w.clone());
+            }
+        }
+        Ok((json!({ "eyring": ey, "arrhenius": ar }), warns))
     })?;
+    emit_python_warnings(py, &all_warnings)?;
     json_to_py(py, &val)
 }
 

@@ -73,6 +73,9 @@ pub struct ZzExchangePanelState {
     pub parser_warnings: Vec<String>,
     pub last_error: Option<String>,
     pub last_two_state: Option<ZzResidueFitResult>,
+    /// Exact dataset used to produce `last_two_state`, so switching the residue dropdown never
+    /// plots another residue's points against this residue's curve (`Y2`).
+    pub last_two_state_dataset: Option<ZzResidueDataset>,
     pub last_trosy: Option<TrosyFourOpFitResult>,
     pub last_miloushev: Option<MiloushevFitResult>,
     pub last_global: Option<GlobalZzFitResult>,
@@ -106,6 +109,7 @@ impl ZzExchangePanelState {
             parser_warnings: Vec::new(),
             last_error: None,
             last_two_state: None,
+            last_two_state_dataset: None,
             last_trosy: None,
             last_miloushev: None,
             last_global: None,
@@ -129,6 +133,7 @@ impl ZzExchangePanelState {
 
     fn clear_results(&mut self) {
         self.last_two_state = None;
+        self.last_two_state_dataset = None;
         self.last_trosy = None;
         self.last_miloushev = None;
         self.last_global = None;
@@ -286,11 +291,13 @@ impl ZzExchangePanelState {
         let cfg = self.config();
         let sig = self.current_signature(true);
         self.last_two_state = None;
+        self.last_two_state_dataset = None;
         self.last_trosy = None;
         self.last_miloushev = None;
         match self.model {
             ZzGuiModel::TwoState => match fit_four_curve(&ds, &cfg) {
                 Ok(r) => {
+                    self.last_two_state_dataset = Some(ds);
                     self.last_two_state = Some(r);
                     self.last_single_sig = Some(sig);
                 }
@@ -323,6 +330,13 @@ impl ZzExchangePanelState {
 
     pub fn fit_global(&mut self) {
         self.last_error = None;
+        if self.model != ZzGuiModel::TwoState {
+            self.last_error = Some(
+                "2-State Global Fit is only available when the 2-state model is selected."
+                    .to_string(),
+            );
+            return;
+        }
         if self.datasets.len() < 2 {
             self.last_error = Some("Global fit requires at least 2 residues.".to_string());
             return;
@@ -422,10 +436,22 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
         if ui.button("Fit Selected").clicked() {
             state.fit_selected();
         }
-        if ui.button("Global Fit").clicked() {
+        let global_enabled = state.model == ZzGuiModel::TwoState;
+        if ui
+            .add_enabled(global_enabled, egui::Button::new("2-State Global Fit"))
+            .on_disabled_hover_text(
+                "Global fit currently supports only the 2-state model; switch Model to '2-state'.",
+            )
+            .clicked()
+        {
             state.fit_global();
         }
     });
+    if state.model != ZzGuiModel::TwoState {
+        ui.small(
+            "Note: Global fit uses the 2-state model only (disabled for TROSY 4-op / Miloushev).",
+        );
+    }
 
     // Z10: Residue selector covering every parsed residue.
     if !state.datasets.is_empty() {
@@ -520,15 +546,26 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
         ui.colored_label(egui::Color32::LIGHT_RED, format!("Error: {err}"));
     }
 
-    // Z13: Visible stale-results banner whenever table text, sequence, model, residue, or eta changed.
-    if state.single_results_stale() || state.global_results_stale() {
+    // Smaller #1: Clearly distinguish which result is stale (never confuse global vs single-residue).
+    let single_stale = state.single_results_stale();
+    let global_stale = state.global_results_stale();
+    if single_stale || global_stale {
+        let msg = match (single_stale, global_stale) {
+            (true, true) => {
+                "Single-residue fit and 2-state global fit are out of date — re-fit after changing table, residue, sequence, model, or efficiency assumption."
+            }
+            (true, false) => {
+                "Single-residue fit is out of date — re-fit after changing table, residue, sequence, model, or efficiency assumption."
+            }
+            (false, true) => {
+                "2-state global fit is out of date — re-fit after changing table, sequence, model, or efficiency assumption."
+            }
+            (false, false) => "",
+        };
         egui::Frame::group(ui.style())
             .fill(egui::Color32::from_rgb(88, 52, 16))
             .show(ui, |ui| {
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 200, 110),
-                    "Results are out of date — re-fit after changing table, residue, sequence, model, or efficiency assumption.",
-                );
+                ui.colored_label(egui::Color32::from_rgb(255, 200, 110), msg);
             });
     }
 
@@ -657,7 +694,8 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
             r.converged,
             r.ci_reliable
         ));
-        if let (Some(ds), Some(params)) = (state.datasets.get(state.selected_idx), r.params) {
+        // Y2: Plot strictly the dataset that produced this fit (never another selected residue).
+        if let (Some(ds), Some(params)) = (state.last_two_state_dataset.as_ref(), r.params) {
             draw_buildup_and_residuals(ui, ds, &params);
         }
         for w in &r.warnings {
@@ -719,14 +757,31 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
             "Miloushev X(T) ({}) — assumption: [{assumption}]",
             m.residue
         ));
+        let d_text = if m.d_at_lower_bound {
+            if let Some(d_up) = m.d_upper_95_s_inv {
+                format!(
+                    "D <= {} s^-1 (one-sided 95% profile upper limit, Δchi2=2.706)",
+                    fmt_sig(d_up)
+                )
+            } else {
+                format!(
+                    "D at lower bound {} s^-1",
+                    fmt_sig(m.effective_d_s_inv.value)
+                )
+            }
+        } else {
+            format!(
+                "D = {} ± {} s^-1",
+                fmt_sig(m.effective_d_s_inv.value),
+                fmt_sig(m.effective_d_s_inv.std_err)
+            )
+        };
         ui.monospace(format!(
-            "k_AB*k_BA = {} ± {} s^-2 [{}, {}] | D = {} ± {} s^-1 | accepted={}/{}",
+            "k_AB*k_BA = {} ± {} s^-2 [{}, {}] | {d_text} | accepted={}/{}",
             fmt_sig(m.product_rate_s2.value),
             fmt_sig(m.product_rate_s2.std_err),
             fmt_sig(m.product_rate_s2.ci95_lo),
             fmt_sig(m.product_rate_s2.ci95_hi),
-            fmt_sig(m.effective_d_s_inv.value),
-            fmt_sig(m.effective_d_s_inv.std_err),
             m.accepted_count,
             m.accepted_count + m.rejected_count
         ));
@@ -829,12 +884,12 @@ fn draw_buildup_and_residuals(
         }
     });
 
-    let left_pad = 54.0_f32;
+    let left_pad = 58.0_f32;
     let right_pad = 14.0_f32;
-    let top_pad = 14.0_f32;
+    let top_pad = 24.0_f32;
     let bot_pad = 30.0_f32;
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2(ui.available_width().max(300.0), 180.0),
+        egui::vec2(ui.available_width().max(300.0), 192.0),
         egui::Sense::hover(),
     );
     let painter = ui.painter_at(rect);
@@ -890,7 +945,7 @@ fn draw_buildup_and_residuals(
         tick_color,
     );
     painter.text(
-        egui::pos2(rect.left() + 6.0, rect.top() + 3.0),
+        egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
         egui::Align2::LEFT_TOP,
         "Intensity (a.u.)",
         font.clone(),
@@ -958,12 +1013,38 @@ fn draw_buildup_and_residuals(
         if o.status != PeakObservationStatus::Observed {
             continue;
         }
-        let z = ((o.intensity - predict_peak_intensity(params, o.kind, o.t_mix_s)) / o.sigma)
-            .clamp(-4.0, 4.0);
+        let raw_z = (o.intensity - predict_peak_intensity(params, o.kind, o.t_mix_s)) / o.sigma;
+        let clipped_hi = raw_z > 4.0;
+        let clipped_lo = raw_z < -4.0;
+        let z = raw_z.clamp(-4.0, 4.0);
         let nx = (o.t_mix_s / t_max).clamp(0.0, 1.0) as f32;
         let x = x0 + nx * r_plot_w;
         let y = mid_y - (z as f32 / 4.0) * half_h;
-        rp.circle_filled(egui::pos2(x, y), 2.2, colors[o.kind as usize]);
+        let c = colors[o.kind as usize];
+        // Smaller #2: Explicit outward-pointing triangle for residuals clipped at ±4σ.
+        if clipped_hi {
+            rp.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x, y - 4.0),
+                    egui::pos2(x - 3.5, y + 2.5),
+                    egui::pos2(x + 3.5, y + 2.5),
+                ],
+                c,
+                egui::Stroke::NONE,
+            ));
+        } else if clipped_lo {
+            rp.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x, y + 4.0),
+                    egui::pos2(x - 3.5, y - 2.5),
+                    egui::pos2(x + 3.5, y - 2.5),
+                ],
+                c,
+                egui::Stroke::NONE,
+            ));
+        } else {
+            rp.circle_filled(egui::pos2(x, y), 2.2, c);
+        }
     }
 }
 
@@ -1033,5 +1114,32 @@ G1,100,0.001,0.001,0.001,0.001,0.002
         st.fit_global();
         let g = st.last_global.as_ref().expect("global fit should succeed");
         assert!(g.product_rate_global.is_some());
+    }
+
+    #[test]
+    fn gui_zz_exchange_y2_plot_dataset_locked_and_y3_global_disabled_non_two_state() {
+        let mut st = ZzExchangePanelState::new();
+        st.load_synthetic_demo();
+        st.selected_idx = 0;
+        st.fit_selected();
+        assert_eq!(st.last_two_state.as_ref().unwrap().residue, "G12");
+        assert_eq!(
+            st.last_two_state_dataset.as_ref().unwrap().residue,
+            "G12",
+            "Y2: fitted dataset must match G12"
+        );
+        // Switching dropdown to L24 without re-fitting must keep plotted dataset locked to G12.
+        st.selected_idx = 1;
+        assert!(st.single_results_stale());
+        assert_eq!(
+            st.last_two_state_dataset.as_ref().unwrap().residue,
+            "G12",
+            "Y2: must never mix L24 observations with G12 curve"
+        );
+        // Y3: Global fit refuses non-2-state models cleanly.
+        st.model = ZzGuiModel::TrosyFourOp;
+        st.fit_global();
+        assert!(st.last_error.as_deref().unwrap_or("").contains("2-state"));
+        assert!(st.last_global.is_none());
     }
 }

@@ -21953,6 +21953,8 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::AnalyzeCestExchange => {
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
+                self.workbench_mode = WorkbenchMode::Dynamics;
+                self.dynamics_view = DynamicsView::Exchange;
                 self.show_dynamics_panel = true;
                 self.show_relax_panel = false;
                 self.has_structure_or_dynamics = true;
@@ -21967,6 +21969,8 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::AnalyzeZzExchange => {
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
+                self.workbench_mode = WorkbenchMode::Dynamics;
+                self.dynamics_view = DynamicsView::Exchange;
                 self.show_dynamics_panel = true;
                 self.show_relax_panel = false;
                 self.has_structure_or_dynamics = true;
@@ -21977,6 +21981,8 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::AnalyzeCpmgDispersion => {
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
+                self.workbench_mode = WorkbenchMode::Dynamics;
+                self.dynamics_view = DynamicsView::Exchange;
                 self.show_dynamics_panel = true;
                 self.show_relax_panel = false;
                 self.has_structure_or_dynamics = true;
@@ -22002,6 +22008,8 @@ impl NmrWorkbenchApp {
             }
             WorkbenchAction::FitLigandTitrationCspKd => {
                 self.workspace_mode = WorkspaceMode::ProteinNmr;
+                self.workbench_mode = WorkbenchMode::Dynamics;
+                self.dynamics_view = DynamicsView::Exchange;
                 self.show_dynamics_panel = true;
                 self.show_relax_panel = false;
                 self.has_structure_or_dynamics = true;
@@ -43254,5 +43262,19 @@ save_\n";
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_y5_analyze_zz_exchange_switches_visible_workbench_mode() {
+        use super::{DynamicsStudioTab, DynamicsView, WorkbenchAction, WorkbenchMode};
+        let mut app = super::NmrWorkbenchApp::default();
+        let ctx = eframe::egui::Context::default();
+        app.workbench_mode = WorkbenchMode::Assign;
+        app.dispatch_workbench_action(&ctx, WorkbenchAction::AnalyzeZzExchange);
+        assert_eq!(app.workbench_mode, WorkbenchMode::Dynamics);
+        assert_eq!(app.dynamics_view, DynamicsView::Exchange);
+        assert!(app.show_dynamics_panel);
+        assert!(!app.show_relax_panel);
+        assert_eq!(app.dynamics_panel.active_tab, DynamicsStudioTab::ZzExchange);
     }
 }
