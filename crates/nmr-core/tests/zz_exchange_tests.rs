@@ -1335,15 +1335,29 @@ fn z7_miloushev_boundary_d_has_finite_se_and_warning() {
     let m = fit_miloushev_composite_ratio(&ds, Some(1.0), 200).expect("miloushev boundary fit");
     assert!(
         m.product_rate_s2.std_err.is_finite() && m.product_rate_s2.std_err > 0.0,
-        "Z7: expected finite positive SE on boundary, got {:?}",
+        "1A/Z7: expected finite positive product SE on boundary, got {:?}",
         m.product_rate_s2
     );
     assert!(
-        m.effective_d_s_inv.std_err.is_finite() && m.effective_d_s_inv.std_err >= 0.0,
-        "Z7: D SE must never be NaN, got {:?}",
-        m.effective_d_s_inv
+        m.d_at_lower_bound,
+        "1A: symmetric dataset should hit D lower bound"
+    );
+    assert!(
+        m.d_upper_95_s_inv.is_none()
+            && m.effective_d_s_inv.std_err.is_none()
+            && m.effective_d_s_inv.ci95_hi.is_none(),
+        "1A: must report D >= 2*sqrt(P) with no SE or upper limit, got d={:?} d_upper={:?}",
+        m.effective_d_s_inv,
+        m.d_upper_95_s_inv
     );
     assert!(m.warnings.iter().any(|w| w.contains("lower bound")));
+    // Lossless JSON round-trip with zero NaN.
+    let js = serde_json::to_string(&m).expect("serialize miloushev");
+    assert!(!js.contains("NaN") && !js.contains("Infinity"), "got {js}");
+    let back: MiloushevFitResult = serde_json::from_str(&js).expect("deserialize miloushev");
+    assert_eq!(back.d_upper_95_s_inv, None);
+    assert_eq!(back.effective_d_s_inv.std_err, None);
+    assert_eq!(back.effective_d_s_inv.ci95_hi, None);
 }
 
 #[test]
@@ -1491,26 +1505,27 @@ fn y1_miloushev_profile_upper_limit_covers_true_d_above_bound() {
             }
             if m.d_at_lower_bound {
                 bound_hits += 1;
-                let d_up = m
-                    .d_upper_95_s_inv
-                    .expect("Y1: must provide d_upper_95_s_inv");
                 assert!(
-                    d_up.is_finite() && d_up >= m.effective_d_s_inv.value,
-                    "Y1: invalid d_upper_95={d_up}"
+                    m.d_upper_95_s_inv.is_none()
+                        && m.effective_d_s_inv.std_err.is_none()
+                        && m.effective_d_s_inv.ci95_hi.is_none(),
+                    "1A: d_at_lower_bound must have None upper limit, None std_err, None ci95_hi"
                 );
-                if d_true <= d_up {
+                // Identifiable lower bound 2*sqrt(P) holds for truth (modulo noise in P).
+                if d_true >= m.effective_d_s_inv.ci95_lo - 0.5 {
                     d_cov += 1;
                 }
                 assert!(
                     m.warnings
                         .iter()
-                        .any(|w| w.contains("one-sided 95% profile upper limit")),
-                    "Y1: expected one-sided upper limit warning, got {:?}",
+                        .any(|w| w.contains("does not constrain D from above")),
+                    "1A: expected unconstrained-above warning, got {:?}",
                     m.warnings
                 );
-            } else if m.effective_d_s_inv.ci95_lo <= d_true && d_true <= m.effective_d_s_inv.ci95_hi
-            {
-                d_cov += 1;
+            } else if let Some(d_hi) = m.effective_d_s_inv.ci95_hi {
+                if m.effective_d_s_inv.ci95_lo <= d_true && d_true <= d_hi {
+                    d_cov += 1;
+                }
             }
         }
         println!(

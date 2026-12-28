@@ -440,6 +440,8 @@ pub struct DynamicsStudioOutput {
     pub overlay_projection: Option<QuantitativeOverlayProjection>,
     /// True when the user explicitly clicked a `Project ... -> 3D` button and expects the 3D Structure view.
     pub switch_to_structure_tab: bool,
+    /// Optional status-bar message emitted when the user clicks a Dynamics tab (`W6`).
+    pub tab_status_msg: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -2256,6 +2258,23 @@ impl DynamicsStudioPanel {
                     .clicked()
                 {
                     self.active_tab = tab;
+                    output.tab_status_msg = Some(match tab {
+                        DynamicsStudioTab::RelaxationModelFree => {
+                            "Dynamics mode — Relaxation (R1 / R2 / hetNOE / S2)".to_string()
+                        }
+                        DynamicsStudioTab::CestDest => {
+                            "Dynamics mode — Exchange (CEST / DEST Dips)".to_string()
+                        }
+                        DynamicsStudioTab::CpmgDispersion => {
+                            "Dynamics mode — Exchange (CPMG Dispersion)".to_string()
+                        }
+                        DynamicsStudioTab::ZzExchange => {
+                            "Dynamics mode — Exchange (ZZ-Exchange / z-Exchange / EXSY)".to_string()
+                        }
+                        DynamicsStudioTab::LigandCsp => {
+                            "Dynamics mode — Exchange (Ligand CSP & Kd)".to_string()
+                        }
+                    });
                 }
             }
             ui.separator();

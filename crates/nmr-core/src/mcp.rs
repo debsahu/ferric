@@ -7826,6 +7826,8 @@ impl McpServer {
                             "eta_assumption": "composite_ratio(eta cancels identically)",
                             "identifiability": r.identifiability,
                             "product_rate_s2": r.product_rate_s2,
+                            "d_at_lower_bound": r.d_at_lower_bound,
+                            "d_upper_95_s_inv": r.d_upper_95_s_inv,
                             "effective_d_s_inv": r.effective_d_s_inv,
                             "result": r,
                         })),

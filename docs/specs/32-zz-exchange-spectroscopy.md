@@ -1,6 +1,6 @@
 # Spec 32 — $^{15}\text{N}$ ZZ-Exchange / $z$-Exchange / EXSY Spectroscopy Core Engine
 
-> **Status:** Drafted from `REQUEST_06` (pure `f64` Rust, `wasm32-unknown-unknown` clean; pending maintainer sign-off and real-data validation).
+> **Status:** Approved (product-only default signed off by maintainer; real HoxD9 dataset validation deferred to a follow-up release — synthetic-only caveat retained).
 > **Scope:** `crates/nmr-core/src/zz_exchange.rs` (exported in `crates/nmr-core/src/lib.rs`) and independent numerical Bloch–McConnell validation in `crates/nmr-core/tests/zz_exchange_tests.rs`.
 > **Scoring rule integrity:** Zero changes to `docs/specs/03-assignment.md`.
 
@@ -74,6 +74,11 @@ Four-operator basis $\mathbf{v} = (N_z^A,\; 2N_z H_z^A,\; N_z^B,\; 2N_z H_z^B)^\
 $$X(T) = \frac{I_{AB} I_{BA}}{I_{AA} I_{BB} - I_{AB} I_{BA}} = \frac{4 k_{AB} k_{BA}}{D^2} \sinh^2\!\left(\frac{D T}{2}\right)$$
 
 Enforces $\text{denom}(T) > 3\,\sigma_{\text{denom}}(T)$ and reports `product_rate_s2` and `effective_d_s_inv` only (`CompositeRatioProductOnly`) unless external populations are supplied (`CompositeRatioWithKnownPopulations`).
+
+**Boundary behavior at $D = 2\sqrt{k_{AB} k_{BA}}$ (`1A`):** When the optimizer lands on the physical lower bound `d_at_lower_bound = true` (or the 2×2 covariance fails), `X(T)` does **not** constrain $D$ from above when $R_{1A} \neq R_{1B}$. Therefore:
+- `d_upper_95_s_inv = None`, `effective_d_s_inv.std_err = None`, and `effective_d_s_inv.ci95_hi = None` (never `± 0` or a spurious finite upper bound, and zero `NaN` in JSON).
+- All interfaces report $D \ge 2\sqrt{P}$ (the identifiable lower bound `ci95_lo`) with an explicit warning.
+- `product_rate_s2` retains its 2D profile-likelihood 95% confidence interval ($\Delta\chi^2 = 3.8415$).
 
 ---
 

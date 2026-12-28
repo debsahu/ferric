@@ -2,7 +2,7 @@
 
 FERRIC provides a clean-room, pure-`f64` Rust engine (`nmr_core::zz_exchange`, `Spec 32`) for quantifying slow chemical exchange ($k_{\text{ex}} \sim 0.1\text{–}30\text{ s}^{-1}$) from two-state $^{15}\text{N}$ longitudinal exchange spectra, accessible from the CLI (`ferric zz-exchange`), Python (`ferric_nmr`), MCP (`zz_exchange_fit`, `zz_exchange_global`), and the GUI (`Dynamics → ZZ-Exchange` tab or Command Palette `Analyze 15N ZZ-Exchange`).
 
-> **Validation Status:** All current verification uses an independent numerical Bloch–McConnell (RK4) pulse-sequence simulator covering `INEPT`, $t_1$, $T_{\text{mix}}$, back-transfer, and $t_2$ periods. **Real-data validation against the HoxD9 homeodomain–DNA intermolecular translocation dataset (Sahu, Clore & Iwahara, 2007, `doi:10.1021/ja074604f`) awaits provision of the dataset by the maintainer.** FERRIC makes **no real-data accuracy claims** for ZZ-exchange until that dataset is evaluated.
+> **Validation Status:** Spec 32 product-only default is approved by the maintainer. All current verification uses an independent numerical Bloch–McConnell (RK4) pulse-sequence simulator covering `INEPT`, $t_1$, $T_{\text{mix}}$, back-transfer, and $t_2$ periods. **Real-data validation against the HoxD9 homeodomain–DNA intermolecular translocation dataset (Sahu, Clore & Iwahara, 2007, `doi:10.1021/ja074604f`) is deferred to a follow-up release awaiting maintainer dataset provision.** FERRIC makes **no real-data accuracy claims** for ZZ-exchange until that dataset is evaluated.
 
 ---
 
@@ -85,4 +85,5 @@ Use `ferric zz-exchange fit-planes` to extract intensities directly from 2D plan
 - **Completely missing cross-peaks:** Both 2-state and TROSY 4-op fits route to upper-bound rate censoring (`UpperBoundCensoredOnly`, `params = None`, never `k = 0`).
 - **Partially missing weak cross-peaks:** Marked `PartiallyCensoredFourCurve` with `ci_reliable = false`, one-sided upper-limit residuals, and an explicit left-censoring upward-bias warning.
 - **Model mismatch & poor GOF:** Running `trosy`-tagged data through the 2-state model warns and sets `ci_reliable = false`. Both 2-state and TROSY 4-op fits flag `chi2/dof > 2.5` and inflate SEs by $\sqrt{\chi^2/\text{dof}}$.
+- **Miloushev $X(T)$ lower bound on $D$ (`1A`):** When $D$ reaches its physical lower bound $2\sqrt{k_{AB} k_{BA}}$, `X(T)` does not constrain $D$ from above when $R_{1A} \neq R_{1B}$. FERRIC reports `D >= 2*sqrt(P)` with `std_err = None`, `ci95_hi = None`, and `d_upper_95_s_inv = None` (never `± 0` or a misleading numeric upper limit), while retaining the 2D profile-likelihood 95% interval ($\Delta\chi^2 = 3.8415$) for `product_rate_s2`.
 - **Measurability window:** Flags `SlowLimit` ($k_{\text{ex}} T_{\max} < 0.1$) and `FastLimit` ($k_{\text{ex}} T_{\min} > 3.0$), using the AM–GM lower bound $2\sqrt{k_{AB} k_{BA}}$ in product-only mode.

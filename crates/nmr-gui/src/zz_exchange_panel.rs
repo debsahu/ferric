@@ -15,7 +15,8 @@
 use eframe::egui;
 use nmr_core::zz_exchange::{
     fit_four_curve, fit_global_shared_rates, fit_miloushev_composite_ratio,
-    fit_trosy_four_operator, parse_zz_intensity_table_with_warnings, predict_peak_intensity,
+    fit_trosy_four_operator, miloushev_x_from_product_and_d,
+    parse_zz_intensity_table_with_warnings, predict_peak_intensity, predict_trosy_four_op,
     EtaParameterization, GlobalZzFitResult, MiloushevFitResult, PeakObservationStatus,
     TrosyFourOpFitResult, ZzFitConfig, ZzParamEstimate, ZzPeakKind, ZzPeakLink, ZzPulseSequence,
     ZzResidueDataset, ZzResidueFitResult, ZzUpperBoundResult,
@@ -77,7 +78,11 @@ pub struct ZzExchangePanelState {
     /// plots another residue's points against this residue's curve (`Y2`).
     pub last_two_state_dataset: Option<ZzResidueDataset>,
     pub last_trosy: Option<TrosyFourOpFitResult>,
+    /// Exact dataset used to produce `last_trosy` (`W3` / `Y2`).
+    pub last_trosy_dataset: Option<ZzResidueDataset>,
     pub last_miloushev: Option<MiloushevFitResult>,
+    /// Exact dataset used to produce `last_miloushev` (`W3` / `Y2`).
+    pub last_miloushev_dataset: Option<ZzResidueDataset>,
     pub last_global: Option<GlobalZzFitResult>,
     last_single_sig: Option<ZzFitSignature>,
     last_global_sig: Option<ZzFitSignature>,
@@ -111,7 +116,9 @@ impl ZzExchangePanelState {
             last_two_state: None,
             last_two_state_dataset: None,
             last_trosy: None,
+            last_trosy_dataset: None,
             last_miloushev: None,
+            last_miloushev_dataset: None,
             last_global: None,
             last_single_sig: None,
             last_global_sig: None,
@@ -135,7 +142,9 @@ impl ZzExchangePanelState {
         self.last_two_state = None;
         self.last_two_state_dataset = None;
         self.last_trosy = None;
+        self.last_trosy_dataset = None;
         self.last_miloushev = None;
+        self.last_miloushev_dataset = None;
         self.last_global = None;
         self.last_single_sig = None;
         self.last_global_sig = None;
@@ -293,7 +302,9 @@ impl ZzExchangePanelState {
         self.last_two_state = None;
         self.last_two_state_dataset = None;
         self.last_trosy = None;
+        self.last_trosy_dataset = None;
         self.last_miloushev = None;
+        self.last_miloushev_dataset = None;
         match self.model {
             ZzGuiModel::TwoState => match fit_four_curve(&ds, &cfg) {
                 Ok(r) => {
@@ -306,6 +317,7 @@ impl ZzExchangePanelState {
             ZzGuiModel::TrosyFourOp => {
                 match fit_trosy_four_operator(&ds, &cfg, self.per_state_trosy) {
                     Ok(r) => {
+                        self.last_trosy_dataset = Some(ds);
                         self.last_trosy = Some(r);
                         self.last_single_sig = Some(sig);
                     }
@@ -319,6 +331,7 @@ impl ZzExchangePanelState {
                     cfg.max_iters,
                 ) {
                     Ok(r) => {
+                        self.last_miloushev_dataset = Some(ds);
                         self.last_miloushev = Some(r);
                         self.last_single_sig = Some(sig);
                     }
@@ -742,6 +755,10 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
             t.converged,
             t.ci_reliable
         ));
+        // W3: Render TROSY 4-op build-up curves and residuals locked to the fitted dataset.
+        if let (Some(ds), Some(params)) = (state.last_trosy_dataset.as_ref(), t.params) {
+            draw_trosy_buildup_and_residuals(ui, ds, &params);
+        }
         for w in &t.warnings {
             ui.colored_label(
                 egui::Color32::from_rgb(255, 200, 120),
@@ -758,22 +775,24 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
             m.residue
         ));
         let d_text = if m.d_at_lower_bound {
-            if let Some(d_up) = m.d_upper_95_s_inv {
-                format!(
-                    "D <= {} s^-1 (one-sided 95% profile upper limit, Δchi2=2.706)",
-                    fmt_sig(d_up)
-                )
-            } else {
-                format!(
-                    "D at lower bound {} s^-1",
-                    fmt_sig(m.effective_d_s_inv.value)
-                )
-            }
+            format!(
+                "D >= {} s^-1 (lower bound 2*sqrt(P); unconstrained above by X(T))",
+                fmt_sig(m.effective_d_s_inv.ci95_lo)
+            )
+        } else if let (Some(se), Some(hi)) =
+            (m.effective_d_s_inv.std_err, m.effective_d_s_inv.ci95_hi)
+        {
+            format!(
+                "D = {} ± {} s^-1 [{}, {}]",
+                fmt_sig(m.effective_d_s_inv.value),
+                fmt_sig(se),
+                fmt_sig(m.effective_d_s_inv.ci95_lo),
+                fmt_sig(hi)
+            )
         } else {
             format!(
-                "D = {} ± {} s^-1",
-                fmt_sig(m.effective_d_s_inv.value),
-                fmt_sig(m.effective_d_s_inv.std_err)
+                "D >= {} s^-1 (lower bound 2*sqrt(P); unconstrained above)",
+                fmt_sig(m.effective_d_s_inv.ci95_lo)
             )
         };
         ui.monospace(format!(
@@ -798,6 +817,8 @@ pub fn render_zz_exchange_panel(ui: &mut egui::Ui, state: &mut ZzExchangePanelSt
             m.dof,
             m.converged
         ));
+        // W3: Render Miloushev X(T) vs T plot with error bars and residuals.
+        draw_miloushev_plot(ui, m);
         for w in &m.warnings {
             ui.colored_label(
                 egui::Color32::from_rgb(255, 200, 120),
@@ -1045,6 +1066,324 @@ fn draw_buildup_and_residuals(
         } else {
             rp.circle_filled(egui::pos2(x, y), 2.2, c);
         }
+    }
+}
+
+/// Draw TROSY 4-op build-up curves (`AA/BB/AB/BA`) and normalized residuals (`W3`).
+fn draw_trosy_buildup_and_residuals(
+    ui: &mut egui::Ui,
+    ds: &ZzResidueDataset,
+    params: &nmr_core::zz_exchange::TrosyFourOpParams,
+) {
+    let t_max = ds.t_range().map(|(_, hi)| hi.max(0.05)).unwrap_or(1.0);
+    let max_i = ds
+        .observations
+        .iter()
+        .map(|o| o.intensity.abs())
+        .fold(0.1_f64, f64::max)
+        * 1.1;
+    let colors = [
+        egui::Color32::from_rgb(90, 185, 255),
+        egui::Color32::from_rgb(120, 230, 150),
+        egui::Color32::from_rgb(255, 165, 80),
+        egui::Color32::from_rgb(235, 110, 160),
+    ];
+    let labels = ["AA", "BB", "AB", "BA"];
+    ui.horizontal_wrapped(|ui| {
+        ui.small("TROSY 4-op build-up curves:");
+        for (i, lbl) in labels.iter().enumerate() {
+            ui.colored_label(colors[i], format!("● {lbl}"));
+        }
+    });
+    let left_pad = 58.0_f32;
+    let right_pad = 14.0_f32;
+    let top_pad = 24.0_f32;
+    let bot_pad = 30.0_f32;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(300.0), 192.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 22, 28));
+    let plot_w = (rect.width() - left_pad - right_pad).max(10.0);
+    let plot_h = (rect.height() - top_pad - bot_pad).max(10.0);
+    let x0 = rect.left() + left_pad;
+    let y0 = rect.bottom() - bot_pad;
+    let map = |t: f64, y: f64| -> egui::Pos2 {
+        let nx = (t / t_max).clamp(0.0, 1.0) as f32;
+        let ny = (y / max_i).clamp(0.0, 1.0) as f32;
+        egui::pos2(x0 + nx * plot_w, y0 - ny * plot_h)
+    };
+    let axis_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(110));
+    let tick_color = egui::Color32::from_gray(180);
+    let font = egui::FontId::monospace(10.0);
+    painter.line_segment(
+        [egui::pos2(x0, y0), egui::pos2(x0 + plot_w, y0)],
+        axis_stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(x0, y0), egui::pos2(x0, y0 - plot_h)],
+        axis_stroke,
+    );
+    for frac in [0.0_f32, 0.5, 1.0] {
+        let tx = x0 + frac * plot_w;
+        painter.text(
+            egui::pos2(tx, y0 + 4.0),
+            egui::Align2::CENTER_TOP,
+            format!("{:.2}", t_max * frac as f64),
+            font.clone(),
+            tick_color,
+        );
+        let ty = y0 - frac * plot_h;
+        painter.text(
+            egui::pos2(x0 - 5.0, ty),
+            egui::Align2::RIGHT_CENTER,
+            fmt_sig(max_i * frac as f64),
+            font.clone(),
+            tick_color,
+        );
+    }
+    painter.text(
+        egui::pos2(x0 + plot_w * 0.5, rect.bottom() - 2.0),
+        egui::Align2::CENTER_BOTTOM,
+        "T_mix (s)",
+        font.clone(),
+        tick_color,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
+        egui::Align2::LEFT_TOP,
+        "Intensity (a.u.)",
+        font.clone(),
+        tick_color,
+    );
+    for (ki, kind) in ZzPeakKind::ALL.into_iter().enumerate() {
+        let pts: Vec<egui::Pos2> = (0..=48)
+            .filter_map(|s| {
+                let t = t_max * s as f64 / 48.0;
+                predict_trosy_four_op(params, t, &ds.timings)
+                    .ok()
+                    .map(|v| map(t, v[ki]))
+            })
+            .collect();
+        if pts.len() >= 2 {
+            painter.add(egui::Shape::line(pts, egui::Stroke::new(1.5, colors[ki])));
+        }
+        for o in &ds.observations {
+            if o.kind == kind && o.status == PeakObservationStatus::Observed {
+                painter.circle_filled(map(o.t_mix_s, o.intensity), 2.5, colors[ki]);
+            }
+        }
+    }
+    // Residuals strip.
+    let (rrect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(300.0), 66.0),
+        egui::Sense::hover(),
+    );
+    let rp = ui.painter_at(rrect);
+    rp.rect_filled(rrect, 4.0, egui::Color32::from_rgb(20, 22, 28));
+    let r_plot_w = (rrect.width() - left_pad - right_pad).max(10.0);
+    let mid_y = rrect.top() + (rrect.height() - 18.0) * 0.5;
+    let half_h = ((rrect.height() - 26.0) * 0.45).max(8.0);
+    rp.line_segment(
+        [egui::pos2(x0, mid_y), egui::pos2(x0 + r_plot_w, mid_y)],
+        egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+    );
+    rp.text(
+        egui::pos2(x0 - 5.0, mid_y - half_h),
+        egui::Align2::RIGHT_CENTER,
+        "+4σ",
+        font.clone(),
+        tick_color,
+    );
+    rp.text(
+        egui::pos2(x0 - 5.0, mid_y),
+        egui::Align2::RIGHT_CENTER,
+        "0",
+        font.clone(),
+        tick_color,
+    );
+    rp.text(
+        egui::pos2(x0 - 5.0, mid_y + half_h),
+        egui::Align2::RIGHT_CENTER,
+        "-4σ",
+        font.clone(),
+        tick_color,
+    );
+    rp.text(
+        egui::pos2(x0 + r_plot_w * 0.5, rrect.bottom() - 2.0),
+        egui::Align2::CENTER_BOTTOM,
+        "Residual (z = (I - I_fit) / sigma) vs T_mix (s)",
+        font,
+        tick_color,
+    );
+    for o in &ds.observations {
+        if o.status != PeakObservationStatus::Observed {
+            continue;
+        }
+        let Ok(v) = predict_trosy_four_op(params, o.t_mix_s, &ds.timings) else {
+            continue;
+        };
+        let raw_z = (o.intensity - v[o.kind as usize]) / o.sigma;
+        let z = raw_z.clamp(-4.0, 4.0);
+        let nx = (o.t_mix_s / t_max).clamp(0.0, 1.0) as f32;
+        let x = x0 + nx * r_plot_w;
+        let y = mid_y - (z as f32 / 4.0) * half_h;
+        let c = colors[o.kind as usize];
+        if raw_z > 4.0 {
+            rp.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x, y - 4.0),
+                    egui::pos2(x - 3.5, y + 2.5),
+                    egui::pos2(x + 3.5, y + 2.5),
+                ],
+                c,
+                egui::Stroke::NONE,
+            ));
+        } else if raw_z < -4.0 {
+            rp.add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(x, y + 4.0),
+                    egui::pos2(x - 3.5, y - 2.5),
+                    egui::pos2(x + 3.5, y - 2.5),
+                ],
+                c,
+                egui::Stroke::NONE,
+            ));
+        } else {
+            rp.circle_filled(egui::pos2(x, y), 2.2, c);
+        }
+    }
+}
+
+/// Draw Miloushev (2008) composite ratio `X(T)` vs `T` with error bars, fitted curve, and
+/// normalized residuals (`W3`).
+fn draw_miloushev_plot(ui: &mut egui::Ui, m: &MiloushevFitResult) {
+    let accepted: Vec<(f64, f64, f64)> = m
+        .points
+        .iter()
+        .filter(|p| p.accepted)
+        .filter_map(|p| Some((p.t_mix_s, p.x_obs?, p.x_err?)))
+        .collect();
+    if accepted.is_empty() {
+        return;
+    }
+    let t_max = accepted.iter().map(|&(t, _, _)| t).fold(0.05_f64, f64::max);
+    let prod = m.product_rate_s2.value;
+    let d = m.effective_d_s_inv.value;
+    let y_max = accepted
+        .iter()
+        .map(|&(t, x, e)| {
+            (x + e)
+                .max(miloushev_x_from_product_and_d(prod, d, t))
+                .abs()
+        })
+        .fold(0.05_f64, f64::max)
+        * 1.15;
+    let curve_col = egui::Color32::from_rgb(100, 210, 255);
+    let left_pad = 58.0_f32;
+    let right_pad = 14.0_f32;
+    let top_pad = 24.0_f32;
+    let bot_pad = 30.0_f32;
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(300.0), 176.0),
+        egui::Sense::hover(),
+    );
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, egui::Color32::from_rgb(20, 22, 28));
+    let plot_w = (rect.width() - left_pad - right_pad).max(10.0);
+    let plot_h = (rect.height() - top_pad - bot_pad).max(10.0);
+    let x0 = rect.left() + left_pad;
+    let y0 = rect.bottom() - bot_pad;
+    let map = |t: f64, y: f64| -> egui::Pos2 {
+        let nx = (t / t_max).clamp(0.0, 1.0) as f32;
+        let ny = (y / y_max).clamp(0.0, 1.0) as f32;
+        egui::pos2(x0 + nx * plot_w, y0 - ny * plot_h)
+    };
+    let axis_stroke = egui::Stroke::new(1.0, egui::Color32::from_gray(110));
+    let tick_color = egui::Color32::from_gray(180);
+    let font = egui::FontId::monospace(10.0);
+    painter.line_segment(
+        [egui::pos2(x0, y0), egui::pos2(x0 + plot_w, y0)],
+        axis_stroke,
+    );
+    painter.line_segment(
+        [egui::pos2(x0, y0), egui::pos2(x0, y0 - plot_h)],
+        axis_stroke,
+    );
+    for frac in [0.0_f32, 0.5, 1.0] {
+        let tx = x0 + frac * plot_w;
+        painter.text(
+            egui::pos2(tx, y0 + 4.0),
+            egui::Align2::CENTER_TOP,
+            format!("{:.2}", t_max * frac as f64),
+            font.clone(),
+            tick_color,
+        );
+        let ty = y0 - frac * plot_h;
+        painter.text(
+            egui::pos2(x0 - 5.0, ty),
+            egui::Align2::RIGHT_CENTER,
+            fmt_sig(y_max * frac as f64),
+            font.clone(),
+            tick_color,
+        );
+    }
+    painter.text(
+        egui::pos2(x0 + plot_w * 0.5, rect.bottom() - 2.0),
+        egui::Align2::CENTER_BOTTOM,
+        "T_mix (s)",
+        font.clone(),
+        tick_color,
+    );
+    painter.text(
+        egui::pos2(rect.left() + 6.0, rect.top() + 4.0),
+        egui::Align2::LEFT_TOP,
+        "Miloushev X(T)",
+        font.clone(),
+        tick_color,
+    );
+    let pts: Vec<egui::Pos2> = (0..=48)
+        .map(|s| {
+            let t = t_max * s as f64 / 48.0;
+            map(t, miloushev_x_from_product_and_d(prod, d, t))
+        })
+        .collect();
+    painter.add(egui::Shape::line(pts, egui::Stroke::new(1.6, curve_col)));
+    for &(t, x_obs, x_err) in &accepted {
+        let p_lo = map(t, (x_obs - x_err).max(0.0));
+        let p_hi = map(t, x_obs + x_err);
+        painter.line_segment([p_lo, p_hi], egui::Stroke::new(1.1, egui::Color32::WHITE));
+        painter.circle_filled(map(t, x_obs), 3.0, curve_col);
+    }
+    // Residuals strip.
+    let (rrect, _) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width().max(300.0), 62.0),
+        egui::Sense::hover(),
+    );
+    let rp = ui.painter_at(rrect);
+    rp.rect_filled(rrect, 4.0, egui::Color32::from_rgb(20, 22, 28));
+    let r_plot_w = (rrect.width() - left_pad - right_pad).max(10.0);
+    let mid_y = rrect.top() + (rrect.height() - 18.0) * 0.5;
+    let half_h = ((rrect.height() - 24.0) * 0.45).max(8.0);
+    rp.line_segment(
+        [egui::pos2(x0, mid_y), egui::pos2(x0 + r_plot_w, mid_y)],
+        egui::Stroke::new(1.0, egui::Color32::DARK_GRAY),
+    );
+    rp.text(
+        egui::pos2(x0 + r_plot_w * 0.5, rrect.bottom() - 2.0),
+        egui::Align2::CENTER_BOTTOM,
+        "Residual (z = (X - X_fit) / sigma_X) vs T_mix (s)",
+        font,
+        tick_color,
+    );
+    for &(t, x_obs, x_err) in &accepted {
+        let raw_z = (x_obs - miloushev_x_from_product_and_d(prod, d, t)) / x_err.max(1.0e-12);
+        let z = raw_z.clamp(-4.0, 4.0);
+        let nx = (t / t_max).clamp(0.0, 1.0) as f32;
+        let x = x0 + nx * r_plot_w;
+        let y = mid_y - (z as f32 / 4.0) * half_h;
+        rp.circle_filled(egui::pos2(x, y), 2.5, curve_col);
     }
 }
 

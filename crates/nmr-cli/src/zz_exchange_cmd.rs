@@ -60,17 +60,21 @@ fn next_arg<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a s
 }
 
 fn parse_pair_f64(s: &str, flag: &str) -> Result<(f64, f64), String> {
-    let mut parts = s.split(',').map(str::trim);
-    let a = parts
-        .next()
-        .ok_or_else(|| format!("{flag} expects 'h,n'"))?
+    let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+    if parts.len() != 2 || parts.iter().any(|p| p.is_empty()) {
+        return Err(format!(
+            "{flag} expects exactly 2 comma-separated finite floats 'h,n', got '{s}'"
+        ));
+    }
+    let a = parts[0]
         .parse::<f64>()
         .map_err(|_| format!("{flag}: invalid float in '{s}'"))?;
-    let b = parts
-        .next()
-        .ok_or_else(|| format!("{flag} expects 'h,n'"))?
+    let b = parts[1]
         .parse::<f64>()
         .map_err(|_| format!("{flag}: invalid float in '{s}'"))?;
+    if !a.is_finite() || !b.is_finite() {
+        return Err(format!("{flag}: values must be finite in '{s}'"));
+    }
     Ok((a, b))
 }
 
@@ -363,25 +367,23 @@ fn render_miloushev_text(
         r.residue, r.identifiability
     )];
     let d_str = if r.d_at_lower_bound {
-        if let Some(d_up) = r.d_upper_95_s_inv {
-            format!(
-                "D <= {} s^-1 (one-sided 95% profile upper limit, lower bound {} s^-1, Δchi2=2.706)",
-                fmt_sig(d_up),
-                fmt_sig(r.effective_d_s_inv.ci95_lo)
-            )
-        } else {
-            format!(
-                "D at lower bound {} s^-1 (upper limit undetermined)",
-                fmt_sig(r.effective_d_s_inv.value)
-            )
-        }
-    } else {
+        format!(
+            "D >= {} s^-1 (lower bound 2*sqrt(P); unconstrained above by X(T) when R1_A != R1_B)",
+            fmt_sig(r.effective_d_s_inv.ci95_lo)
+        )
+    } else if let (Some(se), Some(hi)) = (r.effective_d_s_inv.std_err, r.effective_d_s_inv.ci95_hi)
+    {
         format!(
             "D={} ± {} s^-1 [95% CI: {}, {}]",
             fmt_sig(r.effective_d_s_inv.value),
-            fmt_sig(r.effective_d_s_inv.std_err),
+            fmt_sig(se),
             fmt_sig(r.effective_d_s_inv.ci95_lo),
-            fmt_sig(r.effective_d_s_inv.ci95_hi)
+            fmt_sig(hi)
+        )
+    } else {
+        format!(
+            "D >= {} s^-1 (lower bound 2*sqrt(P); upper value unconstrained)",
+            fmt_sig(r.effective_d_s_inv.ci95_lo)
         )
     };
     blk.push(format!(
@@ -1080,6 +1082,11 @@ L10,0.90,0.10,0.04,0.068,0.065,0.002
         assert!(warns.iter().any(|w| w.contains("headerless")));
         let bad_h = parse_temp_table("foo,rate\n1,2\n").unwrap_err();
         assert!(bad_h.contains("T_K") && bad_h.contains("T_C"));
+        // W4: fit-planes coordinate pairs must have exactly 2 finite floats.
+        assert!(parse_pair_f64("8.5,115.0", "--aa").is_ok());
+        assert!(parse_pair_f64("8.5,115,7", "--aa").is_err());
+        assert!(parse_pair_f64("8.5", "--aa").is_err());
+        assert!(parse_pair_f64("8.5,nan", "--aa").is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 }

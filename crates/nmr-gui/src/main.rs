@@ -4415,7 +4415,8 @@ impl NmrWorkbenchApp {
                         self.show_relax_panel = false;
                         self.show_dynamics_panel = true;
                         self.status_msg =
-                            "Dynamics mode — Exchange (CEST / CPMG / CSP)".to_string();
+                            "Dynamics mode — Exchange (CEST / CPMG / ZZ-Exchange / CSP)"
+                                .to_string();
                     }
                 }
             }
@@ -7166,6 +7167,9 @@ impl NmrWorkbenchApp {
     }
 
     fn apply_dynamics_panel_output(&mut self, mut out: DynamicsStudioOutput) {
+        if let Some(msg) = out.tab_status_msg.take() {
+            self.status_msg = msg;
+        }
         if let Some(sid) = out.clicked_seq_id {
             let res_idx = if !self.seq_ids.is_empty() {
                 self.seq_ids.iter().position(|&id| id == sid)
@@ -14752,7 +14756,7 @@ impl NmrWorkbenchApp {
                 );
                 self.last_global_chrome_rects.push(cmdk_resp.rect);
                 if cmdk_resp.clicked() {
-                    self.command_palette.open = !self.command_palette.open;
+                    self.command_palette.toggle();
                 }
 
                 let tools_resp = ui.menu_button(egui::RichText::new("Tools").size(12.0), |ui| {
@@ -35567,6 +35571,7 @@ CBCACON\t175.41\t122.09\t30.40\t1\t520.0
             clicked_seq_id: None,
             overlay_projection: Some(proj),
             switch_to_structure_tab: true,
+            tab_status_msg: None,
         });
 
         assert_eq!(app.mol3d_panel.seq_alignment_offset, 104);
@@ -43276,5 +43281,36 @@ save_\n";
         assert!(app.show_dynamics_panel);
         assert!(!app.show_relax_panel);
         assert_eq!(app.dynamics_panel.active_tab, DynamicsStudioTab::ZzExchange);
+    }
+
+    #[test]
+    fn test_w5_command_palette_reopen_clears_query_and_w6_zz_tab_status() {
+        use super::{DynamicsStudioOutput, DynamicsStudioTab, WorkbenchAction, WorkbenchMode};
+        let mut app = super::NmrWorkbenchApp::default();
+        // W5: toggle() clears stale query on reopen (toolbar button now calls toggle()).
+        app.command_palette.open_palette();
+        app.command_palette.set_query("ZZ");
+        app.command_palette.toggle();
+        assert!(!app.command_palette.open);
+        app.command_palette.toggle();
+        assert!(app.command_palette.open);
+        assert!(
+            app.command_palette.query.is_empty(),
+            "W5: reopening command palette must clear previous query, got '{}'",
+            app.command_palette.query
+        );
+        // W6: clicking ZZ-Exchange tab emits status containing ZZ-Exchange.
+        app.workbench_mode = WorkbenchMode::Dynamics;
+        app.apply_dynamics_panel_output(DynamicsStudioOutput {
+            tab_status_msg: Some(
+                "Dynamics mode — Exchange (ZZ-Exchange / z-Exchange / EXSY)".to_string(),
+            ),
+            ..Default::default()
+        });
+        assert!(app.status_msg.contains("ZZ-Exchange"));
+        let _ = (
+            WorkbenchAction::AnalyzeZzExchange,
+            DynamicsStudioTab::ZzExchange,
+        );
     }
 }
