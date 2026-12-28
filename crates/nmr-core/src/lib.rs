@@ -100,6 +100,7 @@ pub mod torsion_db;
 pub mod water;
 pub mod workflow_dag;
 pub mod xeasy_io;
+pub mod zz_exchange;
 
 pub use assigned_peaks::{
     assign_peaks_from_reference, assign_peaks_from_result, assign_peaks_from_solution,

@@ -31,6 +31,7 @@ pub mod project_cmd;
 pub mod reaction_cmd;
 pub mod relax_cmd;
 pub mod xeasy_cmd;
+pub mod zz_exchange_cmd;
 
 use std::collections::BTreeMap;
 use std::env;
@@ -266,6 +267,7 @@ fn usage() -> String {
        ferric dosy            fit|ilt|mw [--in <decay.tsv|json> | --exp-dir <bruker_or_varian_dir> | --demo] [--engine cpu|gpu|auto] [--criterion bic|aic] [--max-components 3] [-o <out.tsv|json>]\n\
        ferric metabolomics    bin|pca|oplsda|stocsy [--in <study.json|buckets.csv> | --cohort <json> | --manifest <tsv> | --demo] [-o <out>]\n\
        ferric reaction        (drift | fit | mcr | vtna | eyring) [options]  (see `ferric reaction --help`)\n\
+       ferric zz-exchange     (fit | fit-planes | global | temperature | kon) [options]  (see `ferric zz-exchange --help`)\n\
        ferric dag             preset|validate|compile|run [--in <dag_or_manifest.json>] [-o <out.json>] [--out-dir <dir>] [--star <ref.str>] [--peaks <peaks.tsv>] [--nef <proj.nef>] [--cache <cache.json>] [--dry-run] [--demo]\n\
        ferric export-fig      --out-dir <dir> [--panel all|hsqc|strips|pdb-s2|nmr1d-stack|dosy|metabolomics|exchange|chem]\n\
        ferric export-tour     --out-dir <dir> [--module all|01..08|<slug>] [--render-videos] [--keyframes-only] [--width 1280] [--height 720] [--fps 30]\n\
@@ -10004,6 +10006,7 @@ fn main() {
         "dosy" => dosy_cmd::run_dosy_cli(&args[1..]),
         "metabolomics" | "metab" => metabolomics_cmd::run_metabolomics_cli(&args[1..]),
         "reaction" => reaction_cmd::cmd_reaction(&args[1..]),
+        "zz-exchange" => zz_exchange_cmd::run_zz_exchange_cli(&args[1..]),
         "dag" => dag_cmd::run_dag_cli(&args[1..]),
         "export-fig" => export_fig_cmd::run_export_fig_cli(&args[1..]),
         "export-tour" => export_tour_cmd::run_export_tour_cli_with_chem(

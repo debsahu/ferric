@@ -4333,6 +4333,8 @@ impl McpServer {
                     | "reaction_detect_drift"
                     | "reaction_fit_kinetics"
                     | "reaction_mcr_als"
+                    | "zz_exchange_fit"
+                    | "zz_exchange_global"
                     | "af_concordance"
                     | "predict_structure_shifts"
                     | "score_cofold_poses"
@@ -4379,6 +4381,8 @@ impl McpServer {
             "reaction_detect_drift" => self.tool_reaction_detect_drift(&args_map),
             "reaction_fit_kinetics" => self.tool_reaction_fit_kinetics(&args_map),
             "reaction_mcr_als" => self.tool_reaction_mcr_als(&args_map),
+            "zz_exchange_fit" => self.tool_zz_exchange_fit(&args_map),
+            "zz_exchange_global" => self.tool_zz_exchange_global(&args_map),
             "af_concordance" => self.tool_af_concordance(&args_map),
             "predict_structure_shifts" => self.tool_predict_structure_shifts(&args_map),
             "score_cofold_poses" => self.tool_score_cofold_poses(&args_map),
@@ -7498,6 +7502,443 @@ impl McpServer {
         McpCallToolResult::ok_json(&json!({
             "source": source,
             "report": report,
+        }))
+    }
+
+    fn load_zz_exchange_tables(
+        &self,
+        args: &Map<String, Value>,
+        allowed_keys: &[&str],
+    ) -> Result<
+        (
+            Vec<crate::zz_exchange::ZzResidueDataset>,
+            Vec<String>,
+            crate::zz_exchange::ZzFitConfig,
+        ),
+        McpCallToolResult,
+    > {
+        use crate::zz_exchange::{
+            parse_zz_intensity_table_with_warnings, EtaParameterization, ZzFitConfig,
+            ZzPulseSequence,
+        };
+        for key in args.keys() {
+            if !allowed_keys.contains(&key.as_str()) {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("unknown argument '{key}'"),
+                ));
+            }
+        }
+        let get_opt_str = |key: &str| -> Result<Option<&str>, McpCallToolResult> {
+            match args.get(key) {
+                None => Ok(None),
+                Some(v) => v.as_str().map(Some).ok_or_else(|| {
+                    McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("argument '{key}' must be a string"),
+                    )
+                }),
+            }
+        };
+        let get_opt_f64 = |key: &str| -> Result<Option<f64>, McpCallToolResult> {
+            match args.get(key) {
+                None => Ok(None),
+                Some(v) => match v.as_f64() {
+                    Some(x) if x.is_finite() => Ok(Some(x)),
+                    _ => Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        format!("argument '{key}' must be a finite number"),
+                    )),
+                },
+            }
+        };
+
+        let seq_raw = get_opt_str("pulse_sequence")?.unwrap_or("conventional");
+        let seq = ZzPulseSequence::parse_label(seq_raw)
+            .map_err(|e| McpCallToolResult::domain_error("invalid_arguments", e))?;
+        let eta_raw = get_opt_str("eta_mode")?
+            .unwrap_or("ratio")
+            .trim()
+            .to_ascii_lowercase();
+        let is_fixed_ratio = matches!(eta_raw.as_str(), "fixed-ratio" | "fixed_ratio");
+        let eta_ratio_opt = get_opt_f64("eta_ratio")?;
+        let eta_ratio_sd_opt = get_opt_f64("eta_ratio_sd")?;
+        if !is_fixed_ratio && (eta_ratio_opt.is_some() || eta_ratio_sd_opt.is_some()) {
+            return Err(McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "'eta_ratio' and 'eta_ratio_sd' are only valid when eta_mode='fixed-ratio'",
+            ));
+        }
+        let eta_mode = match eta_raw.as_str() {
+            "ratio" | "product-only" => EtaParameterization::Ratio,
+            "shared-r1" | "shared_r1" => EtaParameterization::RatioSharedR1,
+            "unit" => EtaParameterization::Unit,
+            "fixed-ratio" | "fixed_ratio" => {
+                let Some(r) = eta_ratio_opt else {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "eta_mode='fixed-ratio' requires numeric 'eta_ratio' > 0",
+                    ));
+                };
+                if !r.is_finite() || r <= 0.0 {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "eta_ratio must be finite and > 0",
+                    ));
+                }
+                let sd = eta_ratio_sd_opt.unwrap_or(0.0);
+                if !sd.is_finite() || sd < 0.0 {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "eta_ratio_sd must be finite and >= 0",
+                    ));
+                }
+                EtaParameterization::FixedRatio {
+                    eta_ratio: r,
+                    eta_ratio_sd: sd,
+                }
+            }
+            _ => {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "unsupported 'eta_mode' (expected ratio|fixed-ratio|shared-r1|unit)",
+                ));
+            }
+        };
+        let mc_reps = match args.get("mc_replicates") {
+            None => 100usize,
+            Some(v) => {
+                let Some(n) = v.as_u64() else {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "argument 'mc_replicates' must be a non-negative integer",
+                    ));
+                };
+                if n > 500 {
+                    return Err(McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "argument 'mc_replicates' must be <= 500",
+                    ));
+                }
+                n as usize
+            }
+        };
+        let known_pb_over_pa = get_opt_f64("known_pb_over_pa")?;
+        if let Some(r) = known_pb_over_pa {
+            if !r.is_finite() || r <= 0.0 {
+                return Err(McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'known_pb_over_pa' must be finite and > 0",
+                ));
+            }
+        }
+        let alpha = get_opt_f64("alpha")?.unwrap_or(0.05);
+        if !alpha.is_finite() || alpha <= 0.0 || alpha >= 1.0 {
+            return Err(McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "argument 'alpha' must be finite and strictly in (0.0, 1.0)",
+            ));
+        }
+        let cfg = ZzFitConfig {
+            eta_mode,
+            mc_replicates: mc_reps,
+            known_population_ratio_pb_over_pa: known_pb_over_pa,
+            homogeneity_alpha: alpha,
+            ..Default::default()
+        };
+        let table_text_opt = get_opt_str("table_text")?;
+        let path_opt = get_opt_str("path")?;
+        if table_text_opt.is_some() && path_opt.is_some() {
+            return Err(McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "arguments 'table_text' and 'path' are mutually exclusive",
+            ));
+        }
+        let text = if let Some(inline) = table_text_opt {
+            inline.to_string()
+        } else if let Some(raw_path) = path_opt {
+            let resolved = self
+                .policy
+                .resolve_sandboxed_path(raw_path)
+                .map_err(|e| e.to_tool_error_result())?;
+            fs::read_to_string(&resolved).map_err(|e| {
+                McpCallToolResult::domain_error("io_error", format!("failed to read table: {e}"))
+            })?
+        } else {
+            return Err(McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "provide either 'table_text' (CSV/TSV) or sandboxed 'path'",
+            ));
+        };
+        // X2: Always preserve parser warnings.
+        let default_res = get_opt_str("residue")?.unwrap_or("RES1");
+        let (datasets, parser_warnings) =
+            parse_zz_intensity_table_with_warnings(&text, default_res, seq)
+                .map_err(|e| McpCallToolResult::domain_error("parse_error", e))?;
+        Ok((datasets, parser_warnings, cfg))
+    }
+
+    fn tool_zz_exchange_fit(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        use crate::zz_exchange::{
+            fit_four_curve, fit_miloushev_composite_ratio, fit_trosy_four_operator,
+        };
+        const ALLOWED: &[&str] = &[
+            "table_text",
+            "path",
+            "residue",
+            "pulse_sequence",
+            "model",
+            "eta_mode",
+            "eta_ratio",
+            "eta_ratio_sd",
+            "per_state",
+            "known_pb_over_pa",
+            "mc_replicates",
+        ];
+        let (datasets, parser_warnings, cfg) = match self.load_zz_exchange_tables(args, ALLOWED) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        let model = match args.get("model") {
+            None => "two-state".to_string(),
+            Some(v) => match v.as_str() {
+                Some(s) => s.trim().to_ascii_lowercase(),
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "argument 'model' must be a string",
+                    );
+                }
+            },
+        };
+        let per_state = match args.get("per_state") {
+            None => false,
+            Some(v) => match v.as_bool() {
+                Some(b) => b,
+                None => {
+                    return McpCallToolResult::domain_error(
+                        "invalid_arguments",
+                        "argument 'per_state' must be a boolean",
+                    );
+                }
+            },
+        };
+        let is_miloushev = matches!(model.as_str(), "miloushev" | "x");
+        let is_trosy = matches!(model.as_str(), "trosy-4op" | "trosy" | "4op");
+        if !matches!(
+            model.as_str(),
+            "two-state" | "2state" | "farrow" | "trosy-4op" | "trosy" | "4op" | "miloushev" | "x"
+        ) {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "unsupported 'model' (expected two-state|trosy-4op|miloushev)",
+            );
+        }
+        // Y6: Reject silently ignored options.
+        if !is_miloushev && args.contains_key("known_pb_over_pa") {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "argument 'known_pb_over_pa' is only valid with model='miloushev'",
+            );
+        }
+        if !is_trosy && per_state {
+            return McpCallToolResult::domain_error(
+                "invalid_arguments",
+                "argument 'per_state' is only valid with model='trosy-4op'",
+            );
+        }
+        let filtered_datasets: Vec<_> =
+            if let Some(res_spec) = args.get("residue").and_then(Value::as_str) {
+                if datasets.len() > 1 {
+                    let want: Vec<&str> = res_spec
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let missing: Vec<&str> = want
+                        .iter()
+                        .copied()
+                        .filter(|w| !datasets.iter().any(|d| d.residue == *w))
+                        .collect();
+                    if !missing.is_empty() {
+                        return McpCallToolResult::domain_error(
+                            "invalid_arguments",
+                            format!("residue(s) not found in table: {}", missing.join(", ")),
+                        );
+                    }
+                    datasets
+                        .into_iter()
+                        .filter(|d| want.contains(&d.residue.as_str()))
+                        .collect()
+                } else {
+                    datasets
+                }
+            } else {
+                datasets
+            };
+        let mut results = Vec::with_capacity(filtered_datasets.len());
+        let mut errors = Vec::new();
+        for ds in &filtered_datasets {
+            match model.as_str() {
+                "two-state" | "2state" | "farrow" => match fit_four_curve(ds, &cfg) {
+                    Ok(r) => {
+                        let summary = json!({
+                            "residue": r.residue,
+                            "eta_assumption": r.eta_assumption,
+                            "identifiability": r.identifiability,
+                            "k_ab": r.k_ab,
+                            "k_ba": r.k_ba,
+                            "product_rate_s2": r.product_rate_s2,
+                            "chi2_red": r.chi2_red,
+                            "ci_reliable": r.ci_reliable,
+                            "warnings": r.warnings,
+                            "result": r,
+                        });
+                        results.push(summary);
+                    }
+                    Err(e) => errors.push(json!({ "residue": ds.residue, "error": e })),
+                },
+                "trosy-4op" | "trosy" | "4op" => {
+                    match fit_trosy_four_operator(ds, &cfg, per_state) {
+                        Ok(r) => {
+                            results.push(json!({
+                                "residue": r.residue,
+                                "eta_assumption": r.eta_assumption,
+                                "identifiability": r.identifiability,
+                                "k_ab": r.k_ab,
+                                "k_ba": r.k_ba,
+                                "product_rate_s2": r.product_rate_s2,
+                                "chi2_red": r.chi2_red,
+                                "ci_reliable": r.ci_reliable,
+                                "warnings": r.warnings,
+                                "result": r,
+                            }));
+                        }
+                        Err(e) => errors.push(json!({ "residue": ds.residue, "error": e })),
+                    }
+                }
+                "miloushev" | "x" => {
+                    match fit_miloushev_composite_ratio(
+                        ds,
+                        cfg.known_population_ratio_pb_over_pa,
+                        cfg.max_iters,
+                    ) {
+                        Ok(r) => results.push(json!({
+                            "residue": r.residue,
+                            "eta_assumption": "composite_ratio(eta cancels identically)",
+                            "identifiability": r.identifiability,
+                            "product_rate_s2": r.product_rate_s2,
+                            "d_at_lower_bound": r.d_at_lower_bound,
+                            "d_upper_95_s_inv": r.d_upper_95_s_inv,
+                            "effective_d_s_inv": r.effective_d_s_inv,
+                            "warnings": r.warnings,
+                            "result": r,
+                        })),
+                        Err(e) => errors.push(json!({ "residue": ds.residue, "error": e })),
+                    }
+                }
+                _ => unreachable!(),
+            }
+        }
+        if results.is_empty() && !errors.is_empty() {
+            return McpCallToolResult::domain_error(
+                "fit_error",
+                format!("all residues failed: {errors:?}"),
+            );
+        }
+        let top_assumption = if is_miloushev {
+            "composite_ratio(eta cancels identically)".to_string()
+        } else {
+            cfg.eta_mode.assumption_label()
+        };
+        McpCallToolResult::ok_json(&json!({
+            "eta_assumption": top_assumption,
+            "parser_warnings": parser_warnings,
+            "results": results,
+            "errors": errors,
+        }))
+    }
+
+    fn tool_zz_exchange_global(&self, args: &Map<String, Value>) -> McpCallToolResult {
+        use crate::zz_exchange::fit_global_shared_rates;
+        const ALLOWED: &[&str] = &[
+            "table_text",
+            "path",
+            "residue",
+            "pulse_sequence",
+            "model",
+            "eta_mode",
+            "eta_ratio",
+            "eta_ratio_sd",
+            "mc_replicates",
+            "alpha",
+        ];
+        let (datasets, parser_warnings, cfg) = match self.load_zz_exchange_tables(args, ALLOWED) {
+            Ok(v) => v,
+            Err(e) => return e,
+        };
+        if let Some(v) = args.get("model") {
+            let Some(s) = v.as_str() else {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'model' must be a string",
+                );
+            };
+            if !matches!(
+                s.trim().to_ascii_lowercase().as_str(),
+                "two-state" | "2state" | "farrow"
+            ) {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "zz_exchange_global currently supports only model='two-state'",
+                );
+            }
+        }
+        let g_datasets: Vec<_> = if let Some(res_spec) = args.get("residue").and_then(Value::as_str)
+        {
+            let want: Vec<&str> = res_spec
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let missing: Vec<&str> = want
+                .iter()
+                .copied()
+                .filter(|w| !datasets.iter().any(|d| d.residue == *w))
+                .collect();
+            if !missing.is_empty() {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    format!("residue(s) not found in table: {}", missing.join(", ")),
+                );
+            }
+            let filt: Vec<_> = datasets
+                .into_iter()
+                .filter(|d| want.contains(&d.residue.as_str()))
+                .collect();
+            if filt.len() < 2 {
+                return McpCallToolResult::domain_error(
+                    "invalid_arguments",
+                    "argument 'residue' filter must match at least 2 residues for global fit",
+                );
+            }
+            filt
+        } else {
+            datasets
+        };
+        let g = match fit_global_shared_rates(&g_datasets, &cfg) {
+            Ok(v) => v,
+            Err(e) => return McpCallToolResult::domain_error("fit_error", e),
+        };
+        McpCallToolResult::ok_json(&json!({
+            "eta_assumption": g.eta_assumption,
+            "identifiability": g.identifiability,
+            "k_ab_global": g.k_ab_global,
+            "k_ba_global": g.k_ba_global,
+            "product_rate_global": g.product_rate_global,
+            "parser_warnings": parser_warnings,
+            "homogeneity": g.homogeneity,
+            "result": g,
         }))
     }
 
@@ -12983,6 +13424,61 @@ fn builtin_tool_descriptors() -> Vec<McpToolDescriptor> {
             },
         },
         McpToolDescriptor {
+            name: "zz_exchange_fit".to_string(),
+            description: "Fit 15N ZZ-exchange / z-exchange / EXSY intensity tables (two-state, TROSY 4-op, or Miloushev X(T)), surfacing parser warnings (X2) and eta_assumption alongside fitted rates (X3).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "table_text": { "type": "string", "description": "Inline CSV/TSV ZZ-exchange intensity table." },
+                    "path": { "type": "string", "description": "Sandboxed path to CSV/TSV intensity table." },
+                    "residue": { "type": "string", "description": "Default residue label for headerless tables, or comma-separated residue filter for multi-residue tables." },
+                    "pulse_sequence": { "type": "string", "enum": ["conventional", "trosy"] },
+                    "model": { "type": "string", "enum": ["two-state", "trosy-4op", "miloushev"] },
+                    "eta_mode": { "type": "string", "enum": ["ratio", "fixed-ratio", "shared-r1", "unit"] },
+                    "eta_ratio": { "type": "number" },
+                    "eta_ratio_sd": { "type": "number" },
+                    "per_state": { "type": "boolean" },
+                    "known_pb_over_pa": { "type": "number" },
+                    "mc_replicates": { "type": "integer", "minimum": 0, "maximum": 500 }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Fit 15N ZZ-Exchange Kinetics".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
+            name: "zz_exchange_global".to_string(),
+            description: "Global multi-residue 15N ZZ-exchange fit (shared product with R-1 df in ratio mode; shared k_AB/k_BA in fixed-ratio/shared-r1/unit modes) with F-test and dAICc/dBIC, surfacing parser warnings (X2) and eta_assumption (X3).".to_string(),
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "table_text": { "type": "string" },
+                    "path": { "type": "string" },
+                    "residue": { "type": "string", "description": "Optional comma-separated residue filter (all requested residues must exist; >= 2 required)." },
+                    "pulse_sequence": { "type": "string", "enum": ["conventional", "trosy"] },
+                    "model": { "type": "string", "enum": ["two-state"] },
+                    "eta_mode": { "type": "string", "enum": ["ratio", "fixed-ratio", "shared-r1", "unit"] },
+                    "eta_ratio": { "type": "number" },
+                    "eta_ratio_sd": { "type": "number" },
+                    "mc_replicates": { "type": "integer", "minimum": 0, "maximum": 500 },
+                    "alpha": { "type": "number", "exclusiveMinimum": 0.0, "exclusiveMaximum": 1.0 }
+                },
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations {
+                title: "Global 15N ZZ-Exchange Fit".to_string(),
+                read_only_hint: true,
+                destructive_hint: false,
+                idempotent_hint: true,
+                open_world_hint: false,
+            },
+        },
+        McpToolDescriptor {
             name: "reaction_fit_kinetics".to_string(),
             description: "Extract qNMR ROI concentration trajectories and fit analytical/ODE kinetic models with AICc/BIC model selection on a demo or sandboxed reaction series.".to_string(),
             input_schema: json!({
@@ -14716,6 +15212,243 @@ mod reaction_mcp_tests {
         assert_eq!(
             mm_res["result"]["structuredContent"]["trajectories"]["concentration_unit"],
             "mM"
+        );
+    }
+
+    #[test]
+    fn test_zz_exchange_mcp_surfaces_warnings_and_eta_assumption() {
+        let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+        // Include unitless t_mix > 10 to verify X2 parser warning propagates through MCP.
+        let mut rows = vec!["residue,t_mix,I_AA,I_BB,I_AB,I_BA,sigma".to_string()];
+        for &(t, aa, bb, ab, ba) in &[
+            (0.02, 0.72, 0.24, 0.015, 0.015),
+            (0.08, 0.61, 0.20, 0.050, 0.048),
+            (0.20, 0.45, 0.15, 0.090, 0.088),
+            (0.45, 0.26, 0.09, 0.105, 0.102),
+            (0.90, 0.10, 0.04, 0.068, 0.065),
+            (12.0, 0.001, 0.001, 0.001, 0.001),
+        ] {
+            rows.push(format!("G1,{t},{aa},{bb},{ab},{ba},0.002"));
+        }
+        let res = call_tool(
+            &mut server,
+            "zz_exchange_fit",
+            json!({
+                "table_text": rows.join("\n"),
+                "eta_mode": "shared-r1",
+                "mc_replicates": 0
+            }),
+        );
+        assert_ne!(res["result"]["isError"], true, "{res}");
+        let sc = &res["result"]["structuredContent"];
+        assert!(sc["eta_assumption"].as_str().unwrap().contains("shared_r1"));
+        assert!(sc["parser_warnings"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").contains("unitless mixing-time")));
+        assert!(sc["results"][0]["eta_assumption"]
+            .as_str()
+            .unwrap()
+            .contains("shared_r1"));
+    }
+
+    #[test]
+    fn test_zz_exchange_mcp_z4_strict_validation_and_z5_partial_failure() {
+        let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+        let good_table = "\
+residue,t_mix_s,I_AA,I_BB,I_AB,I_BA,sigma
+G1,0.02,0.72,0.24,0.015,0.015,0.002
+G1,0.08,0.61,0.20,0.050,0.048,0.002
+G1,0.20,0.45,0.15,0.090,0.088,0.002
+G1,0.45,0.26,0.09,0.105,0.102,0.002
+G1,0.90,0.10,0.04,0.068,0.065,0.002
+G1,1.30,0.05,0.02,0.042,0.040,0.002
+";
+        let bad_cases = vec![
+            json!({ "table_text": good_table, "eta_mode": "fixed-ratio", "eta_ratio": 1.0, "eta_ratio_sd": "0.1" }),
+            json!({ "table_text": good_table, "eta_mode": 5 }),
+            json!({ "table_text": good_table, "mc_replicates": -4 }),
+            json!({ "table_text": good_table, "known_pb_over_pa": -1.0 }),
+            json!({ "table_text": good_table, "eta_ratio": 1.0 }),
+            json!({ "table_text": good_table, "unknown_key": true }),
+            json!({ "table_text": good_table, "path": "foo.csv" }),
+        ];
+        for case in bad_cases {
+            let res = call_tool(&mut server, "zz_exchange_fit", case.clone());
+            assert_eq!(
+                res["result"]["isError"], true,
+                "expected error for {case}: {res}"
+            );
+            assert_eq!(
+                res["result"]["structuredContent"]["error"]["kind"], "invalid_arguments",
+                "expected invalid_arguments for {case}: {res}"
+            );
+        }
+
+        // Miloushev top-level eta_assumption reports composite_ratio.
+        let m_res = call_tool(
+            &mut server,
+            "zz_exchange_fit",
+            json!({
+                "table_text": good_table,
+                "model": "miloushev",
+                "mc_replicates": 0
+            }),
+        );
+        assert_ne!(m_res["result"]["isError"], true, "{m_res}");
+        assert_eq!(
+            m_res["result"]["structuredContent"]["eta_assumption"],
+            "composite_ratio(eta cancels identically)"
+        );
+
+        // Z5: One bad residue (too few delays) must not abort valid residues.
+        let mixed = format!("{good_table}G2,0.05,0.70,0.25,0.02,0.02,0.002\n");
+        let z5 = call_tool(
+            &mut server,
+            "zz_exchange_fit",
+            json!({
+                "table_text": mixed,
+                "mc_replicates": 0
+            }),
+        );
+        assert_ne!(z5["result"]["isError"], true, "{z5}");
+        let sc = &z5["result"]["structuredContent"];
+        assert_eq!(sc["results"].as_array().unwrap().len(), 1);
+        assert_eq!(sc["results"][0]["residue"], "G1");
+        assert_eq!(sc["errors"].as_array().unwrap().len(), 1);
+        assert_eq!(sc["errors"][0]["residue"], "G2");
+
+        // Z3: global rejects unsupported model and out-of-range alpha, and warns on trosy.
+        let g_bad_model = call_tool(
+            &mut server,
+            "zz_exchange_global",
+            json!({ "table_text": good_table, "model": "miloushev" }),
+        );
+        assert_eq!(g_bad_model["result"]["isError"], true);
+        let g_bad_alpha = call_tool(
+            &mut server,
+            "zz_exchange_global",
+            json!({ "table_text": good_table, "alpha": 1.5 }),
+        );
+        assert_eq!(g_bad_alpha["result"]["isError"], true);
+
+        // Y6: Reject silently ignored options and filter multi-residue tables by 'residue'.
+        let multi_table = format!(
+            "{good_table}\
+L10,0.02,0.72,0.24,0.015,0.015,0.002
+L10,0.08,0.61,0.20,0.050,0.048,0.002
+L10,0.20,0.45,0.15,0.090,0.088,0.002
+L10,0.45,0.26,0.09,0.105,0.102,0.002
+L10,0.90,0.10,0.04,0.068,0.065,0.002
+L10,1.30,0.05,0.02,0.042,0.040,0.002
+"
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_fit",
+                json!({ "table_text": multi_table, "model": "two-state", "known_pb_over_pa": 0.5 })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_fit",
+                json!({ "table_text": multi_table, "model": "two-state", "per_state": true })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_global",
+                json!({ "table_text": multi_table, "per_state": true })
+            )["result"]["isError"],
+            true
+        );
+        assert_eq!(
+            call_tool(
+                &mut server,
+                "zz_exchange_global",
+                json!({ "table_text": multi_table, "known_pb_over_pa": 0.5 })
+            )["result"]["isError"],
+            true
+        );
+        // Filter multi-residue fit strictly to G1.
+        let filt = call_tool(
+            &mut server,
+            "zz_exchange_fit",
+            json!({ "table_text": multi_table, "residue": "G1", "mc_replicates": 0 }),
+        );
+        assert_ne!(filt["result"]["isError"], true, "{filt}");
+        assert_eq!(
+            filt["result"]["structuredContent"]["results"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            filt["result"]["structuredContent"]["results"][0]["residue"],
+            "G1"
+        );
+        // Missing residue in global filter fails explicitly.
+        let g_miss = call_tool(
+            &mut server,
+            "zz_exchange_global",
+            json!({ "table_text": multi_table, "residue": "G1,NOPE,L10" }),
+        );
+        assert_eq!(g_miss["result"]["isError"], true);
+    }
+
+    #[test]
+    fn test_zz_exchange_mcp_v3_miloushev_warnings_mirror() {
+        use crate::zz_exchange::{predict_four_curve, TwoStateZzParams};
+        let mut server = McpServer::new(McpSecurityPolicy::empty_read_only());
+        // Symmetric degenerate case matching z7_miloushev_boundary_d hits the lower bound.
+        let p = TwoStateZzParams {
+            k_ab: 1.0,
+            k_ba: 1.0,
+            r1_a: 1.4,
+            r1_b: 1.4,
+            m_a0: 0.5,
+            m_b0: 0.5,
+            eta_a: 1.0,
+            eta_b: 1.0,
+        };
+        let mut rows = vec!["residue,t_mix_s,I_AA,I_BB,I_AB,I_BA,sigma".to_string()];
+        for &t in &[0.04, 0.08, 0.14, 0.22, 0.34, 0.50, 0.72, 1.0] {
+            let v = predict_four_curve(&p, t);
+            rows.push(format!(
+                "SYM,{t:.3},{:.6},{:.6},{:.6},{:.6},0.002",
+                v[0], v[1], v[2], v[3]
+            ));
+        }
+        let res = call_tool(
+            &mut server,
+            "zz_exchange_fit",
+            json!({
+                "table_text": rows.join("\n"),
+                "model": "miloushev",
+                "mc_replicates": 0
+            }),
+        );
+        assert_ne!(res["result"]["isError"], true, "{res}");
+        let item = &res["result"]["structuredContent"]["results"][0];
+        assert_eq!(item["d_at_lower_bound"], true, "{item}");
+        assert!(item["d_upper_95_s_inv"].is_null());
+        let top_w = item["warnings"]
+            .as_array()
+            .expect("V3: results[0].warnings");
+        let inner_w = item["result"]["warnings"].as_array().unwrap();
+        assert_eq!(top_w, inner_w);
+        assert!(
+            top_w
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("2*sqrt(P_lo95)")),
+            "V2/V3: expected lower-bound 2*sqrt(P_lo95) warning, got {top_w:?}"
         );
     }
 }

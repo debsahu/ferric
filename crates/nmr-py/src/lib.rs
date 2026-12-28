@@ -52,6 +52,7 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 
 mod fid_py;
 mod idp_joint_py;
+mod zz_exchange_py;
 
 // ============================================================================
 // Internal conversion, validation & GIL/panic safety helpers
@@ -2135,5 +2136,10 @@ fn ferric_nmr(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(fid_py::process_fid_3d, m)?)?;
     m.add_function(wrap_pyfunction!(fid_py::read_spectrum_2d, m)?)?;
     m.add_function(wrap_pyfunction!(fid_py::read_spectrum_3d, m)?)?;
+    m.add_function(wrap_pyfunction!(zz_exchange_py::parse_zz_exchange_table, m)?)?;
+    m.add_function(wrap_pyfunction!(zz_exchange_py::fit_zz_exchange, m)?)?;
+    m.add_function(wrap_pyfunction!(zz_exchange_py::fit_zz_exchange_global, m)?)?;
+    m.add_function(wrap_pyfunction!(zz_exchange_py::fit_zz_exchange_temperature, m)?)?;
+    m.add_function(wrap_pyfunction!(zz_exchange_py::convert_zz_exchange_kon, m)?)?;
     Ok(())
 }

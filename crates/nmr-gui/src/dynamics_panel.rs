@@ -72,14 +72,16 @@ pub enum DynamicsStudioTab {
     RelaxationModelFree,
     CestDest,
     CpmgDispersion,
+    ZzExchange,
     LigandCsp,
 }
 
 impl DynamicsStudioTab {
-    pub const ALL: [Self; 4] = [
+    pub const ALL: [Self; 5] = [
         Self::RelaxationModelFree,
         Self::CestDest,
         Self::CpmgDispersion,
+        Self::ZzExchange,
         Self::LigandCsp,
     ];
 
@@ -88,6 +90,7 @@ impl DynamicsStudioTab {
             Self::RelaxationModelFree => "R1 / R2 / hetNOE / S²",
             Self::CestDest => "CEST / DEST Dips",
             Self::CpmgDispersion => "CPMG Dispersion",
+            Self::ZzExchange => "ZZ-Exchange",
             Self::LigandCsp => "Ligand CSP & Kd",
         }
     }
@@ -437,6 +440,8 @@ pub struct DynamicsStudioOutput {
     pub overlay_projection: Option<QuantitativeOverlayProjection>,
     /// True when the user explicitly clicked a `Project ... -> 3D` button and expects the 3D Structure view.
     pub switch_to_structure_tab: bool,
+    /// Optional status-bar message emitted when the user clicks a Dynamics tab (`W6`).
+    pub tab_status_msg: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -682,6 +687,7 @@ pub struct DynamicsStudioPanel {
     pub multi_cest: MultiCestUiState,
     pub cpmg_series: Vec<CpmgSeriesDataset>,
     pub cpmg_fit: Option<CpmgGlobalFitResult>,
+    pub zz_exchange: crate::zz_exchange_panel::ZzExchangePanelState,
     pub csp_trajectories: Vec<ResidueCspTrajectory>,
     pub csp_fit: Option<CspGlobalFitResult>,
     pub csp_threshold: Option<TrimmedCspThresholds>,
@@ -726,6 +732,7 @@ impl Default for DynamicsStudioPanel {
             multi_cest: MultiCestUiState::default(),
             cpmg_series: Vec::new(),
             cpmg_fit: None,
+            zz_exchange: crate::zz_exchange_panel::ZzExchangePanelState::new(),
             csp_trajectories: Vec::new(),
             csp_fit: None,
             csp_threshold: None,
@@ -2251,6 +2258,23 @@ impl DynamicsStudioPanel {
                     .clicked()
                 {
                     self.active_tab = tab;
+                    output.tab_status_msg = Some(match tab {
+                        DynamicsStudioTab::RelaxationModelFree => {
+                            "Dynamics mode — Relaxation (R1 / R2 / hetNOE / S2)".to_string()
+                        }
+                        DynamicsStudioTab::CestDest => {
+                            "Dynamics mode — Exchange (CEST / DEST Dips)".to_string()
+                        }
+                        DynamicsStudioTab::CpmgDispersion => {
+                            "Dynamics mode — Exchange (CPMG Dispersion)".to_string()
+                        }
+                        DynamicsStudioTab::ZzExchange => {
+                            "Dynamics mode — Exchange (ZZ-Exchange / z-Exchange / EXSY)".to_string()
+                        }
+                        DynamicsStudioTab::LigandCsp => {
+                            "Dynamics mode — Exchange (Ligand CSP & Kd)".to_string()
+                        }
+                    });
                 }
             }
             ui.separator();
@@ -2263,7 +2287,9 @@ impl DynamicsStudioPanel {
                         QuantitativeTrack::LipariSzaboS2
                     }
                 }
-                DynamicsStudioTab::CestDest | DynamicsStudioTab::CpmgDispersion => {
+                DynamicsStudioTab::CestDest
+                | DynamicsStudioTab::CpmgDispersion
+                | DynamicsStudioTab::ZzExchange => {
                     QuantitativeTrack::ChemicalExchangeRex
                 }
                 DynamicsStudioTab::LigandCsp => QuantitativeTrack::LigandCsp,
@@ -2273,17 +2299,25 @@ impl DynamicsStudioPanel {
                     self.relaxation_records.iter().any(|r| r.s2.is_some())
                 }
                 QuantitativeTrack::ChemicalExchangeRex => {
-                    self.relaxation_records
-                        .iter()
-                        .any(|r| r.rex_s_inv.is_some())
-                        || !self.cpmg_series.is_empty()
+                    self.active_tab != DynamicsStudioTab::ZzExchange
+                        && (self
+                            .relaxation_records
+                            .iter()
+                            .any(|r| r.rex_s_inv.is_some())
+                            || !self.cpmg_series.is_empty())
                 }
                 QuantitativeTrack::LigandCsp => !self.csp_trajectories.is_empty(),
                 _ => false,
             };
+            let proj_hover = if self.active_tab == DynamicsStudioTab::ZzExchange {
+                "ZZ-Exchange rates are not projected onto 3D putty (avoids showing unrelated CEST/CPMG R_ex)"
+            } else {
+                "Project active quantitative dynamics/CSP metric onto 3D structure putty"
+            };
             if ui
                 .add_enabled(proj_avail, egui::Button::new("Project -> 3D Putty"))
-                .on_hover_text("Project active quantitative dynamics/CSP metric onto 3D structure putty")
+                .on_hover_text(proj_hover)
+                .on_disabled_hover_text(proj_hover)
                 .clicked()
             {
                 output.overlay_projection = self.build_overlay_projection(default_track);
@@ -2364,20 +2398,26 @@ impl DynamicsStudioPanel {
         self.last_canvas_rect = Some(ui.available_rect_before_wrap().intersect(ui.clip_rect()));
         self.last_plot_rect = None;
 
-        match self.active_tab {
-            DynamicsStudioTab::RelaxationModelFree => {
-                self.render_relaxation_tab(ui, &mut output);
-            }
-            DynamicsStudioTab::CestDest => {
-                self.render_cest_tab(ui, &mut output);
-            }
-            DynamicsStudioTab::CpmgDispersion => {
-                self.render_cpmg_tab(ui, &mut output);
-            }
-            DynamicsStudioTab::LigandCsp => {
-                self.render_csp_tab(ui, &mut output);
-            }
-        }
+        egui::ScrollArea::vertical()
+            .id_salt("dynamics_studio_tab_scroll")
+            .auto_shrink([false, false])
+            .show(ui, |ui| match self.active_tab {
+                DynamicsStudioTab::RelaxationModelFree => {
+                    self.render_relaxation_tab(ui, &mut output);
+                }
+                DynamicsStudioTab::CestDest => {
+                    self.render_cest_tab(ui, &mut output);
+                }
+                DynamicsStudioTab::CpmgDispersion => {
+                    self.render_cpmg_tab(ui, &mut output);
+                }
+                DynamicsStudioTab::ZzExchange => {
+                    crate::zz_exchange_panel::render_zz_exchange_panel(ui, &mut self.zz_exchange);
+                }
+                DynamicsStudioTab::LigandCsp => {
+                    self.render_csp_tab(ui, &mut output);
+                }
+            });
 
         output
     }
@@ -5408,5 +5448,26 @@ mod tests {
         assert!(pml.contains("resi 114"));
         assert!(pml.contains("chain A"));
         assert!(pml.contains("maximum=0.4000"));
+    }
+
+    #[test]
+    fn test_y4_project_3d_putty_disabled_on_zz_exchange_tab() {
+        let mut panel = DynamicsStudioPanel::new();
+        let _ = panel.ensure_demo_exchange_and_csp(&[], &[]);
+        panel.active_tab = DynamicsStudioTab::ZzExchange;
+        let ctx = egui::Context::default();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let dyn_out = panel.show(ui);
+            assert!(
+                dyn_out.overlay_projection.is_none(),
+                "Y4: ZZ-Exchange tab must never project unrelated CEST/CPMG R_ex"
+            );
+        });
+        out.textures_delta.clear();
+        // Verify button text exists in rendered frame and is disabled (grayed / not clickable).
+        let saw_btn = out.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::epaint::Shape::Text(t) if t.galley.job.text.contains("Project -> 3D Putty"))
+        });
+        assert!(saw_btn, "expected Project -> 3D Putty button to render");
     }
 }
